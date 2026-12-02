@@ -33,7 +33,9 @@ fn reachable(scene: &Scene) -> usize {
 
 #[test]
 fn sample_b_hierarchy() {
-    let bundle = common::open("sample_b.bundle");
+    let Some(bundle) = common::open("sample_b.bundle") else {
+        return;
+    };
     let resolver = Resolver::new(&bundle);
     let scene = Scene::build(&resolver).expect("scene");
     assert_eq!(scene.nodes.len(), 364);
@@ -45,7 +47,9 @@ fn sample_b_hierarchy() {
 
 #[test]
 fn sample_a_hierarchy() {
-    let bundle = common::open("sample_a.bundle");
+    let Some(bundle) = common::open("sample_a.bundle") else {
+        return;
+    };
     let resolver = Resolver::new(&bundle);
     let scene = Scene::build(&resolver).expect("scene");
     assert_eq!(scene.nodes.len(), 976);
@@ -59,7 +63,9 @@ fn sample_a_hierarchy() {
 #[test]
 fn world_equals_parent_world_times_local() {
     for name in ["sample_a.bundle", "sample_b.bundle"] {
-        let bundle = common::open(name);
+        let Some(bundle) = common::open(name) else {
+            return;
+        };
         let resolver = Resolver::new(&bundle);
         let scene = Scene::build(&resolver).expect("scene");
         let mut checked = 0;
@@ -83,7 +89,9 @@ fn world_equals_parent_world_times_local() {
 
 #[test]
 fn paths_are_stable_and_resolvable() {
-    let bundle = common::open("sample_b.bundle");
+    let Some(bundle) = common::open("sample_b.bundle") else {
+        return;
+    };
     let resolver = Resolver::new(&bundle);
     let scene = Scene::build(&resolver).expect("scene");
     let hips = scene.find_by_path("Armature/Hips").expect("Armature/Hips");
@@ -100,7 +108,9 @@ fn paths_are_stable_and_resolvable() {
 
 #[test]
 fn components_resolve() {
-    let bundle = common::open("sample_b.bundle");
+    let Some(bundle) = common::open("sample_b.bundle") else {
+        return;
+    };
     let resolver = Resolver::new(&bundle);
     let scene = Scene::build(&resolver).expect("scene");
     let (mut skinned, mut plain, mut animators, mut monos) = (0, 0, 0, 0);

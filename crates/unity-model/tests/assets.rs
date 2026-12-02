@@ -11,7 +11,9 @@ use unity_model::Resolver;
 
 /// Decode every texture to PNG and compare the IHDR size with the declared size.
 fn textures(name: &str, expected: usize) {
-    let bundle = common::open(name);
+    let Some(bundle) = common::open(name) else {
+        return;
+    };
     let resolver = Resolver::new(&bundle);
     let objects = resolver.of_class(ids::TEXTURE_2D);
     assert_eq!(objects.len(), expected, "{name}: texture count");
@@ -48,7 +50,9 @@ fn textures(name: &str, expected: usize) {
 
 /// Check the vertex-buffer and index invariants of every mesh.
 fn meshes(name: &str) {
-    let bundle = common::open(name);
+    let Some(bundle) = common::open(name) else {
+        return;
+    };
     let resolver = Resolver::new(&bundle);
     let objects = resolver.of_class(ids::MESH);
     assert!(!objects.is_empty());

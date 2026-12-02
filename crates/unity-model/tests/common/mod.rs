@@ -4,11 +4,14 @@
 use std::path::PathBuf;
 use unity_io::{Bundle, Val};
 
-/// Open a sample bundle from `/tmp/sm4task`.
-pub fn open(name: &str) -> Bundle {
+/// Open a sample bundle from `/tmp/sm4task`; `None` (with a note) when it is not installed.
+pub fn open(name: &str) -> Option<Bundle> {
     let p = PathBuf::from("/tmp/sm4task").join(name);
-    assert!(p.exists(), "sample bundle {} is missing", p.display());
-    Bundle::open(&p).expect("open sample bundle")
+    if !p.exists() {
+        eprintln!("skipping: {} is missing", p.display());
+        return None;
+    }
+    Some(Bundle::open(&p).expect("open sample bundle"))
 }
 
 /// Structural equality that ignores the integer/bool/float width a `Val` was read as.
