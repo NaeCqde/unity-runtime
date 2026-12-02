@@ -43,6 +43,7 @@ mod node;
 mod parser;
 mod quoted;
 mod scalar;
+mod span;
 mod syntax;
 
 pub use document::{parse, UnityDocument, HEADER};
@@ -50,3 +51,4 @@ pub use emit::{node_to_string, to_string};
 pub use error::ParseError;
 pub use node::{Map, Node, Number, QuoteStyle, Text};
 pub use scalar::{format_f32, format_f64};
+pub use span::{MapEntry, PathStep, SeqEntry, Span};

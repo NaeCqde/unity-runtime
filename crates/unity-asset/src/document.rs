@@ -1,10 +1,10 @@
 //! One Unity object of a text asset: its framing, its original text and its field tree.
 
 use unity_io::Val;
-use unity_yaml::UnityDocument;
+use unity_yaml::{Node, Span, UnityDocument};
 use unity_yaml_bridge::node_to_val;
 
-use crate::spelling;
+use crate::{spelling, splice};
 
 /// One `--- !u!<class> &<file id>` document of a text asset.
 ///
@@ -26,6 +26,10 @@ pub struct TextDocument {
     pristine: bool,
     /// The node tree of an edit that kept the spelling (see [`TextDocument::set_document`]).
     edited: Option<UnityDocument>,
+    /// The nodes as parsed, and where each of them sits in `source`: an edit is spliced into
+    /// that text, so every byte outside the edited value stays as Unity wrote it.
+    base: Node,
+    spans: Span,
 }
 
 impl TextDocument {
@@ -33,6 +37,8 @@ impl TextDocument {
     pub fn new(doc: UnityDocument, source: impl Into<String>) -> TextDocument {
         let val = node_to_val(&doc.body);
         TextDocument {
+            base: doc.body.clone(),
+            spans: doc.spans().clone(),
             doc,
             source: source.into(),
             val,
@@ -111,7 +117,19 @@ impl TextDocument {
         if self.pristine {
             return self.source.clone();
         }
-        write_document(&self.to_document())
+        match self.spliced() {
+            Some(spliced) => spliced.text,
+            None => write_document(&self.to_document()),
+        }
+    }
+
+    /// The text of an edited document, with what writing it took (see [`crate::splice`]).
+    ///
+    /// `None` when no span of the document could be spliced: it is re-emitted whole, and only
+    /// its own `--- !u!` marker and fields can change.
+    pub fn spliced(&self) -> Option<splice::Spliced> {
+        let edited = self.edited.as_ref()?;
+        splice::write(&self.source, &self.base, &self.spans, &edited.body)
     }
 
     /// The document as a parsed node tree: Unity's spelling while untouched, the edited nodes

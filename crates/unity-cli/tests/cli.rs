@@ -1219,3 +1219,218 @@ fn get_resolves_the_document_that_holds_the_field() {
         "stderr: {err}"
     );
 }
+
+/// The PrefabInstance of `2022/scene_prefab_instance.unity` whose `- target:` lines are wide.
+const PREFAB_INSTANCE: &str = "489967614";
+
+#[test]
+fn set_splices_the_value_and_leaves_the_rest_of_the_bytes() {
+    let dir = temp_dir("set-splice");
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let source = fixture("2022/scene_prefab_instance.unity");
+    let before = std::fs::read_to_string(&source).expect("read the fixture");
+    let input = dir.join("in.unity");
+    std::fs::write(&input, &before).expect("write the copy");
+    let out = dir.join("out.unity");
+    let (input, out) = (
+        input.to_str().expect("utf-8 path"),
+        out.to_str().expect("utf-8 path"),
+    );
+    let report = json_of(&[
+        "set",
+        input,
+        "--path-id",
+        PREFAB_INSTANCE,
+        "--field",
+        "m_Modification/m_Modifications[0]/propertyPath",
+        "--value",
+        "SomeName",
+        "--out",
+        out,
+        "--json",
+    ]);
+    assert_eq!(
+        report["field"],
+        "m_Modification/m_Modifications[0]/propertyPath"
+    );
+    assert_eq!(report["changed"], true);
+    assert_eq!(report["documentsChanged"], 1);
+    // Nothing went through the emitter: the value's own span was rewritten.
+    assert_eq!(report["bytesReRendered"], 0);
+    assert_eq!(report["reRendered"], serde_json::json!([]));
+    let after = std::fs::read_to_string(out).expect("read the output");
+    assert_eq!(report["bytes"].as_u64(), Some(after.len() as u64));
+
+    let (old, new) = (chunks(&before), chunks(&after));
+    assert_eq!(old.len(), new.len());
+    let differing: Vec<usize> = old
+        .iter()
+        .zip(&new)
+        .enumerate()
+        .filter(|(_, (a, b))| a != b)
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(differing.len(), 1, "documents {differing:?} changed");
+    assert_eq!(
+        changed_lines(&old[differing[0]], &new[differing[0]]),
+        ["      propertyPath: SomeName".to_owned()]
+    );
+    // Unity's wide `- target:` lines keep Unity's bytes (a re-emit would wrap them at 80).
+    let targets = |text: &str| -> Vec<String> {
+        text.lines()
+            .filter(|l| l.trim_start().starts_with("- target: {"))
+            .map(str::to_owned)
+            .collect()
+    };
+    assert_eq!(targets(&before), targets(&after));
+    assert_eq!(std::fs::read_to_string(input).expect("read"), before);
+}
+
+#[test]
+fn set_reports_the_entry_it_re_rendered() {
+    let dir = temp_dir("set-rerender");
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let before = concat!(
+        "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n",
+        "--- !u!4 &1\nTransform:\n  m_Children: []\n  m_Layer: 0\n",
+    );
+    let input = dir.join("in.unity");
+    std::fs::write(&input, before).expect("write the input");
+    let out = dir.join("out.unity");
+    let (input, out) = (
+        input.to_str().expect("utf-8 path"),
+        out.to_str().expect("utf-8 path"),
+    );
+    // Eight references do not fit on one line, so the emitter re-renders the entry and says so.
+    let report = json_of(&[
+        "set",
+        input,
+        "--field",
+        "m_Children",
+        "--value",
+        "[{fileID: 1}, {fileID: 2}, {fileID: 3}, {fileID: 4}, {fileID: 5}, {fileID: 6}, \
+         {fileID: 7}, {fileID: 8}]",
+        "--out",
+        out,
+        "--json",
+    ]);
+    assert_eq!(report["reRendered"], serde_json::json!(["m_Children"]));
+    assert_eq!(
+        report["bytesReRendered"].as_u64(),
+        Some("m_Children: []".len() as u64)
+    );
+    assert_eq!(report["new"].as_array().map(Vec::len), Some(8));
+    let after = std::fs::read_to_string(out).expect("read the output");
+    // The emitter's spelling of the entry: a flow sequence, broken after a comma past 80.
+    assert!(
+        after.contains("  m_Children: [{fileID: 1}, {fileID: 2}, {fileID: 3}, {fileID: 4}, {fileID: 5}, {fileID: 6},\n    {fileID: 7}, {fileID: 8}]\n"),
+        "{after}"
+    );
+    assert!(after.ends_with("  m_Layer: 0\n"), "{after}");
+    // What it wrote reads back as the value that was asked for.
+    let got = json_of(&["get", out, "--field", "m_Children", "--json"]);
+    assert_eq!(got["value"].as_array().map(Vec::len), Some(8));
+}
+
+#[test]
+fn set_out_dash_puts_the_document_on_stdout_and_the_report_on_stderr() {
+    let source = fixture("2022/scene_prefab_instance.unity");
+    let before = std::fs::read_to_string(&source).expect("read the fixture");
+    let out = unity(&[
+        "set",
+        &source,
+        "--path-id",
+        PREFAB_INSTANCE,
+        "--field",
+        "m_Modification/m_Modifications[0]/propertyPath",
+        "--value",
+        "SomeName",
+        "--out",
+        "-",
+    ]);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8(out.stdout).expect("stdout is the document");
+    assert_eq!(text.len(), before.len() + "SomeName".len() - "m_Name".len());
+    assert_eq!(text.lines().count(), before.lines().count());
+    assert!(text.contains("      propertyPath: SomeName\n"), "{text}");
+    // The report is on stderr, so a pipe carries the file and nothing else.
+    let report = String::from_utf8_lossy(&out.stderr);
+    assert!(report.contains("wrote stdout"), "stderr: {report}");
+    assert!(!text.contains("wrote stdout"), "{text}");
+}
+
+#[test]
+fn set_refuses_json_with_stdout() {
+    let source = fixture("2022/scene_prefab_instance.unity");
+    let out = unity(&[
+        "set",
+        &source,
+        "--path-id",
+        PREFAB_INSTANCE,
+        "--field",
+        "m_Modification/m_Modifications[0]/propertyPath",
+        "--value",
+        "SomeName",
+        "--out",
+        "-",
+        "--json",
+    ]);
+    assert!(
+        !out.status.success(),
+        "the report and the file share stdout"
+    );
+    assert!(out.stdout.is_empty(), "{:?}", out.stdout);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("pass a file to --out"), "stderr: {err}");
+}
+
+#[cfg(unix)]
+#[test]
+fn set_writes_a_named_pipe_in_one_pass() {
+    let dir = temp_dir("set-fifo");
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let fifo = dir.join("out.unity");
+    use std::os::unix::fs::FileTypeExt;
+    let made = Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .expect("run mkfifo");
+    assert!(made.success(), "mkfifo");
+    let source = fixture("2022/scene_prefab_instance.unity");
+    let before = std::fs::read_to_string(&source).expect("read the fixture");
+    let reader = {
+        let fifo = fifo.clone();
+        std::thread::spawn(move || std::fs::read(&fifo))
+    };
+    let out = unity(&[
+        "set",
+        &source,
+        "--path-id",
+        PREFAB_INSTANCE,
+        "--field",
+        "m_Modification/m_Modifications[0]/propertyPath",
+        "--value",
+        "SomeName",
+        "--out",
+        fifo.to_str().expect("utf-8 path"),
+    ]);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8(reader.join().expect("reader").expect("read the pipe"))
+        .expect("utf-8 down the pipe");
+    assert_eq!(text.len(), before.len() + "SomeName".len() - "m_Name".len());
+    assert!(text.contains("      propertyPath: SomeName\n"), "{text}");
+    assert_eq!(text.lines().count(), before.lines().count());
+    // Nothing was left behind at the pipe's path: the bytes went down it.
+    assert!(std::fs::metadata(&fifo)
+        .expect("metadata")
+        .file_type()
+        .is_fifo());
+}

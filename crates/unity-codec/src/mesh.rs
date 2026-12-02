@@ -1,6 +1,6 @@
 //! The `Mesh` view the codec works on, built from the generic [`Val`] tree of a Mesh object.
 //!
-//! Only what a caller needs is kept: the vertex channels, the raw vertex data
+//! Only the buffers a caller rewrites are kept: the vertex channels, the raw vertex data
 //! (`m_VertexData.m_DataSize`, all streams concatenated), the index buffer and the submeshes.
 //! [`Mesh::patch_val`] writes changed buffers back into a `Val` that was read from the same object,
 //! so everything else in the object (shapes, bind poses, bounds, ...) stays exactly as it was.

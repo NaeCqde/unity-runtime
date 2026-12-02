@@ -1,4 +1,7 @@
 //! The block-structure parser: mappings, sequences and the scalar forms below them.
+//!
+//! Every parse function returns the node together with the [`Span`] of its own text, so a
+//! writer can replace one value and leave the rest of the document's bytes alone.
 
 use crate::error::{ParseError, Res};
 use crate::flow::{parse_flow, Locator, Scan};
@@ -6,6 +9,7 @@ use crate::lines::Line;
 use crate::node::{Map, Node, QuoteStyle, Text};
 use crate::quoted::{block_value, decode_quoted, quote_end};
 use crate::scalar::plain_node;
+use crate::span::{MapEntry, Parsed, SeqEntry, Span};
 use crate::syntax::{is_comment_or_empty, is_seq_entry, split_key, strip_plain};
 
 /// Maximum block nesting (guards the recursion against hostile input).
@@ -42,21 +46,29 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// One past the last content byte of the line last consumed.
+    fn last_end(&self) -> usize {
+        self.pos
+            .checked_sub(1)
+            .and_then(|i| self.lines.get(i))
+            .map_or(0, |l| l.start + l.full.trim_end().len())
+    }
+
     /// Parse the whole body as one block node; `None` when it is empty.
-    pub fn parse_root(&mut self) -> Res<Option<Node>> {
+    pub fn parse_root(&mut self) -> Res<Option<Parsed>> {
         self.skip_trivia();
         if self.pos >= self.lines.len() {
             return Ok(None);
         }
-        let node = self.parse_block()?;
+        let parsed = self.parse_block()?;
         self.skip_trivia();
         if let Some(l) = self.lines.get(self.pos) {
             return Err(Self::err(l, 0, "unexpected content (bad indentation?)"));
         }
-        Ok(Some(node))
+        Ok(Some(parsed))
     }
 
-    fn parse_block(&mut self) -> Res<Node> {
+    fn parse_block(&mut self) -> Res<Parsed> {
         let line = self.lines[self.pos];
         if line.text.starts_with('\t') {
             return Err(Self::err(&line, 0, "tabs are not allowed for indentation"));
@@ -65,7 +77,7 @@ impl<'a> Parser<'a> {
         if self.depth > MAX_DEPTH {
             return Err(Self::err(&line, 0, "document nested too deeply"));
         }
-        let node = if is_seq_entry(line.text) {
+        let parsed = if is_seq_entry(line.text) {
             self.parse_seq(line.indent)
         } else if self.key_of(&line)?.is_some() {
             self.parse_map(line.indent)
@@ -77,15 +89,16 @@ impl<'a> Parser<'a> {
             ))
         };
         self.depth -= 1;
-        node
+        parsed
     }
 
     fn key_of(&self, line: &Line<'a>) -> Res<Option<(String, usize)>> {
         split_key(line.text).map_err(|e| Self::err(line, e.column - 1, e.message))
     }
 
-    fn parse_map(&mut self, indent: usize) -> Res<Node> {
+    fn parse_map(&mut self, indent: usize) -> Res<Parsed> {
         let mut entries = Map::new();
+        let mut spans = Vec::new();
         loop {
             self.skip_trivia();
             let Some(line) = self.lines.get(self.pos).copied() else {
@@ -100,14 +113,29 @@ impl<'a> Parser<'a> {
             let Some((key, off)) = self.key_of(&line)? else {
                 return Err(Self::err(&line, 0, "expected 'key: value'"));
             };
+            let key_start = line.start + line.col;
+            // The key's own text ends at the `:` that closes it.
+            let key_end = key_start + line.text[..off].trim_end().len().saturating_sub(1);
             let value = self.parse_value(indent, &line.text[off..], off, true)?;
-            entries.push((key, value));
+            entries.push((key.clone(), value.node));
+            spans.push(MapEntry {
+                key,
+                key_start,
+                key_end,
+                value: value.span,
+            });
         }
-        Ok(Node::Map(entries))
+        let start = spans.first().map_or(0, |e| e.key_start);
+        let end = self.last_end();
+        Ok(Parsed {
+            node: Node::Map(entries),
+            span: Span::map(start, end, spans),
+        })
     }
 
-    fn parse_seq(&mut self, indent: usize) -> Res<Node> {
+    fn parse_seq(&mut self, indent: usize) -> Res<Parsed> {
         let mut items = Vec::new();
+        let mut spans = Vec::new();
         loop {
             self.skip_trivia();
             let Some(line) = self.lines.get(self.pos).copied() else {
@@ -119,6 +147,7 @@ impl<'a> Parser<'a> {
             if line.indent > indent {
                 return Err(Self::err(&line, 0, "unexpected indentation"));
             }
+            let dash = line.start + line.col;
             let after = &line.text[1..];
             let off = 1 + after.len() - after.trim_start_matches(' ').len();
             let rest = &line.text[off..];
@@ -136,13 +165,28 @@ impl<'a> Parser<'a> {
             } else {
                 self.parse_value(indent, rest, off, false)?
             };
-            items.push(item);
+            items.push(item.node);
+            spans.push(SeqEntry {
+                dash: Some(dash),
+                value: item.span,
+            });
         }
-        Ok(Node::Seq(items))
+        let start = spans.first().and_then(|e| e.dash).unwrap_or(0);
+        let end = self.last_end();
+        Ok(Parsed {
+            node: Node::Seq(items),
+            span: Span::seq(start, end, spans),
+        })
     }
 
     /// The value on the following lines (after `key:` or `-` with nothing behind it).
-    fn parse_child(&mut self, parent: usize, in_map: bool) -> Res<Node> {
+    fn parse_child(&mut self, parent: usize, in_map: bool) -> Res<Parsed> {
+        // An empty value: the span is the blank run behind the `:` or the `-`.
+        let here = self.lines[self.pos];
+        let span = Span::scalar(
+            here.start + here.full.trim_end().len(),
+            here.start + here.full.len(),
+        );
         self.pos += 1;
         self.skip_trivia();
         match self.lines.get(self.pos) {
@@ -150,13 +194,22 @@ impl<'a> Parser<'a> {
             Some(n) if in_map && n.indent == parent && is_seq_entry(n.text) => {
                 self.parse_seq(parent)
             }
-            _ => Ok(Node::Null),
+            _ => Ok(Parsed {
+                node: Node::Null,
+                span,
+            }),
         }
     }
 
     /// Parse the value starting at `rest` (offset `off` in the current line's text).
     /// `parent` is the indent of the owning mapping, or of the `-` of a sequence item.
-    fn parse_value(&mut self, parent: usize, rest: &'a str, off: usize, in_map: bool) -> Res<Node> {
+    fn parse_value(
+        &mut self,
+        parent: usize,
+        rest: &'a str,
+        off: usize,
+        in_map: bool,
+    ) -> Res<Parsed> {
         if is_comment_or_empty(rest) {
             return self.parse_child(parent, in_map);
         }
@@ -164,21 +217,21 @@ impl<'a> Parser<'a> {
         match rest.as_bytes()[0] {
             b'{' | b'[' => self.parse_flow_value(rest, off),
             b'"' | b'\'' => self.parse_quoted(parent, rest, off),
-            b'|' | b'>' => self.parse_block_scalar(parent, rest),
+            b'|' | b'>' => self.parse_block_scalar(parent, rest, off),
             b'&' | b'*' | b'!' | b'@' | b'`' | b'%' => Err(Self::err(
                 &line,
                 off,
                 "anchors, aliases, tags and reserved indicators are not supported",
             )),
-            _ => Ok(self.parse_plain(parent, rest)),
+            _ => Ok(self.parse_plain(parent, rest, off)),
         }
     }
 
-    fn parse_flow_value(&mut self, rest: &'a str, off: usize) -> Res<Node> {
+    fn parse_flow_value(&mut self, rest: &'a str, off: usize) -> Res<Parsed> {
         let first = self.lines[self.pos];
         let mut joined = rest.to_owned();
         let mut loc = Locator::default();
-        loc.push(0, first.no, first.col + off);
+        loc.push(0, first.no, first.col + off, first.start + first.col + off);
         let mut scan = Scan::default();
         let mut closed = scan.feed(rest);
         while !closed {
@@ -187,22 +240,22 @@ impl<'a> Parser<'a> {
                 return Err(Self::err(&first, off, "unterminated flow collection"));
             };
             joined.push('\n');
-            loc.push(joined.len(), l.no, 0);
+            loc.push(joined.len(), l.no, 0, l.start);
             joined.push_str(l.full);
             closed = scan.feed(l.full);
         }
-        let (node, end) = parse_flow(&joined, &loc)?;
+        let (parsed, end) = parse_flow(&joined, &loc)?;
         let tail = &joined[end..];
         if !is_comment_or_empty(tail) {
             let last = self.lines[self.pos];
             return Err(ParseError::new(
                 last.no,
-                last.full.len() - tail.len() + 1,
+                last.full.len().saturating_sub(tail.len()) + 1,
                 "unexpected text after flow collection",
             ));
         }
         self.pos += 1;
-        Ok(node)
+        Ok(parsed)
     }
 
     /// Continuation lines (more indented than `parent`, blank lines included) following
@@ -231,16 +284,23 @@ impl<'a> Parser<'a> {
         out
     }
 
-    fn parse_plain(&mut self, parent: usize, rest: &'a str) -> Node {
+    fn parse_plain(&mut self, parent: usize, rest: &'a str, off: usize) -> Parsed {
+        let line = self.lines[self.pos];
+        let start = line.start + line.col + off;
         let (first, commented) = strip_plain(rest);
-        let lines = if commented {
+        if commented {
             self.pos += 1;
-            Vec::new()
-        } else {
-            self.continuation(parent, true)
-        };
+            return Parsed {
+                node: plain_node(first),
+                span: Span::scalar(start, start + first.len()),
+            };
+        }
+        let lines = self.continuation(parent, true);
         if lines.is_empty() {
-            return plain_node(first);
+            return Parsed {
+                node: plain_node(first),
+                span: Span::scalar(start, start + first.len()),
+            };
         }
         let mut value = first.to_owned();
         let mut raw = rest.trim_end().to_owned();
@@ -263,11 +323,15 @@ impl<'a> Parser<'a> {
             blanks = 0;
             value.push_str(t);
         }
-        Node::Str(Text::from_source(value, None, raw))
+        Parsed {
+            node: Node::Str(Text::from_source(value, None, raw)),
+            span: Span::scalar(start, self.last_end()),
+        }
     }
 
-    fn parse_quoted(&mut self, parent: usize, rest: &'a str, off: usize) -> Res<Node> {
+    fn parse_quoted(&mut self, parent: usize, rest: &'a str, off: usize) -> Res<Parsed> {
         let first = self.lines[self.pos];
+        let start = first.start + first.col + off;
         let style = if rest.starts_with('"') {
             QuoteStyle::Double
         } else {
@@ -316,12 +380,17 @@ impl<'a> Parser<'a> {
                 "unexpected text after quoted scalar",
             ));
         }
+        let end = tail_line.start + tail_line.full.len() - tail.len();
         self.pos += 1;
-        Ok(Node::Str(Text::from_source(value, Some(style), raw)))
+        Ok(Parsed {
+            node: Node::Str(Text::from_source(value, Some(style), raw)),
+            span: Span::scalar(start, end),
+        })
     }
 
-    fn parse_block_scalar(&mut self, parent: usize, rest: &'a str) -> Res<Node> {
+    fn parse_block_scalar(&mut self, parent: usize, rest: &'a str, off: usize) -> Res<Parsed> {
         let first = self.lines[self.pos];
+        let start = first.start + first.col + off;
         let header = rest.trim_end();
         let (head, _) = strip_plain(header);
         let literal = head.starts_with('|');
@@ -359,7 +428,11 @@ impl<'a> Parser<'a> {
         } else {
             QuoteStyle::Folded
         };
-        Ok(Node::Str(Text::from_source(value, Some(style), raw)))
+        let end = self.last_end();
+        Ok(Parsed {
+            node: Node::Str(Text::from_source(value, Some(style), raw)),
+            span: Span::scalar(start, end),
+        })
     }
 
     /// Lines belonging to a block scalar: blank or indented deeper than `parent`.

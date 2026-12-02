@@ -1,9 +1,18 @@
 //! `unity set`: change one field of one text document and write the file back.
 //!
-//! The edit goes into the document's parsed nodes, not into its field tree, so the document is
-//! re-emitted with the spelling Unity wrote (`{fileID: 0}` stays one line, an integer stays an
-//! integer): only the edited line changes. Every other document of the file is echoed from the
-//! chunk it came from, so it cannot change at all.
+//! The edit goes into the document's parsed nodes, not into its field tree, and the document
+//! is written by splicing: the parser recorded where the edited value's own text sits, so that
+//! range is replaced and every other byte of the file stays as Unity wrote it — including the
+//! wrapping, quoting and indentation choices our emitter would make differently. Every other
+//! document of the file is echoed from the chunk it came from, so it cannot change at all.
+//!
+//! When the new value cannot be written inside the old range (a block collection where a
+//! scalar was, or a flow collection long enough for the emitter to wrap), the emitter
+//! re-renders the enclosing entry, and `--json` reports it (`bytesReRendered`, `reRendered`).
+//!
+//! The result goes to a regular file (`--out`, `--in-place`), to stdout (`--out -`), or down a
+//! non-regular sink such as a named pipe or `/dev/fd/N`, which is written sequentially in one
+//! pass: no seek, no temp file and rename, no reading the path back.
 //!
 //! The kinds the command line can write are the ones the text dialect spells without guessing:
 //! `int`, `float`, `string`, `bool`, a whole struct or array from a flow literal, and a
@@ -16,11 +25,14 @@ use crate::input::Input;
 use crate::output::print_json;
 use crate::select;
 use crate::value;
+mod literal;
 use anyhow::{anyhow, bail, Context, Result};
+use literal::{one_line, plan};
 use serde_json::json;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use unity_asset::{lookup, node_get, node_set, FieldPath, Kind, TextDocument};
-use unity_yaml::{Node, Number};
+use unity_asset::{lookup, node_get, node_set, FieldPath, TextDocument};
+use unity_yaml::Node;
 
 /// The arguments of `unity set`.
 pub struct Args<'a> {
@@ -36,7 +48,7 @@ pub struct Args<'a> {
     pub value: &'a str,
     /// `auto` (keep the field's kind) or one of `int`, `float`, `string`, `bool`.
     pub kind: &'a str,
-    /// The file to write.
+    /// The file to write, `-` for stdout, or a pipe to write down.
     pub out: Option<&'a Path>,
     /// Write over the input file.
     pub in_place: bool,
@@ -75,6 +87,7 @@ pub fn run(args: Args<'_>) -> Result<()> {
         bail!("{label}: `{path}` cannot be written: the field tree and the text disagree");
     }
     asset.documents_mut()[at].set_document(doc);
+    let spliced = asset.documents()[at].spliced();
     let after: Vec<String> = asset
         .documents()
         .iter()
@@ -85,8 +98,16 @@ pub fn run(args: Args<'_>) -> Result<()> {
         .map_err(|e| anyhow!("{label}: the edit removed `{path}`: {e}"))?
         .clone();
     let changed = !new.identical(&old);
+    // The emitter re-renders the whole document only when no span of it could be spliced.
+    let (bytes_re_rendered, re_rendered) = match &spliced {
+        Some(spliced) => (spliced.bytes_re_rendered, spliced.re_rendered.clone()),
+        None => (
+            asset.documents()[at].source().len(),
+            vec!["<document>".to_owned()],
+        ),
+    };
     let text = asset.to_text();
-    std::fs::write(&target, &text).with_context(|| format!("writing {}", target.display()))?;
+    write_text(&target, &text)?;
     if args.json {
         return print_json(&json!({
             "pathId": asset.documents()[at].file_id(),
@@ -97,44 +118,119 @@ pub fn run(args: Args<'_>) -> Result<()> {
             "changed": changed,
             "bytes": text.len(),
             "documentsChanged": documents_changed,
+            "bytesReRendered": bytes_re_rendered,
+            "reRendered": re_rendered,
         }));
     }
-    println!(
+    // With `--out -` the document owns stdout, so the report goes to stderr.
+    let mut stdout = std::io::stdout();
+    let mut stderr = std::io::stderr();
+    let say: &mut dyn Write = match target {
+        Destination::Stdout => &mut stderr,
+        _ => &mut stdout,
+    };
+    writeln!(
+        say,
         "{label} {}: {} -> {}",
         path,
         value::show(&old),
         value::show(&new)
-    );
-    println!(
+    )?;
+    writeln!(
+        say,
         "wrote {} ({} bytes, {} of {} document(s) changed{})",
-        target.display(),
+        target.describe(),
         text.len(),
         documents_changed,
         before.len(),
         if changed { "" } else { ", value unchanged" }
-    );
+    )?;
+    if !re_rendered.is_empty() {
+        writeln!(
+            say,
+            "re-rendered {bytes_re_rendered} byte(s) with the emitter: {}",
+            re_rendered.join(", ")
+        )?;
+    }
     Ok(())
 }
 
+/// Where `set` writes its result.
+enum Destination {
+    /// A regular file, created or overwritten.
+    File(PathBuf),
+    /// A non-regular sink (a named pipe, `/dev/fd/N`, `/dev/stdout`, …): one sequential write.
+    Stream(PathBuf),
+    /// Standard output (`--out -`).
+    Stdout,
+}
+
+impl Destination {
+    /// The destination, for a message.
+    fn describe(&self) -> String {
+        match self {
+            Destination::File(path) | Destination::Stream(path) => path.display().to_string(),
+            Destination::Stdout => "stdout".to_owned(),
+        }
+    }
+}
+
+/// Write `text` to `destination`.
+fn write_text(destination: &Destination, text: &str) -> Result<()> {
+    match destination {
+        Destination::File(path) => {
+            std::fs::write(path, text).with_context(|| format!("writing {}", path.display()))
+        }
+        // A pipe has no offset to seek and nothing to rename over: one `write` call, in order,
+        // and nothing is read back from the path to check it.
+        Destination::Stream(path) => {
+            std::fs::write(path, text).with_context(|| format!("writing {}", path.display()))
+        }
+        Destination::Stdout => {
+            let mut out = std::io::stdout().lock();
+            out.write_all(text.as_bytes())?;
+            out.flush()?;
+            Ok(())
+        }
+    }
+}
+
 /// The file to write, after the refusal rules of `--out` and `--in-place`.
-fn destination(args: &Args) -> Result<PathBuf> {
+fn destination(args: &Args) -> Result<Destination> {
     match (args.out, args.in_place) {
         (Some(out), false) => {
-            if out.exists() && !args.force {
-                bail!("{} exists: pass --force to overwrite it", out.display());
+            if out.as_os_str() == "-" {
+                if args.json {
+                    bail!("--json reports on stdout: pass a file to --out, not `-`");
+                }
+                return Ok(Destination::Stdout);
             }
-            Ok(out.to_path_buf())
+            match std::fs::metadata(out) {
+                Ok(meta) if meta.is_dir() => bail!("{} is a directory", out.display()),
+                // A named pipe or `/dev/fd/N` is not overwritten: the bytes go down it.
+                Ok(meta) if !meta.is_file() => Ok(Destination::Stream(out.to_path_buf())),
+                Ok(_) if !args.force => {
+                    bail!("{} exists: pass --force to overwrite it", out.display())
+                }
+                _ => Ok(Destination::File(out.to_path_buf())),
+            }
         }
         (None, true) => {
             let meta = std::fs::metadata(args.file)
                 .with_context(|| format!("reading {}", args.file.display()))?;
+            if !meta.is_file() {
+                bail!(
+                    "{} is not a regular file: pass --out <file> instead of --in-place",
+                    args.file.display()
+                );
+            }
             if meta.permissions().readonly() {
                 bail!(
                     "{} is read-only: pass --out <file> instead of --in-place",
                     args.file.display()
                 );
             }
-            Ok(args.file.to_path_buf())
+            Ok(Destination::File(args.file.to_path_buf()))
         }
         (None, false) => bail!(
             "pass --out <file> to write a new file, or --in-place to rewrite {}",
@@ -161,238 +257,4 @@ fn not_in_text(body: &Node, path: &FieldPath, label: &str) -> anyhow::Error {
         );
     }
     anyhow!("{label}: `{path}` is in the field tree but not in the text (the two disagree)")
-}
-
-/// The node to write for `value`, according to the current node and the requested kind.
-fn plan(path: &FieldPath, current: &Node, kind: &str, value: &str) -> Result<Node> {
-    let kind = if kind.eq_ignore_ascii_case("auto") {
-        Kind::of_node(current)
-    } else {
-        Kind::parse_target(kind).ok_or_else(|| {
-            anyhow!("unknown --kind {kind:?}: use auto, int, float, string or bool")
-        })?
-    };
-    match kind {
-        Kind::Ref => reference(path, current, value),
-        Kind::Bytes => bail!(
-            "cannot set `{path}`: it is a byte blob, which the text dialect only spells as a \
-             hexadecimal string (that would read back as a string)"
-        ),
-        Kind::Object | Kind::Array => container(path, current, kind, value),
-        Kind::Bool => bool_node(current, value),
-        Kind::Int => Ok(Node::int(parse_int(value)?)),
-        Kind::UInt => value
-            .trim()
-            .parse::<u64>()
-            .map(Node::uint)
-            .map_err(|_| anyhow!("cannot write `{value}` as an unsigned int")),
-        Kind::Float => float_node(value),
-        Kind::String => Ok(Node::str(value)),
-        Kind::Empty => Ok(Node::plain(value)),
-    }
-}
-
-/// A whole struct or array, from a flow literal (`{x: 0, y: 0}`, `[{fileID: 0}]`).
-fn container(path: &FieldPath, current: &Node, kind: Kind, value: &str) -> Result<Node> {
-    let what = if kind == Kind::Object {
-        "a struct"
-    } else {
-        "an array"
-    };
-    if !(value.starts_with('{') || value.starts_with('[')) {
-        bail!(
-            "cannot set `{path}`: it is {what}; pass a flow literal such as `{}`",
-            example(current)
-        );
-    }
-    let node = flow(value)?;
-    let matches = match kind {
-        Kind::Object => node.as_map().is_some(),
-        _ => node.as_seq().is_some(),
-    };
-    if !matches {
-        bail!("cannot set `{path}`: it is {what}, but `{value}` is not");
-    }
-    Ok(node)
-}
-
-/// `value` as the YAML node it spells (a flow collection, a scalar, ...).
-fn flow(value: &str) -> Result<Node> {
-    let wrapped = format!("{}--- !u!1 &1\nX: {value}\n", unity_yaml::HEADER);
-    parse_value(&wrapped, value)
-}
-
-/// `value` in block form: the same members one per line (`fileID: 1`).
-fn block(value: &str) -> Result<Node> {
-    let body: String = value.lines().map(|line| format!("  {line}\n")).collect();
-    let wrapped = format!("{}--- !u!1 &1\nX:\n{body}", unity_yaml::HEADER);
-    parse_value(&wrapped, value)
-}
-
-fn parse_value(wrapped: &str, what: &str) -> Result<Node> {
-    let docs = unity_yaml::parse(wrapped)
-        .map_err(|e| anyhow!("cannot read `{what}` as a YAML value: {e}"))?;
-    // A document's top-level key is its `Type:`; the body is the value under the key.
-    match docs.first() {
-        Some(doc) if doc.r#type == "X" => Ok(doc.body.clone()),
-        _ => Err(anyhow!("cannot read `{what}` as a YAML value")),
-    }
-}
-
-/// How a reference may be written, for the error messages.
-const REFERENCE_FORM: &str =
-    "`{fileID: N}` or `{fileID: N, guid: <32 hex>, type: N}`, or the same members one per line";
-
-/// A reference value, written the way Unity spells one.
-///
-/// A reference is `{fileID}`, `{fileID, guid, type}` or `{fileID, guid, type, …}` — one value,
-/// not a struct with members — so it is written as a single flow map with `fileID` first,
-/// whatever order the value used (`--value 'guid: …, fileID: 1'` still writes Unity's order).
-fn reference(path: &FieldPath, current: &Node, value: &str) -> Result<Node> {
-    // `{…}` and `[…]` are flow; a value that names members one per line is the block form.
-    let first = value.trim_start().chars().next();
-    let block_form = !matches!(first, Some('{' | '[')) && value.contains(':');
-    let parsed = if block_form {
-        block(value)?
-    } else {
-        flow(value)?
-    };
-    let Some(entries) = parsed.as_map() else {
-        bail!(
-            "cannot set `{path}`: it is the reference `{}`, so the value must be a reference too \
-             ({REFERENCE_FORM})",
-            one_line(current)
-        );
-    };
-    let member = |name: &str| entries.iter().find(|(key, _)| key == name).map(|(_, v)| v);
-    let Some(file) = member("fileID") else {
-        bail!(
-            "cannot set `{path}`: the value has no `fileID`, which every reference names \
-             ({REFERENCE_FORM})"
-        );
-    };
-    if file.as_i64().is_none() {
-        bail!(
-            "cannot set `{path}`: `fileID` must be an integer, not `{}`",
-            one_line(file)
-        );
-    }
-    if let Some(guid) = member("guid") {
-        let text = guid.scalar_text().unwrap_or_default();
-        if !is_guid(text) {
-            bail!("cannot set `{path}`: `guid` must be 32 hexadecimal digits, not `{text}`");
-        }
-    }
-    if let Some(kind) = member("type") {
-        if kind.as_i64().is_none() {
-            bail!(
-                "cannot set `{path}`: `type` must be an integer, not `{}`",
-                one_line(kind)
-            );
-        }
-    }
-    unity_yaml_bridge::reference(entries).ok_or_else(|| {
-        anyhow!(
-            "cannot set `{path}`: `{}` is not a reference",
-            one_line(&parsed)
-        )
-    })
-}
-
-/// 32 hexadecimal digits, Unity's spelling of a GUID.
-fn is_guid(text: &str) -> bool {
-    text.len() == 32 && text.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
-/// An integer literal (a float spelling with no fraction is accepted: `4.0` is `4`).
-fn parse_int(value: &str) -> Result<i64> {
-    let text = value.trim();
-    if let Ok(int) = text.parse::<i64>() {
-        return Ok(int);
-    }
-    if text == "true" || text == "false" {
-        bail!(
-            "cannot write `{text}` as an int: the text dialect spells booleans 0 and 1, so a bool \
-             field is an int field here; pass 1 or 0 (or --kind bool)"
-        );
-    }
-    match text.parse::<f64>() {
-        Ok(f) if f.fract() == 0.0 && f.is_finite() && f.abs() < 9.2e18 => Ok(f as i64),
-        Ok(_) => bail!("cannot write `{text}` as an int: it has a fractional part"),
-        Err(_) => bail!("cannot write `{text}` as an int: it is not a number"),
-    }
-}
-
-/// A float literal, kept exactly as written: an integral spelling would read back as an int.
-fn float_node(value: &str) -> Result<Node> {
-    let text = value.trim();
-    let special = matches!(text, "Infinity" | "-Infinity" | "NaN");
-    if !special && text.parse::<f64>().is_err() {
-        bail!("cannot write `{text}` as a float: it is not a number");
-    }
-    let fractional = text.contains('.') || text.contains('e') || text.contains('E') || special;
-    if !fractional {
-        bail!(
-            "cannot write `{text}` as a float: the text dialect would read it back as an int; \
-             write `{text}.0`"
-        );
-    }
-    Ok(Node::Float(Number::from_text(text)))
-}
-
-/// `true`/`false`, spelled `1`/`0` when the field is spelled that way (Unity's form).
-fn bool_node(current: &Node, value: &str) -> Result<Node> {
-    let flag = match value.trim() {
-        "true" | "1" => true,
-        "false" | "0" => false,
-        other => bail!("cannot write `{other}` as a bool: pass true, false, 1 or 0"),
-    };
-    Ok(match current {
-        Node::Bool(_) => Node::bool(flag),
-        _ => Node::int(i64::from(flag)),
-    })
-}
-
-/// A node on one line, however the emitter would wrap it.
-fn one_line(node: &Node) -> String {
-    unity_yaml::node_to_string(node, 0)
-        .trim()
-        .replace('\n', " ")
-}
-
-/// The shape of `node`, as an example of the literal [`container`] wants.
-fn example(node: &Node) -> String {
-    match node {
-        Node::Map(map) | Node::Flow(map) => format!(
-            "{{{}}}",
-            map.iter()
-                .map(|(key, item)| format!("{key}: {}", sample(item)))
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
-        Node::Seq(items) | Node::FlowSeq(items) => {
-            format!(
-                "[{}]",
-                items.iter().map(sample).collect::<Vec<_>>().join(", ")
-            )
-        }
-        other => sample(other),
-    }
-}
-
-/// A one-line stand-in for one value, for an example literal.
-fn sample(node: &Node) -> String {
-    match node {
-        Node::Null => "\"\"".to_owned(),
-        Node::Bool(_) | Node::Int(_) | Node::Float(_) => "0".to_owned(),
-        Node::Str(_) => "\"text\"".to_owned(),
-        Node::Seq(_) | Node::FlowSeq(_) => "[]".to_owned(),
-        Node::Map(map) | Node::Flow(map) => {
-            if map.iter().any(|(key, _)| key == "fileID") {
-                "{fileID: 0}".to_owned()
-            } else {
-                "{...}".to_owned()
-            }
-        }
-    }
 }

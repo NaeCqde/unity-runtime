@@ -9,6 +9,8 @@ pub(crate) struct Line<'a> {
     pub indent: usize,
     /// Byte column at which `text` starts in the physical line.
     pub col: usize,
+    /// Byte offset of `full` in the text [`split`] was given.
+    pub start: usize,
     /// The whole physical line without its line terminator.
     pub full: &'a str,
     /// The logical content: the line without indentation. After a `- ` sequence
@@ -43,6 +45,7 @@ pub(crate) fn split(src: &str) -> Vec<Line<'_>> {
     let mut out = Vec::new();
     let mut pieces = src.split('\n').peekable();
     let mut no = 0;
+    let mut start = 0;
     while let Some(piece) = pieces.next() {
         no += 1;
         if pieces.peek().is_none() && piece.is_empty() {
@@ -55,9 +58,11 @@ pub(crate) fn split(src: &str) -> Vec<Line<'_>> {
             no,
             indent,
             col: indent,
+            start,
             full,
             text,
         });
+        start += piece.len() + 1;
     }
     out
 }

@@ -63,7 +63,7 @@ fn instr(opcode: u16, words: &[Vec<u32>]) -> Vec<u32> {
 
 #[test]
 fn decodes_tokens_lengths_and_operands() {
-    // imul r0.x, v1.y, l(0x56319831)  |  iadd r0.z, r0.z, l(0x8f8df218)
+    // imul r0.x, v1.y, l(0x0f0f0f0f)  |  iadd r0.z, r0.z, l(0x01020304)
     let p = program(&[
         instr(
             0x26,

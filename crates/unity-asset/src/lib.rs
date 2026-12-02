@@ -53,6 +53,7 @@ mod kind;
 mod path;
 mod scene;
 pub mod spelling;
+mod splice;
 mod split;
 
 pub use asset::TextAsset;
@@ -61,4 +62,5 @@ pub use fidelity::{Difference, Fidelity, Loss};
 pub use kind::Kind;
 pub use path::{lookup, lookup_mut, node_get, node_set, paths_of, FieldPath, LookupError, Step};
 pub use scene::{scene_val, tag_index, SceneObject};
+pub use splice::Spliced;
 pub use split::{split, Split};

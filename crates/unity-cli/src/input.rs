@@ -97,6 +97,8 @@ impl Input {
     }
 
     fn text(path: &Path) -> Result<Input> {
+        // Read to EOF (`read_to_string`), never stat-and-seek: a non-regular input — a FIFO,
+        // `/dev/fd/N`, `/dev/stdin` — has no length to check and no offset to return to.
         Ok(Input::Text {
             path: path.to_path_buf(),
             asset: TextAsset::read(path)?,
