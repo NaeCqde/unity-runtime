@@ -1,0 +1,179 @@
+name: ci
+
+# Every push and every pull request: the tests on Windows, macOS and Linux, then one build per platform
+# (the arm64 ones too) and the release. A version tag (`git tag v0.1.0 && git push --tags`), or a run
+# started by hand from the Actions tab with a tag name, makes the release of that tag. Any other push to
+# main updates the pre-release `latest` (its tag moves to the pushed commit). A pull request publishes
+# nothing.
+on:
+    push:
+        paths-ignore:
+            - "**.md"
+            - "LICENSE*"
+            - "docs/**"
+            - ".gitignore"
+            - ".gitattributes"
+            - ".editorconfig"
+            - ".vscode/**"
+            - ".github/workflows/security.yml"
+            - "**/.DS_Store"
+        branches: ["**"]
+        tags:
+            - "v*"
+    pull_request:
+        paths-ignore:
+            - "**.md"
+            - "LICENSE*"
+            - "docs/**"
+            - ".gitignore"
+            - ".gitattributes"
+            - ".editorconfig"
+            - ".vscode/**"
+            - ".github/workflows/security.yml"
+            - "**/.DS_Store"
+    workflow_dispatch:
+        inputs:
+            tag:
+                description: "Tag of the release to create (made from the selected branch if it does not exist)"
+                required: true
+
+permissions:
+    contents: read
+
+# A newer run on the same branch or tag cancels the one that is still going.
+concurrency:
+    group: ci-${{ github.ref }}
+    cancel-in-progress: true
+
+env:
+    RUST_BACKTRACE: 1
+
+jobs:
+    test:
+        name: Test - ${{ matrix.os }}
+        strategy:
+            fail-fast: false
+            matrix:
+                os: [windows-latest, macos-latest, ubuntu-latest]
+        runs-on: ${{ matrix.os }}
+        steps:
+            - uses: actions/checkout@v4
+            - uses: dtolnay/rust-toolchain@stable
+            - uses: Swatinem/rust-cache@v2
+            - name: Test
+              run: cargo test --locked
+            - name: Build
+              run: cargo build --locked --release
+
+    # One build and archive per platform, after the tests passed. Every platform builds for itself on a
+    # GitHub-hosted runner: `macos-latest` is the arm64 Mac (macOS 14 or newer; the `macos-14` label is not
+    # available to this account) and `ubuntu-24.04-arm` the arm64 Linux one, so no
+    # `--target` is passed. https://github.com/actions/runner-images
+    package:
+        name: Build - ${{ matrix.platform.os-name }}
+        needs: [test]
+        if: ${{ !cancelled() && needs.test.result == 'success' }}
+        strategy:
+            fail-fast: false
+            matrix:
+                platform:
+                    - os-name: Linux-x86_64
+                      runs-on: ubuntu-latest
+                      executable: unity
+                    - os-name: Linux-aarch64
+                      runs-on: ubuntu-24.04-arm
+                      executable: unity
+                    - os-name: Windows-x86_64
+                      runs-on: windows-latest
+                      executable: unity.exe
+                    - os-name: macOS-aarch64
+                      runs-on: macos-latest
+                      executable: unity
+        runs-on: ${{ matrix.platform.runs-on }}
+        steps:
+            - uses: actions/checkout@v4
+            - uses: dtolnay/rust-toolchain@stable
+            - uses: Swatinem/rust-cache@v2
+              with:
+                  key: ${{ matrix.platform.os-name }}
+            - name: Build
+              run: cargo build --locked --release
+
+            # Run the executable that was built: its help exits 0 when the binary is whole.
+            - name: Smoke test
+              shell: bash
+              run: ./target/release/${{ matrix.platform.executable }} --help > /dev/null
+
+            # One file per platform, uploaded as it is (no archive): <program>-<platform>[.exe], and its SHA-256
+            # next to it.
+            - name: Package
+              shell: bash
+              run: |
+                  mkdir out
+                  asset="unity-rs-${{ matrix.platform.os-name }}"
+                  exe="target/release/${{ matrix.platform.executable }}"
+                  case "$exe" in *.exe) asset="$asset.exe" ;; esac
+                  cp "$exe" "out/$asset"
+                  (cd out && { sha256sum "$asset" 2>/dev/null || shasum -a 256 "$asset"; } > "$asset.sha256")
+            - uses: actions/upload-artifact@v4
+              with:
+                  name: unity-rs-${{ matrix.platform.os-name }}
+                  path: out/*
+                  if-no-files-found: error
+                  retention-days: 1
+
+    # After every platform has built (so that no two jobs race to create the same release). A pull request and a
+    # branch other than main download and list the files, and publish nothing.
+    release:
+        name: Release
+        needs: [package]
+        if: ${{ !cancelled() && needs.package.result == 'success' }}
+        runs-on: ubuntu-latest
+        permissions:
+            contents: write
+        steps:
+            - uses: actions/checkout@v4
+            - uses: actions/download-artifact@v4
+              with:
+                  path: dist
+                  pattern: unity-rs-*
+                  merge-multiple: true
+            - name: List the files
+              run: ls -l dist
+            # For a push that is not a version tag: the tag `latest` moves to this commit (created if it is not there).
+            # It does not start this workflow again: only `v*` tags do.
+            # Nothing is released until the commit is in the default branch (main): a version tag or a run started by hand on any other
+            # commit stops here.
+            - name: The commit must be in main
+              if: ${{ github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v') }}
+              env:
+                  GH_TOKEN: ${{ github.token }}
+              run: |
+                  status=$(gh api "repos/${{ github.repository }}/compare/main...${{ github.sha }}" --jq .status)
+                  case "$status" in identical|behind) ;; *) echo "::error::commit ${{ github.sha }} is not in main ($status): not released"; exit 1 ;; esac
+            - name: Move the latest tag
+              if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+              env:
+                  GH_TOKEN: ${{ github.token }}
+              run: |
+                  gh api -X PATCH "repos/${{ github.repository }}/git/refs/tags/latest" -f sha="${{ github.sha }}" -F force=true \
+                    || gh api -X POST "repos/${{ github.repository }}/git/refs" -f ref="refs/tags/latest" -f sha="${{ github.sha }}"
+            # The rolling release is made again by every push (the tag was moved just above): its date is the date of the push, and only the
+            # files of this run are in it.
+            - name: Remove the old rolling release
+              if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+              env:
+                  GH_TOKEN: ${{ github.token }}
+              run: gh release delete latest --repo "${{ github.repository }}" --yes || true
+            - name: Make the release
+              if: ${{ (github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))) || (github.event_name == 'workflow_dispatch' && inputs.tag != '') }}
+              uses: softprops/action-gh-release@v2
+              with:
+                  tag_name: ${{ inputs.tag || (startsWith(github.ref, 'refs/tags/v') && github.ref_name) || 'latest' }}
+                  target_commitish: ${{ github.sha }}
+                  prerelease: false
+                  # the rolling `latest` is shown as the latest release; a version tag keeps GitHub's own rule (by date)
+                  make_latest: ${{ (inputs.tag || startsWith(github.ref, 'refs/tags/v')) && 'legacy' || 'true' }}
+                  files: dist/*
+                  generate_release_notes: ${{ inputs.tag != '' || startsWith(github.ref, 'refs/tags/v') }}
+                  fail_on_unmatched_files: true
