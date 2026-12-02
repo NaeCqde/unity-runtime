@@ -3,6 +3,7 @@
 use super::par_map;
 use crate::input::Input;
 use crate::output::{human_size, print_json};
+use crate::write::write_regular;
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -53,7 +54,7 @@ fn export(job: &Job<'_>, name: &str, out: &Path, check: bool) -> Record {
             _ => write_asset(&object_document(job.class_id, job.path_id, job.val)),
         };
         let dest = out.join(name);
-        std::fs::write(&dest, &text).with_context(|| format!("writing {}", dest.display()))?;
+        write_regular(&dest, text.as_bytes())?;
         if !check {
             return Ok((text.len(), None));
         }
@@ -108,6 +109,7 @@ fn bundle_jobs(bundle: &Bundle) -> (Vec<(&SerializedFile, &ObjectEntry)>, Vec<St
 
 /// Run `unity yaml`.
 pub fn run(args: &Args) -> Result<()> {
+    crate::output::directory_out(&args.out)?;
     let input = Input::open(&args.bundle)?;
     std::fs::create_dir_all(&args.out)
         .with_context(|| format!("creating {}", args.out.display()))?;
@@ -179,15 +181,14 @@ pub fn run(args: &Args) -> Result<()> {
         "failures": failures,
         "assets": entries,
     });
-    std::fs::write(
-        args.out.join("manifest.json"),
-        serde_json::to_vec_pretty(&summary)?,
-    )
-    .context("writing manifest.json")?;
+    write_regular(
+        &args.out.join("manifest.json"),
+        &serde_json::to_vec_pretty(&summary)?,
+    )?;
     if args.json {
         print_json(&summary)?;
     } else {
-        println!(
+        eprintln!(
             "wrote {} objects ({}) + manifest.json to {}",
             summary["objects"],
             human_size(total),
@@ -197,11 +198,11 @@ pub fn run(args: &Args) -> Result<()> {
             let identical = summary["assets"].as_array().map_or(0, |a| {
                 a.iter().filter(|e| e["byteIdentical"] == true).count()
             });
-            println!("check: {identical}/{} byte-identical", summary["objects"]);
+            eprintln!("check: {identical}/{} byte-identical", summary["objects"]);
         }
         for e in summary["assets"].as_array().into_iter().flatten() {
             if let Some(err) = e["error"].as_str() {
-                println!("error: {}: {err}", e["file"].as_str().unwrap_or(""));
+                eprintln!("error: {}: {err}", e["file"].as_str().unwrap_or(""));
             }
         }
     }

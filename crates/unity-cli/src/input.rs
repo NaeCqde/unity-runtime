@@ -6,8 +6,11 @@
 //! `unity-io`). Any other extension is sniffed: text when the file starts with `%YAML`,
 //! a bundle otherwise.
 
-use anyhow::{bail, Result};
+use crate::error::CliError;
+use anyhow::Result;
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use unity_asset::TextAsset;
 use unity_io::Bundle;
 
@@ -40,6 +43,26 @@ pub enum Kind {
     Sniff,
 }
 
+/// The reader `--as` forces on every input, when it was given.
+static FORCED: OnceLock<Kind> = OnceLock::new();
+
+/// Force every input to be read as `kind` (from `--as`).
+pub fn force(kind: Kind) {
+    let _ = FORCED.set(kind);
+}
+
+/// Parse the value of `--as`.
+pub fn parse_kind(name: &str) -> Result<Kind> {
+    match name.to_ascii_lowercase().as_str() {
+        "bundle" => Ok(Kind::Bundle),
+        "text" => Ok(Kind::Text),
+        other => Err(anyhow::Error::new(
+            CliError::usage(format!("unknown --as value `{other}`"))
+                .hint("pass --as bundle or --as text"),
+        )),
+    }
+}
+
 /// The reader a file name selects, by extension only.
 pub fn kind(path: &Path) -> Kind {
     let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
@@ -63,6 +86,8 @@ pub enum Input {
         path: PathBuf,
         /// The opened container.
         bundle: Bundle,
+        /// How many bytes the input was (a pipe has no size to stat).
+        size: u64,
     },
     /// A Unity project text asset.
     Text {
@@ -70,39 +95,53 @@ pub enum Input {
         path: PathBuf,
         /// The parsed documents.
         asset: TextAsset,
+        /// How many bytes the input was.
+        size: u64,
     },
 }
 
 impl Input {
-    /// Open `path` with the reader its extension (or content) selects.
+    /// Open `path` with the reader `--as` forces, its extension selects, or its content
+    /// decides — in that order.
+    ///
+    /// The path is opened and read to EOF once, into memory: a named pipe, `/dev/fd/N`,
+    /// `/dev/stdin` and `-` (standard input) are read the same way as a regular file, and
+    /// nothing is ever stat-ed for a size, seek-ed or mmap-ed.
     pub fn open(path: &Path) -> Result<Input> {
-        match kind(path) {
-            Kind::Text => Input::text(path),
-            Kind::Bundle => Ok(Input::Bundle {
-                path: path.to_path_buf(),
-                bundle: Bundle::open(path)?,
-            }),
-            Kind::Sniff => {
-                let head = read_head(path)?;
-                if head.iter().copied().eq(b"%YAML".iter().copied()) {
-                    Input::text(path)
-                } else {
-                    Ok(Input::Bundle {
-                        path: path.to_path_buf(),
-                        bundle: Bundle::open(path)?,
-                    })
-                }
+        let bytes = read_all(path)?;
+        let size = bytes.len() as u64;
+        let kind = FORCED
+            .get()
+            .copied()
+            .filter(|k| *k != Kind::Sniff)
+            .or_else(|| Some(kind(path)).filter(|k| *k != Kind::Sniff))
+            .or_else(|| sniff(&bytes))
+            .ok_or_else(|| ambiguous(path))?;
+        match kind {
+            Kind::Bundle => {
+                let bundle = Bundle::from_vec(bytes).map_err(|e| {
+                    CliError::input(format!("parsing bundle {}: {e:#}", display(path)))
+                })?;
+                Ok(Input::Bundle {
+                    path: path.to_path_buf(),
+                    bundle,
+                    size,
+                })
+            }
+            _ => {
+                let text = std::str::from_utf8(&bytes).map_err(|e| {
+                    CliError::input(format!("{} is not UTF-8 text: {e}", display(path)))
+                        .hint("pass --as bundle if this is a UnityFS bundle")
+                })?;
+                let asset = TextAsset::from_text(text)
+                    .map_err(|e| CliError::input(format!("parsing {}: {e:#}", display(path))))?;
+                Ok(Input::Text {
+                    path: path.to_path_buf(),
+                    asset,
+                    size,
+                })
             }
         }
-    }
-
-    fn text(path: &Path) -> Result<Input> {
-        // Read to EOF (`read_to_string`), never stat-and-seek: a non-regular input — a FIFO,
-        // `/dev/fd/N`, `/dev/stdin` — has no length to check and no offset to return to.
-        Ok(Input::Text {
-            path: path.to_path_buf(),
-            asset: TextAsset::read(path)?,
-        })
     }
 
     /// The file the input came from.
@@ -112,15 +151,25 @@ impl Input {
         }
     }
 
+    /// How many bytes the input held (what was read, not what the path stats to).
+    pub fn size(&self) -> u64 {
+        match self {
+            Input::Bundle { size, .. } | Input::Text { size, .. } => *size,
+        }
+    }
+
     /// The bundle, or the reason this input cannot answer a bundle-only question.
     pub fn bundle(&self) -> Result<&Bundle> {
         match self {
             Input::Bundle { bundle, .. } => Ok(bundle),
-            Input::Text { .. } => bail!(
-                "{} is a Unity text asset: it has no blocks, type trees or object bytes \
-                 (a text asset cannot answer this); pass the .unity3d/.vrca bundle instead",
-                self.path().display()
-            ),
+            Input::Text { .. } => Err(anyhow::Error::new(
+                CliError::input(format!(
+                    "{} is a Unity text asset: it has no blocks, type trees or object bytes \
+                     (a text asset cannot answer this)",
+                    self.path().display()
+                ))
+                .hint("pass the .unity3d/.vrca bundle instead"),
+            )),
         }
     }
 
@@ -161,7 +210,7 @@ impl Input {
     /// The text asset, owned, for a command that writes it back.
     pub fn into_asset(self) -> Result<(PathBuf, TextAsset)> {
         match self {
-            Input::Text { path, asset } => Ok((path, asset)),
+            Input::Text { path, asset, .. } => Ok((path, asset)),
             Input::Bundle { path, .. } => Err(bundle_refusal(&path)),
         }
     }
@@ -174,10 +223,13 @@ impl Input {
 
 /// Why a bundle cannot answer a text-only question (the mirror of [`Input::bundle`]).
 fn bundle_refusal(path: &Path) -> anyhow::Error {
-    anyhow::anyhow!(
-        "{} is a UnityFS bundle: it has no text documents, fields or field paths \
-         (a bundle cannot answer this); pass the .prefab/.asset/.unity text asset instead",
-        path.display()
+    anyhow::Error::new(
+        CliError::input(format!(
+            "{} is a UnityFS bundle: it has no text documents, fields or field paths \
+             (a bundle cannot answer this)",
+            path.display()
+        ))
+        .hint("pass the .prefab/.asset/.unity text asset instead"),
     )
 }
 
@@ -189,17 +241,55 @@ pub fn file_name(path: &Path) -> String {
     )
 }
 
-fn read_head(path: &Path) -> Result<Vec<u8>> {
-    use std::io::Read;
-    let mut file = std::fs::File::open(path)?;
-    let mut head = vec![0u8; 5];
-    let mut read = 0;
-    while read < head.len() {
-        match file.read(&mut head[read..])? {
-            0 => break,
-            n => read += n,
-        }
+/// `path` as a message spells it (`-` is standard input).
+fn display(path: &Path) -> String {
+    if path.as_os_str() == "-" {
+        "- (stdin)".to_owned()
+    } else {
+        path.display().to_string()
     }
-    head.truncate(read);
-    Ok(head)
+}
+
+/// Read `path` to EOF (standard input for `-`), exactly as [`Input::open`] does.
+pub fn bytes(path: &Path) -> Result<Vec<u8>> {
+    read_all(path)
+}
+
+/// Read `path` to EOF: standard input for `-`, the file otherwise, without any seek.
+fn read_all(path: &Path) -> Result<Vec<u8>> {
+    let mut reader: Box<dyn Read> = if path.as_os_str() == "-" {
+        Box::new(std::io::stdin().lock())
+    } else {
+        Box::new(std::fs::File::open(path).map_err(|e| {
+            CliError::input(format!("reading {}: {e}", display(path)))
+                .hint("the path must name a file, a FIFO, /dev/fd/N, /dev/stdin or `-`")
+        })?)
+    };
+    let mut bytes = Vec::new();
+    reader
+        .read_to_end(&mut bytes)
+        .map_err(|e| CliError::input(format!("reading {}: {e}", display(path))))?;
+    Ok(bytes)
+}
+
+/// The reader the first bytes of `bytes` announce, when they announce one.
+fn sniff(bytes: &[u8]) -> Option<Kind> {
+    if bytes.starts_with(b"UnityFS\0") {
+        Some(Kind::Bundle)
+    } else if bytes.starts_with(b"%YAML") || bytes.starts_with(b"--- !u!") {
+        Some(Kind::Text)
+    } else {
+        None
+    }
+}
+
+/// The failure for content that is neither a bundle nor a Unity text asset.
+fn ambiguous(path: &Path) -> anyhow::Error {
+    anyhow::Error::new(
+        CliError::input(format!(
+            "{} is neither a UnityFS bundle nor a Unity text asset",
+            display(path)
+        ))
+        .hint("pass --as bundle or --as text"),
+    )
 }

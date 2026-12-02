@@ -23,6 +23,16 @@ fn json_of(args: &[&str]) -> Value {
     serde_json::from_slice(&out.stdout).expect("stdout is exactly one JSON document")
 }
 
+/// The human-readable output of a run: the contract puts all of it on stderr.
+fn human(out: &Output) -> String {
+    assert!(
+        out.stdout.is_empty(),
+        "stdout must stay empty: {:?}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
 fn temp_dir(tag: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("unity-cli-test-{}-{tag}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
@@ -152,7 +162,14 @@ fn failures_exit_non_zero() {
     std::fs::write(&f, b"UnityFS\0garbage").expect("write");
     let out = unity(&["info", "--json", &f.to_string_lossy()]);
     assert!(!out.status.success());
-    assert!(out.stdout.is_empty(), "no JSON on stdout when failing");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out.stdout).expect("stdout is the marker"),
+        serde_json::json!({"error": "please read stderr"})
+    );
+    let err: Value = serde_json::from_slice(&out.stderr).expect("stderr is the error object");
+    assert_eq!(err["error"]["kind"], "input");
+    assert_eq!(err["error"]["command"], "info");
+    assert!(err["error"]["message"].is_string());
     let _ = std::fs::remove_dir_all(&junk);
 }
 
@@ -249,7 +266,12 @@ fn yaml_writes_and_checks_every_object() {
         .find(|a| a["classId"] == 1)
         .expect("a GameObject");
     let file = dir.join(go["file"].as_str().expect("file name"));
-    let parsed = json_of(&["yaml-parse", "--json", file.to_str().expect("utf-8 path")]);
+    let parsed = json_of(&[
+        "yaml",
+        "parse",
+        "--json",
+        file.to_str().expect("utf-8 path"),
+    ]);
     assert_eq!(parsed["byteIdentical"], true);
     assert_eq!(parsed["documents"][0]["type"], "GameObject");
     let _ = std::fs::remove_dir_all(&dir);
@@ -321,7 +343,8 @@ fn bundle_only_commands_refuse_text_with_a_reason() {
 #[test]
 fn yaml_parse_reports_the_round_trip_of_a_scene() {
     let parsed = json_of(&[
-        "yaml-parse",
+        "yaml",
+        "parse",
         "--json",
         &fixture("2022/scene_prefab_instance.unity"),
     ]);
@@ -336,7 +359,8 @@ fn yaml_parse_reports_the_round_trip_of_a_scene() {
 #[test]
 fn yaml_parse_keeps_importer_metadata_verbatim() {
     let parsed = json_of(&[
-        "yaml-parse",
+        "yaml",
+        "parse",
         "--json",
         &fixture("2019/mat_standard.mat.meta"),
     ]);
@@ -460,7 +484,7 @@ fn get_reads_a_scalar_an_array_and_a_struct() {
     let out = unity(&["get", &f, "--path-id", GAME_OBJECT, "--field", "m_Name"]);
     assert!(out.status.success());
     assert_eq!(
-        String::from_utf8_lossy(&out.stdout).trim(),
+        human(&out).trim(),
         "GameObject &564584836897337511 m_Name = \"empty_a\" (string)"
     );
 }
@@ -469,7 +493,7 @@ fn get_reads_a_scalar_an_array_and_a_struct() {
 fn get_names_the_candidates_and_the_nearest_sibling() {
     let f = fixture("2022/fixture_prefab.prefab");
     let out = unity(&["get", &f, "--field", "m_Name"]);
-    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(out.status.code(), Some(3));
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("hold m_Name"), "stderr: {err}");
     assert!(
@@ -479,7 +503,7 @@ fn get_names_the_candidates_and_the_nearest_sibling() {
     assert!(err.contains("--path-id"), "stderr: {err}");
 
     let out = unity(&["get", &f, "--path-id", GAME_OBJECT, "--field", "m_Nam"]);
-    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(out.status.code(), Some(3));
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(
         err.contains("no field `m_Nam`") && err.contains("nearest existing sibling: `m_Name`"),
@@ -494,7 +518,7 @@ fn get_names_the_candidates_and_the_nearest_sibling() {
         "--field",
         "m_Component[9]",
     ]);
-    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(out.status.code(), Some(3));
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(
         err.contains("nearest existing sibling: `m_Component[0]`"),
@@ -512,7 +536,7 @@ fn paths_lists_what_can_be_set() {
     let f = fixture("2022/fixture_prefab.prefab");
     let out = unity(&["paths", &f, "--path-id", GAME_OBJECT]);
     assert!(out.status.success());
-    let text = String::from_utf8_lossy(&out.stdout);
+    let text = human(&out);
     let lines: Vec<&str> = text.lines().collect();
     assert_eq!(lines.first(), Some(&"m_ObjectHideFlags"));
     // A reference is one value: `{fileID: 0}` here, and not its `fileID` member.
@@ -521,10 +545,7 @@ fn paths_lists_what_can_be_set() {
     }
 
     let shallow = unity(&["paths", &f, "--path-id", GAME_OBJECT, "--max-depth", "1"]);
-    let shallow: Vec<String> = String::from_utf8_lossy(&shallow.stdout)
-        .lines()
-        .map(str::to_owned)
-        .collect();
+    let shallow: Vec<String> = human(&shallow).lines().map(str::to_owned).collect();
     assert!(shallow.iter().any(|p| p == "m_Name"));
     assert!(shallow.iter().any(|p| p == "m_Component"));
     assert!(!shallow.iter().any(|p| p.contains('/')));
@@ -541,14 +562,14 @@ fn paths_lists_what_can_be_set() {
     let all = json_of(&["paths", &f, "--json"]);
     assert_eq!(all["documents"].as_array().map(Vec::len), Some(15));
     let out = unity(&["paths", &f]);
-    let text = String::from_utf8_lossy(&out.stdout);
+    let text = human(&out);
     assert!(
         text.contains("# SkinnedMeshRenderer &8962456486344264816\n"),
         "stdout: {text}"
     );
 
     let out = unity(&["paths", &f, "--path-id", "1"]);
-    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(out.status.code(), Some(3));
     assert!(String::from_utf8_lossy(&out.stderr).contains("no document with path id 1"));
 }
 
@@ -634,7 +655,7 @@ fn a_local_reference_is_one_value_for_get_paths_and_set() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let paths = String::from_utf8(out.stdout).expect("utf-8 paths");
+    let paths = human(&out);
     assert!(paths.lines().any(|l| l == "m_Father"), "{paths}");
     assert!(
         !paths.lines().any(|l| l.starts_with("m_Father/")),
@@ -788,7 +809,7 @@ fn set_kind_converts_or_refuses() {
         "--out",
         never,
     ]);
-    assert_eq!(bad.status.code(), Some(1));
+    assert_eq!(bad.status.code(), Some(3));
     assert!(String::from_utf8_lossy(&bad.stderr).contains("is not a number"));
 
     // A float must be spelled with a fraction, or it would read back as an int.
@@ -806,7 +827,7 @@ fn set_kind_converts_or_refuses() {
         "--out",
         never,
     ]);
-    assert_eq!(bad.status.code(), Some(1));
+    assert_eq!(bad.status.code(), Some(3));
     assert!(String::from_utf8_lossy(&bad.stderr)
         .contains("the text dialect would read it back as an int"));
     assert!(!std::path::Path::new(never).exists(), "nothing written");
@@ -858,7 +879,7 @@ fn set_kind_converts_or_refuses() {
         "--out",
         never,
     ]);
-    assert_eq!(bad.status.code(), Some(1));
+    assert_eq!(bad.status.code(), Some(3));
     assert!(String::from_utf8_lossy(&bad.stderr).contains("unknown --kind"));
 }
 
@@ -965,7 +986,7 @@ fn set_refuses_what_the_text_dialect_cannot_say() {
     let out = out.to_str().expect("utf-8 path");
     let refused = |args: &[&str], want: &str| {
         let run = unity(args);
-        assert_eq!(run.status.code(), Some(1), "args: {args:?}");
+        assert_eq!(run.status.code(), Some(3), "args: {args:?}");
         let err = String::from_utf8_lossy(&run.stderr);
         assert!(err.contains(want), "stderr: {err}");
         assert!(!std::path::Path::new(out).exists(), "nothing written");
@@ -1118,7 +1139,7 @@ fn set_refuses_to_overwrite_and_to_write_a_read_only_file() {
         "--out",
         taken,
     ]);
-    assert_eq!(bad.status.code(), Some(1));
+    assert_eq!(bad.status.code(), Some(2));
     let err = String::from_utf8_lossy(&bad.stderr);
     assert!(
         err.contains("pass --force to overwrite it"),
@@ -1157,7 +1178,7 @@ fn set_refuses_to_overwrite_and_to_write_a_read_only_file() {
         "2",
         "--in-place",
     ]);
-    assert_eq!(bad.status.code(), Some(1));
+    assert_eq!(bad.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&bad.stderr).contains("is read-only"));
     let mut perms = std::fs::metadata(&copy).expect("metadata").permissions();
     #[allow(clippy::permissions_set_readonly_false)]
@@ -1175,7 +1196,7 @@ fn set_refuses_to_overwrite_and_to_write_a_read_only_file() {
         "--value",
         "3",
     ]);
-    assert_eq!(bad.status.code(), Some(1));
+    assert_eq!(bad.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&bad.stderr).contains("pass --out"));
 
     // Both flags are rejected by the parser.
@@ -1212,7 +1233,7 @@ fn get_resolves_the_document_that_holds_the_field() {
     assert_eq!(doc["class"], "SkinnedMeshRenderer");
     assert_eq!(doc["pathId"], RENDERER.parse::<i64>().unwrap());
     let out = unity(&["get", &f, "--field", "m_Mesh"]);
-    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(out.status.code(), Some(3));
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(
         err.contains("documents") && err.contains("hold m_Mesh") && err.contains("--path-id"),
@@ -1379,13 +1400,15 @@ fn set_refuses_json_with_stdout() {
         "-",
         "--json",
     ]);
-    assert!(
-        !out.status.success(),
-        "the report and the file share stdout"
+    assert_eq!(out.status.code(), Some(2), "a usage error");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out.stdout).expect("stdout is the marker"),
+        serde_json::json!({"error": "please read stderr"})
     );
-    assert!(out.stdout.is_empty(), "{:?}", out.stdout);
-    let err = String::from_utf8_lossy(&out.stderr);
-    assert!(err.contains("pass a file to --out"), "stderr: {err}");
+    let err: Value = serde_json::from_slice(&out.stderr).expect("stderr is the error object");
+    assert_eq!(err["error"]["kind"], "usage");
+    assert_eq!(err["error"]["command"], "set");
+    assert_eq!(err["error"]["hint"], "pass --out <file> or drop --json");
 }
 
 #[cfg(unix)]
@@ -1433,4 +1456,366 @@ fn set_writes_a_named_pipe_in_one_pass() {
         .expect("metadata")
         .file_type()
         .is_fifo());
+}
+
+/// The same-length, in-place edit writes ranges into the file that is already there, so the
+/// inode does not change and no byte outside the edited value moves.
+#[cfg(unix)]
+#[test]
+fn set_in_place_keeps_the_inode_when_the_edit_keeps_its_length() {
+    use std::os::unix::fs::MetadataExt;
+    let dir = temp_dir("set-inode-partial");
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let source = fixture("2022/scene_prefab_instance.unity");
+    let before = std::fs::read_to_string(&source).expect("read the fixture");
+    let path = dir.join("asset.unity");
+    std::fs::write(&path, &before).expect("write the copy");
+    let inode_before = std::fs::metadata(&path).expect("metadata").ino();
+    let report = json_of(&[
+        "set",
+        path.to_str().expect("utf-8 path"),
+        "--path-id",
+        PREFAB_INSTANCE,
+        "--field",
+        "m_Modification/m_Modifications[0]/propertyPath",
+        "--value",
+        "Abcdef",
+        "--in-place",
+        "--json",
+    ]);
+    assert_eq!(report["write"]["partial"], serde_json::json!(true));
+    assert_eq!(report["write"]["unchanged"], Value::Null);
+    let ranges = report["write"]["ranges"]
+        .as_array()
+        .expect("the ranges are an array");
+    assert_eq!(ranges.len(), 1, "{ranges:?}");
+    assert_eq!(
+        report["write"]["bytesWritten"].as_u64(),
+        Some("m_Name".len() as u64)
+    );
+    let inode_after = std::fs::metadata(&path).expect("metadata").ino();
+    assert_eq!(
+        inode_before, inode_after,
+        "the file was rewritten, not edited"
+    );
+    let after = std::fs::read_to_string(&path).expect("read the file");
+    assert_eq!(after.len(), before.len());
+    assert_eq!(
+        after,
+        before.replace("propertyPath: m_Name", "propertyPath: Abcdef"),
+        "the edit touched bytes outside the value"
+    );
+}
+
+/// A value with a new length cannot be spliced: the file is replaced whole, so the inode moves.
+#[cfg(unix)]
+#[test]
+fn set_in_place_replaces_the_file_when_the_length_changes() {
+    use std::os::unix::fs::MetadataExt;
+    let dir = temp_dir("set-inode-whole");
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let source = fixture("2022/scene_prefab_instance.unity");
+    let before = std::fs::read_to_string(&source).expect("read the fixture");
+    let path = dir.join("asset.unity");
+    std::fs::write(&path, &before).expect("write the copy");
+    let inode_before = std::fs::metadata(&path).expect("metadata").ino();
+    let report = json_of(&[
+        "set",
+        path.to_str().expect("utf-8 path"),
+        "--path-id",
+        PREFAB_INSTANCE,
+        "--field",
+        "m_Modification/m_Modifications[0]/propertyPath",
+        "--value",
+        "SomeName",
+        "--in-place",
+        "--json",
+    ]);
+    assert_eq!(report["write"]["partial"], serde_json::json!(false));
+    let inode_after = std::fs::metadata(&path).expect("metadata").ino();
+    assert_ne!(inode_before, inode_after, "the file was not replaced");
+    let after = std::fs::read_to_string(&path).expect("read the file");
+    assert_eq!(after.len(), before.len() + 2);
+    assert!(after.contains("      propertyPath: SomeName\n"), "{after}");
+}
+
+/// Whether `line` calls `print!`/`println!` (and not `eprint!`/`eprintln!`).
+fn prints_to_stdout(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    let mut from = 0;
+    while let Some(at) = line[from..].find("print") {
+        let start = from + at;
+        let preceded_by_e = start > 0 && bytes[start - 1] == b'e';
+        let rest = &line[start + "print".len()..];
+        let call = rest.starts_with("!(") || rest.starts_with("ln!(");
+        if call && !preceded_by_e {
+            return true;
+        }
+        from = start + "print".len();
+    }
+    false
+}
+
+/// stdout carries data only, so no source file may print to it: the JSON writer is the one
+/// place allowed to touch it.
+#[test]
+fn no_source_file_prints_to_stdout() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files: Vec<PathBuf> = Vec::new();
+    let mut stack = vec![root];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).expect("the source directory is readable") {
+            let path = entry.expect("directory entry").path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                files.push(path);
+            }
+        }
+    }
+    files.sort();
+    let mut offenders: Vec<String> = Vec::new();
+    for file in files {
+        // The JSON writer is the one module that may write to stdout.
+        if file.file_name().is_some_and(|name| name == "output.rs") {
+            continue;
+        }
+        let text = std::fs::read_to_string(&file).expect("the source file is readable");
+        for (number, line) in text.lines().enumerate() {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with("//") || trimmed.starts_with("///") || trimmed.starts_with("//!")
+            {
+                continue;
+            }
+            if prints_to_stdout(line) {
+                offenders.push(format!(
+                    "{}:{}: {}",
+                    file.display(),
+                    number + 1,
+                    line.trim()
+                ));
+            }
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "stdout is data only: move these to eprintln!:\n{}",
+        offenders.join("\n")
+    );
+}
+
+/// Setting the value the file already holds writes nothing at all: the file keeps its inode and
+/// the report says so.
+#[cfg(unix)]
+#[test]
+fn set_in_place_skips_a_write_that_would_change_nothing() {
+    use std::os::unix::fs::MetadataExt;
+    let dir = temp_dir("set-inode-noop");
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let source = fixture("2022/scene_prefab_instance.unity");
+    let before = std::fs::read_to_string(&source).expect("read the fixture");
+    let path = dir.join("asset.unity");
+    std::fs::write(&path, &before).expect("write the copy");
+    let inode = std::fs::metadata(&path).expect("metadata").ino();
+    let report = json_of(&[
+        "set",
+        path.to_str().expect("utf-8 path"),
+        "--path-id",
+        PREFAB_INSTANCE,
+        "--field",
+        "m_Modification/m_Modifications[0]/propertyPath",
+        "--value",
+        "m_Name",
+        "--in-place",
+        "--json",
+    ]);
+    assert_eq!(report["changed"], serde_json::json!(false));
+    assert_eq!(report["write"]["unchanged"], serde_json::json!(true));
+    assert_eq!(report["write"]["bytesWritten"].as_u64(), Some(0));
+    assert_eq!(std::fs::metadata(&path).expect("metadata").ino(), inode);
+    assert_eq!(
+        std::fs::read_to_string(&path).expect("read the file"),
+        before
+    );
+}
+
+/// Ranges are only spliced into the file they were measured against: a different `--out` is a
+/// whole-file write even when the edit keeps its length.
+#[test]
+fn set_to_another_path_writes_the_whole_file() {
+    let dir = temp_dir("set-out-whole");
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let source = fixture("2022/scene_prefab_instance.unity");
+    let before = std::fs::read_to_string(&source).expect("read the fixture");
+    let input = dir.join("in.unity");
+    std::fs::write(&input, &before).expect("write the copy");
+    let out = dir.join("out.unity");
+    let report = json_of(&[
+        "set",
+        input.to_str().expect("utf-8 path"),
+        "--path-id",
+        PREFAB_INSTANCE,
+        "--field",
+        "m_Modification/m_Modifications[0]/propertyPath",
+        "--value",
+        "Abcdef",
+        "--out",
+        out.to_str().expect("utf-8 path"),
+        "--json",
+    ]);
+    assert_eq!(report["write"]["partial"], serde_json::json!(false));
+    let written = std::fs::read_to_string(&out).expect("read the output");
+    assert_eq!(
+        report["write"]["bytesWritten"].as_u64(),
+        Some(written.len() as u64)
+    );
+    assert_eq!(
+        written,
+        before.replace("propertyPath: m_Name", "propertyPath: Abcdef")
+    );
+    // The input is untouched: `--out` names another file.
+    assert_eq!(std::fs::read_to_string(&input).expect("read"), before);
+}
+
+// ---- nested subcommands: `bundle write`, `bundle roundtrip`, `retarget check`, `yaml parse` ----
+
+#[test]
+fn the_old_hyphenated_subcommands_are_gone() {
+    let meta = fixture("2019/mat_standard.mat.meta");
+    let cases: [&[&str]; 4] = [
+        &["bundle-write", SAMPLE_B, "/tmp/unity-cli-never.bundle"],
+        &["bundle-roundtrip", SAMPLE_B],
+        &["retarget-check", SAMPLE_B, "--at", "2019.4"],
+        &["yaml-parse", &meta],
+    ];
+    for args in cases {
+        let out = unity(args);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{args:?} must not resolve to a subcommand"
+        );
+        assert!(out.stdout.is_empty(), "{args:?} wrote to stdout");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("unrecognized subcommand"), "stderr: {err}");
+    }
+}
+
+#[test]
+fn bundle_write_and_roundtrip_are_nested_under_bundle() {
+    let dir = temp_dir("bundle-write");
+    std::fs::create_dir_all(&dir).expect("create dir");
+    let written = dir.join("written.bundle");
+    let repack = json_of(&[
+        "bundle",
+        "write",
+        SAMPLE_B,
+        written.to_str().expect("utf-8 path"),
+        "--json",
+    ]);
+    assert!(!repack["nodes"].as_array().expect("nodes").is_empty());
+    assert!(written.is_file(), "bundle write wrote no file");
+    let round = json_of(&["bundle", "roundtrip", SAMPLE_B, "--json"]);
+    assert_eq!(round["ok"], true);
+    assert_eq!(round["idempotent"], true);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn retarget_check_is_nested_under_retarget() {
+    let check = json_of(&["retarget", "check", SAMPLE_B, "--at", "2019.4", "--json"]);
+    assert_eq!(check["at"], "2019.4");
+    assert!(check["checked"].as_i64().expect("a count") > 0);
+    assert!(check["problems"].as_array().is_some());
+}
+
+#[test]
+fn the_error_envelope_names_the_nested_command() {
+    // A text asset is not a bundle, so `bundle write` fails as an input failure.
+    let out = unity(&[
+        "bundle",
+        "write",
+        &fixture("2022/fixture_prefab.prefab"),
+        "/tmp/unity-cli-never.bundle",
+        "--json",
+    ]);
+    assert_eq!(out.status.code(), Some(3));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        r#"{"error":"please read stderr"}"#
+    );
+    let envelope: Value = serde_json::from_slice(&out.stderr).expect("one error object");
+    assert_eq!(envelope["error"]["command"], "bundle write");
+    assert_eq!(envelope["error"]["kind"], "input");
+}
+
+#[test]
+fn yaml_parse_is_nested_under_yaml() {
+    let parsed = json_of(&[
+        "yaml",
+        "parse",
+        "--json",
+        &fixture("2022/scene_prefab_instance.unity"),
+    ]);
+    assert_eq!(parsed["byteIdentical"], true);
+    assert_eq!(parsed["documents"].as_array().expect("documents").len(), 18);
+}
+
+/// Read a text asset from standard input: `-` is any path, and an extension is what a pipe
+/// cannot offer, so this also exercises the `%YAML` sniff.
+#[test]
+fn an_input_can_be_standard_input() {
+    use std::io::Write;
+    use std::process::Stdio;
+    let text = std::fs::read(fixture("2022/scene_prefab_instance.unity")).expect("read fixture");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_unity"))
+        .args(["yaml", "parse", "--json", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn unity");
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(&text)
+        .expect("write stdin");
+    let out = child.wait_with_output().expect("wait for unity");
+    assert!(
+        out.status.success(),
+        "stdin input failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let parsed: Value = serde_json::from_slice(&out.stdout).expect("one JSON document");
+    assert_eq!(parsed["byteIdentical"], true);
+    assert_eq!(parsed["documents"].as_array().expect("documents").len(), 18);
+}
+
+/// A named pipe is a path like any other: the content is read to EOF, and the type is sniffed.
+#[cfg(unix)]
+#[test]
+fn a_named_pipe_is_accepted_as_input() {
+    let dir = temp_dir("fifo-input");
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let fifo = dir.join("asset.piped");
+    let made = Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .expect("run mkfifo");
+    assert!(made.success(), "mkfifo");
+    let text = std::fs::read(fixture("2022/scene_prefab_instance.unity")).expect("read fixture");
+    let writer = {
+        let fifo = fifo.clone();
+        std::thread::spawn(move || std::fs::write(&fifo, text).expect("write the pipe"))
+    };
+    let parsed = json_of(&[
+        "yaml",
+        "parse",
+        "--json",
+        fifo.to_str().expect("utf-8 path"),
+    ]);
+    writer.join().expect("writer");
+    assert_eq!(parsed["byteIdentical"], true);
+    let _ = std::fs::remove_dir_all(&dir);
 }

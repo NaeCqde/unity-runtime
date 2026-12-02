@@ -7,9 +7,11 @@
 //! gaps, in directory order.
 
 use crate::bundle::{node_range, BlockInfo, Bundle, BundleNode};
-use crate::compression::{compress, compress_chunks, Compression};
+use crate::bundle_table::{encode_info, WriteReport};
+use crate::compression::{compress_chunks_with, Compression};
+use crate::lzma::LzmaSettings;
 use crate::writer::Writer;
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, Context, Result};
 use std::borrow::Cow;
 use std::path::Path;
 
@@ -23,7 +25,8 @@ pub const DEFAULT_BLOCK_SIZE: usize = 128 * 1024;
 /// How a bundle is written.
 #[derive(Clone, Debug)]
 pub struct WriteOptions {
-    /// Compression of the storage blocks (and, unless `None`, of the block table: LZ4).
+    /// Compression of the storage blocks. The block table keeps the source's flavour (see
+    /// `info_compression`), which for every measured bundle is the LZ4HC label.
     pub compression: Compression,
     /// Uncompressed bytes per storage block; `0` stores the whole stream as one block.
     pub block_size: usize,
@@ -33,16 +36,27 @@ pub struct WriteOptions {
     /// when their boundaries and compression type match. This keeps untouched data
     /// byte-identical to the original compressor's output and skips recompressing it.
     pub reuse_blocks: bool,
-    /// Compression type to *label* the block table + directory with, overriding the one the
-    /// writer would use. LZ4 (2) and LZ4HC (3) are decoded by the same routine and only
-    /// differ on the compressing side, so a caller that wants the editor's header flags
-    /// (`0x43`, `0x243`) can label LZ4 data as LZ4HC. `None` keeps the writer's choice.
+    /// Compression type to *label* the block table with, overriding the one the writer would
+    /// use. LZ4 (2) and LZ4HC (3) are decoded by the same routine and only differ on the
+    /// compressing side, so a caller that wants the editor's header flags (`0x43`, `0x243`)
+    /// can relabel LZ4 data. A label naming a different codec is ignored, and a table that is
+    /// copied unchanged (`reuse_blocks`) keeps the label it was read with. `None` keeps the
+    /// writer's choice.
     pub info_flag_bits: Option<u32>,
-    /// Compress the block table with this format instead of following `compression`. Unity
-    /// always LZ4-compresses the table, even when the storage blocks are uncompressed (its
-    /// header flags keep the low bits `0x3`), so a caller reproducing the editor's header
-    /// sets this to [`Compression::Lz4`].
+    /// Compress the block table with this format instead of keeping the source's flavour.
+    /// Unity LZ4-compresses the table even when the storage blocks are stored (its header
+    /// flags keep the low bits `0x3`), and VRChat rejects a stored table, so `None` never
+    /// means "store it raw" — that needs `Some(Compression::None)` on purpose.
     pub info_compression: Option<Compression>,
+    /// LZMA preset and dictionary size for blocks and for an LZMA-compressed table.
+    pub lzma: LzmaSettings,
+    /// Take the dictionary size from the source bundle's first LZMA block instead of
+    /// `lzma.dict_size`. This is what [`WriteOptions::like`] wants: the replaced block keeps
+    /// the window it was encoded with (Unity writes 512 KiB in the bundles measured here).
+    pub inherit_lzma_dict: bool,
+    /// The block table's 16-byte stream hash; `None` writes zeros (what Unity 2022 writes in
+    /// the bundles measured here). [`WriteOptions::like`] copies the source's value.
+    pub stream_hash: Option<[u8; 16]>,
 }
 
 impl Default for WriteOptions {
@@ -54,13 +68,17 @@ impl Default for WriteOptions {
             reuse_blocks: true,
             info_flag_bits: None,
             info_compression: None,
+            lzma: LzmaSettings::default(),
+            inherit_lzma_dict: true,
+            stream_hash: None,
         }
     }
 }
 
 impl WriteOptions {
-    /// The settings the source bundle was written with: its block compression and block
-    /// size. Writing an unchanged bundle with these reproduces the original file exactly.
+    /// The settings the source bundle was written with: its block compression, its block
+    /// size, its stream hash and (through `inherit_lzma_dict`) its LZMA dictionary. Writing
+    /// an unchanged bundle with these reproduces the original file exactly.
     pub fn like(bundle: &Bundle) -> WriteOptions {
         let compression = bundle
             .blocks
@@ -80,8 +98,19 @@ impl WriteOptions {
         WriteOptions {
             compression,
             block_size,
+            stream_hash: bundle.stream_hash(),
             ..WriteOptions::default()
         }
+    }
+
+    /// The LZMA settings a write actually uses: the source block's dictionary when present.
+    pub fn lzma_for(&self, bundle: &Bundle) -> LzmaSettings {
+        let dict = if self.inherit_lzma_dict {
+            bundle.lzma_dict().unwrap_or(self.lzma.dict_size)
+        } else {
+            self.lzma.dict_size
+        };
+        LzmaSettings::new(self.lzma.preset, dict)
     }
 }
 
@@ -95,27 +124,34 @@ impl Bundle {
     /// Serialize the bundle: SerializedFiles are re-serialized (so edits are included),
     /// resources are copied byte-for-byte, then everything is repacked per `options`.
     pub fn to_bytes(&self, options: &WriteOptions) -> Result<Vec<u8>> {
+        Ok(self.to_bytes_report(options)?.0)
+    }
+
+    /// [`Bundle::to_bytes`], plus the record of what the writer chose (see [`WriteReport`]).
+    pub fn to_bytes_report(&self, options: &WriteOptions) -> Result<(Vec<u8>, WriteReport)> {
         let (nodes, stream) = self.build_stream(options)?;
-        let blocks = self.pack_blocks(&stream, options)?;
+        let lzma = options.lzma_for(self);
+        let (blocks, blocks_stored_raw) = self.pack_blocks(&stream, options, lzma)?;
         let infos: Vec<BlockInfo> = blocks.iter().map(|b| b.info).collect();
-        let info_raw = encode_info(&infos, &nodes)?;
-        let (info_bytes, info_mode_bits) = self.pack_info(&info_raw, options)?;
-        let flags = (self.header.flags & !0x3F & !FLAG_INFO_AT_END) | info_mode_bits;
+        let stream_hash = options.stream_hash.unwrap_or([0; 16]);
+        let info_raw = encode_info(&infos, &nodes, stream_hash)?;
+        let info = self.pack_info(&info_raw, options, lzma)?;
+        let flags = (self.header.flags & !0x3F & !FLAG_INFO_AT_END) | info.bits;
         let data_len: usize = blocks.iter().map(|b| b.bytes.len()).sum();
-        let mut w = Writer::with_capacity(data_len + info_bytes.len() + 256);
+        let mut w = Writer::with_capacity(data_len + info.bytes.len() + 256);
         w.bytes(b"UnityFS\0");
         w.be_u32(self.header.version);
         w.cstr(&self.header.unity_version);
         w.cstr(&self.header.unity_revision);
         let size_at = w.len();
         w.be_i64(0);
-        w.be_u32(u32::try_from(info_bytes.len()).context("block table size")?);
+        w.be_u32(u32::try_from(info.bytes.len()).context("block table size")?);
         w.be_u32(u32::try_from(info_raw.len()).context("block table size")?);
         w.be_u32(flags);
         if self.header.version >= 7 {
             w.align(16);
         }
-        w.bytes(&info_bytes);
+        w.bytes(&info.bytes);
         if flags & FLAG_INFO_PADDED != 0 {
             w.align(16);
         }
@@ -124,7 +160,23 @@ impl Bundle {
         }
         let total = (w.len() as i64).to_be_bytes();
         w.as_mut_slice()[size_at..size_at + 8].copy_from_slice(&total);
-        Ok(w.into_vec())
+        let report = WriteReport {
+            block_compression: options.compression,
+            blocks: blocks.len(),
+            blocks_stored_raw,
+            stream_bytes: stream.len(),
+            packed_bytes: data_len,
+            info_compression: info.compression,
+            info_flag_bits: info.bits,
+            info_reused: info.reused,
+            info_raw_bytes: info_raw.len(),
+            info_packed_bytes: info.bytes.len(),
+            lzma: (options.compression == Compression::Lzma
+                || info.compression == Compression::Lzma)
+                .then_some(lzma),
+            stream_hash,
+        };
+        Ok((w.into_vec(), report))
     }
 
     /// Serialize and write the bundle to `path`.
@@ -180,7 +232,13 @@ impl Bundle {
         Ok((nodes, stream))
     }
 
-    fn pack_blocks<'a>(&'a self, stream: &[u8], options: &WriteOptions) -> Result<Vec<Packed<'a>>> {
+    /// Pack the stream into storage blocks; also reports how many were stored uncompressed.
+    fn pack_blocks<'a>(
+        &'a self,
+        stream: &[u8],
+        options: &WriteOptions,
+        lzma: LzmaSettings,
+    ) -> Result<(Vec<Packed<'a>>, usize)> {
         let size = if options.block_size == 0 {
             stream.len().max(1)
         } else {
@@ -203,9 +261,11 @@ impl Bundle {
                 .flatten()
                 .filter(|&j| {
                     let b = &self.blocks[j];
+                    // A block labelled LZ4HC is LZ4 data: keep it as stored when LZ4 is asked
+                    // for, and keep its label (the encoder that produced it was the HC one).
                     b.uncompressed_size as usize == chunk.len()
-                        && Compression::from_flags(u32::from(b.flags)).ok()
-                            == Some(options.compression)
+                        && Compression::from_flags(u32::from(b.flags))
+                            .is_ok_and(|c| c.same_codec(options.compression))
                         && self.data.get(start..start + chunk.len()) == Some(chunk)
                 });
             match reused {
@@ -220,14 +280,15 @@ impl Bundle {
             }
         }
         let chunks: Vec<&[u8]> = todo.iter().map(|(_, c)| *c).collect();
-        let packed = compress_chunks(&chunks, options.compression)?;
+        let packed = compress_chunks_with(&chunks, options.compression, lzma)?;
+        let mut stored_raw = 0;
         for ((n, chunk), bytes) in todo.into_iter().zip(packed) {
-            let (mode, bytes) =
-                if options.compression == Compression::Lz4 && bytes.len() >= chunk.len() {
-                    (Compression::None, chunk.to_vec())
-                } else {
-                    (options.compression, bytes)
-                };
+            let (mode, bytes) = if options.compression.is_lz4() && bytes.len() >= chunk.len() {
+                stored_raw += 1;
+                (Compression::None, chunk.to_vec())
+            } else {
+                (options.compression, bytes)
+            };
             slots[n] = Some(Packed {
                 info: BlockInfo {
                     uncompressed_size: u32::try_from(chunk.len()).context("block size")?,
@@ -237,64 +298,10 @@ impl Bundle {
                 bytes: Cow::Owned(bytes),
             });
         }
-        slots
+        let blocks = slots
             .into_iter()
             .map(|s| s.ok_or_else(|| anyhow!("a block was not packed")))
-            .collect()
+            .collect::<Result<Vec<_>>>()?;
+        Ok((blocks, stored_raw))
     }
-
-    /// Compress the block table; returns the bytes and the header's compression bits.
-    fn pack_info<'a>(
-        &'a self,
-        info_raw: &[u8],
-        options: &WriteOptions,
-    ) -> Result<(Cow<'a, [u8]>, u32)> {
-        let wanted = match options.info_compression {
-            Some(compression) => compression,
-            None if options.compression == Compression::None => Compression::None,
-            None => Compression::Lz4,
-        };
-        let old_bits = self.header.flags & 0x3F;
-        if options.reuse_blocks
-            && self.source.info_raw == info_raw
-            && Compression::from_flags(old_bits).ok() == Some(wanted)
-        {
-            return Ok((
-                Cow::Borrowed(&self.source.raw[self.source.info.clone()]),
-                old_bits,
-            ));
-        }
-        let packed = compress(info_raw, wanted)?;
-        if wanted != Compression::None && packed.len() >= info_raw.len() {
-            return Ok((Cow::Owned(info_raw.to_vec()), 0));
-        }
-        let bits = match options.info_flag_bits {
-            Some(bits) if wanted == Compression::Lz4 => bits & 0x3F,
-            _ => wanted.flag_bits(),
-        };
-        Ok((Cow::Owned(packed), bits))
-    }
-}
-
-/// The block table + directory: stream hash (zeros, as Unity 2022 writes it), blocks, nodes.
-fn encode_info(blocks: &[BlockInfo], nodes: &[BundleNode]) -> Result<Vec<u8>> {
-    let mut w = Writer::new();
-    w.zeros(16);
-    w.be_i32(i32::try_from(blocks.len()).context("block count")?);
-    for b in blocks {
-        w.be_u32(b.uncompressed_size);
-        w.be_u32(b.compressed_size);
-        w.be_u16(b.flags);
-    }
-    w.be_i32(i32::try_from(nodes.len()).context("node count")?);
-    for n in nodes {
-        if n.path.contains('\0') {
-            bail!("node path {:?} contains a NUL", n.path);
-        }
-        w.be_i64(i64::try_from(n.offset).context("node offset")?);
-        w.be_i64(i64::try_from(n.size).context("node size")?);
-        w.be_u32(n.flags);
-        w.cstr(&n.path);
-    }
-    Ok(w.into_vec())
 }

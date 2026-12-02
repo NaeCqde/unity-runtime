@@ -3,61 +3,58 @@
 //!
 //! The input of a subcommand is whatever its path points at: a Unity project text asset
 //! (`.unity .prefab .asset .mat .anim .controller .mask ...`) or a UnityFS bundle
-//! (`.unity3d .bundle .vrca .bytes .ab`); see `input.rs` for the decision table.
+//! (`.unity3d .bundle .vrca .bytes .ab`); see `input.rs` for the decision table. Any path is
+//! accepted, including `-` (stdin), a named pipe and `/dev/fd/N`; `--as bundle|text` settles
+//! content whose name does not.
 //!
-//! Every subcommand takes `--json` and then prints exactly one JSON document on stdout
-//! (nothing else); without it a compact human-readable form is printed. Diagnostics go
-//! to stderr and any failure exits non-zero.
+//! Output follows one contract (`README.md`, "Output contract"): stdout is data only — one
+//! JSON document with `--json` (a global flag), or the produced file bytes with `--out -` —
+//! and every human-readable line goes to stderr. A failed `--json` run leaves
+//! `{"error":"please read stderr"}` on stdout and one error object on stderr.
 
 mod classes;
 mod cli;
 mod cmd;
+mod error;
 mod input;
 mod output;
 mod select;
 mod texture_formats;
 mod value;
+mod write;
 
 use anyhow::Result;
 use clap::Parser;
 use cli::{Cli, Cmd};
 use unity_asset::diff::Only;
 
-fn run(cli: Cli) -> Result<()> {
-    match cli.cmd {
-        Cmd::Info {
-            bundles,
-            json,
-            strict,
-        } => cmd::info::run(&bundles, json, strict),
+fn run(cmd: Cmd, json: bool) -> Result<()> {
+    match cmd {
+        Cmd::Info { bundles, strict } => cmd::info::run(&bundles, json, strict),
         Cmd::Ls {
             bundle,
             class,
             limit,
-            json,
         } => cmd::ls::run(&bundle, class.as_deref(), limit, json),
         Cmd::Tree {
             bundle,
             class,
             index,
-            json,
         } => cmd::tree::run(&bundle, &class, index, json),
         Cmd::Peek {
             bundle,
             class,
             path_id,
             depth,
-            json,
             strict,
         } => cmd::peek::run(&bundle, &class, path_id, depth, json, strict),
-        Cmd::Formats { bundle, json: _ } => cmd::formats::run(&bundle),
+        Cmd::Formats { bundle } => cmd::formats::run(&bundle),
         Cmd::Objects {
             bundle,
             out,
             class,
             max_bytes,
             max_array,
-            json,
             strict,
         } => cmd::objects::run(&cmd::objects::Args {
             bundle,
@@ -71,70 +68,58 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Extract {
             bundle,
             out,
-            json,
             strict,
         } => cmd::extract::run(&bundle, &out, json, strict),
-        Cmd::BundleWrite {
-            input,
-            output,
-            compression,
-            json,
-        } => cmd::bundle_write::run(&input, &output, &compression, json),
-        Cmd::BundleRoundtrip {
-            input,
-            compression,
-            json,
-        } => cmd::bundle_write::roundtrip(&input, &compression, json),
-        Cmd::Retarget {
-            input,
-            output,
-            to,
-            force,
-            json,
-            report,
-        } => cmd::retarget::run(cmd::retarget::Args {
-            input: &input,
-            output: &output,
-            to: &to,
-            force,
-            json,
-            report,
-        }),
-        Cmd::RetargetCheck { bundle, at, json } => cmd::retarget_check::run(&bundle, &at, json),
-        Cmd::Scene { bundle, json } => cmd::scene::run(&bundle, json),
-        Cmd::Textures { bundle, out, json } => cmd::textures::run(&bundle, &out, json),
-        Cmd::Meshes {
-            bundle,
-            out,
-            obj,
-            json,
-        } => cmd::meshes::run(&bundle, &out, obj, json),
-        Cmd::Materials { bundle, json } => cmd::materials::run(&bundle, json),
-        Cmd::Anims { bundle, json } => cmd::anims::run(&bundle, json),
-        Cmd::Yaml {
-            bundle,
-            out,
-            check,
-            json,
-        } => cmd::yaml::run(&cmd::yaml::Args {
-            bundle,
-            out,
-            check,
-            json,
-        }),
+        Cmd::Bundle { cmd } => match cmd {
+            cli::BundleCmd::Write(args) => run_bundle_write(&args, json),
+            cli::BundleCmd::Roundtrip(args) => {
+                cmd::bundle_write::roundtrip(&args.input, &args.compression, json)
+            }
+        },
+        Cmd::Retarget { convert, action } => match action {
+            Some(cli::RetargetAction::Check(args)) => {
+                cmd::retarget_check::run(&args.bundle, &args.at, json)
+            }
+            None => {
+                let (input, output, to) = convert.parts()?;
+                cmd::retarget::run(cmd::retarget::Args {
+                    input: &input,
+                    output: &output,
+                    to: &to,
+                    force: convert.force,
+                    json,
+                    report: convert.report,
+                })
+            }
+        },
+        Cmd::Scene { bundle } => cmd::scene::run(&bundle, json),
+        Cmd::Textures { bundle, out } => cmd::textures::run(&bundle, &out, json),
+        Cmd::Meshes { bundle, out, obj } => cmd::meshes::run(&bundle, &out, obj, json),
+        Cmd::Materials { bundle } => cmd::materials::run(&bundle, json),
+        Cmd::Anims { bundle } => cmd::anims::run(&bundle, json),
+        Cmd::Yaml { write, action } => match action {
+            Some(cli::YamlAction::Parse(args)) => cmd::yaml_parse::run(&args.file, json),
+            None => {
+                let (bundle, out) = write.parts()?;
+                cmd::yaml::run(&cmd::yaml::Args {
+                    bundle,
+                    out,
+                    check: write.check,
+                    json,
+                })
+            }
+        },
         Cmd::Get {
             file,
             path_id,
             class,
             field,
-            json,
         } => cmd::get::run(&file, path_id, class.as_deref(), &field, json),
         Cmd::Paths {
             file,
             path_id,
             class,
             max_depth,
-            json,
         } => cmd::paths::run(&file, path_id, class.as_deref(), max_depth, json),
         Cmd::Set {
             file,
@@ -146,7 +131,6 @@ fn run(cli: Cli) -> Result<()> {
             out,
             in_place,
             force,
-            json,
         } => cmd::set::run(cmd::set::Args {
             file: &file,
             path_id,
@@ -162,7 +146,6 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Diff {
             a,
             b,
-            json,
             only_added,
             only_removed,
             only_changed,
@@ -188,18 +171,72 @@ fn run(cli: Cli) -> Result<()> {
                 path_id,
                 class: class.as_deref(),
             };
-            // A difference is a result, not a failure: 1 when the sides differ (`diff`), 2
-            // when the comparison itself fails.
+            // A difference is a result, not a failure: 1 when the sides differ; a failure to
+            // compare is an error with its own kind and code.
             match cmd::diff::run(&args) {
                 Ok(code) => std::process::exit(code),
-                Err(e) => {
-                    eprintln!("error: {e:#}");
-                    std::process::exit(2);
-                }
+                Err(e) => fail(json, "diff", &e),
             }
         }
-        Cmd::YamlParse { file, json } => cmd::yaml_parse::run(&file, json),
     }
+}
+
+/// Repack a bundle (`unity bundle write`).
+fn run_bundle_write(args: &cli::BundleWriteArgs, json: bool) -> Result<()> {
+    cmd::bundle_write::run(&args.input, &args.output, &args.compression, json)
+}
+
+/// The subcommand name the error object carries: the space-separated form the user typed
+/// (`bundle write`, `retarget check`, `yaml parse`), whatever spelling reached the parser.
+fn command_name(cmd: &Cmd) -> String {
+    match cmd {
+        Cmd::Info { .. } => "info".to_owned(),
+        Cmd::Ls { .. } => "ls".to_owned(),
+        Cmd::Tree { .. } => "tree".to_owned(),
+        Cmd::Peek { .. } => "peek".to_owned(),
+        Cmd::Formats { .. } => "formats".to_owned(),
+        Cmd::Objects { .. } => "objects".to_owned(),
+        Cmd::Extract { .. } => "extract".to_owned(),
+        Cmd::Bundle { cmd } => match cmd {
+            cli::BundleCmd::Write(_) => "bundle write".to_owned(),
+            cli::BundleCmd::Roundtrip(_) => "bundle roundtrip".to_owned(),
+        },
+        Cmd::Retarget { action, .. } => match action {
+            Some(cli::RetargetAction::Check(_)) => "retarget check".to_owned(),
+            None => "retarget".to_owned(),
+        },
+        Cmd::Scene { .. } => "scene".to_owned(),
+        Cmd::Textures { .. } => "textures".to_owned(),
+        Cmd::Meshes { .. } => "meshes".to_owned(),
+        Cmd::Materials { .. } => "materials".to_owned(),
+        Cmd::Anims { .. } => "anims".to_owned(),
+        Cmd::Yaml { action, .. } => match action {
+            Some(cli::YamlAction::Parse(_)) => "yaml parse".to_owned(),
+            None => "yaml".to_owned(),
+        },
+        Cmd::Get { .. } => "get".to_owned(),
+        Cmd::Paths { .. } => "paths".to_owned(),
+        Cmd::Set { .. } => "set".to_owned(),
+        Cmd::Diff { .. } => "diff".to_owned(),
+    }
+}
+
+/// Report `err` on the streams the contract assigns and exit with its code.
+fn fail(json: bool, command: &str, err: &anyhow::Error) -> ! {
+    if json {
+        if let Err(inner) = output::print_error_marker() {
+            eprintln!("error: {inner:#}");
+        }
+        if let Err(inner) = output::print_error_object(command, err) {
+            eprintln!("error: {inner:#}");
+        }
+    } else {
+        eprintln!("error: {err:#}");
+        if let Some(hint) = error::hint_of(err) {
+            eprintln!("hint: {hint}");
+        }
+    }
+    std::process::exit(error::exit_code(err));
 }
 
 fn main() {
@@ -213,8 +250,15 @@ fn main() {
         default_hook(info);
     }));
     let cli = Cli::parse();
-    if let Err(e) = run(cli) {
-        eprintln!("error: {e:#}");
-        std::process::exit(1);
+    if let Some(name) = cli.as_kind.as_deref() {
+        match input::parse_kind(name) {
+            Ok(kind) => input::force(kind),
+            Err(e) => fail(cli.json, "unity", &e),
+        }
+    }
+    let json = cli.json;
+    let command = command_name(&cli.cmd);
+    if let Err(e) = run(cli.cmd, json) {
+        fail(json, &command, &e);
     }
 }

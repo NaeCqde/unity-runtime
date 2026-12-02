@@ -11,4 +11,4 @@ anyhow.workspace = true
 png.workspace = true
 serde_json.workspace = true
 unity-io = { path = "../unity-io" }
-unity-textures = { path = "../../../unity-rs-codec" }
+unity-textures = { path = "../unity-textures" }

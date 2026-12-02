@@ -1,6 +1,6 @@
 //! The command line surface: one variant per subcommand, parsed by `clap`.
 
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use std::path::PathBuf;
 
 #[derive(Parser, Debug)]
@@ -10,6 +10,17 @@ use std::path::PathBuf;
     about = "Inspect, dump and extract Unity bundles and project text assets"
 )]
 pub struct Cli {
+    /// Print exactly one JSON document on stdout (data only; humans read stderr).
+    ///
+    /// Global: it may come before or after the subcommand.
+    #[arg(long, global = true)]
+    pub json: bool,
+    /// Treat every input as a bundle or as a Unity text asset (instead of sniffing it).
+    ///
+    /// Global, for inputs a name cannot classify: stdin, a FIFO, or a file without an
+    /// extension.
+    #[arg(long, global = true, value_name = "bundle|text")]
+    pub as_kind: Option<String>,
     #[command(subcommand)]
     pub cmd: Cmd,
 }
@@ -21,9 +32,6 @@ pub enum Cmd {
         /// One or more UnityFS bundles.
         #[arg(required = true)]
         bundles: Vec<PathBuf>,
-        /// Print one JSON document.
-        #[arg(long)]
-        json: bool,
         /// Parse every object and fail on any parse error, trailing byte or layout issue.
         #[arg(long)]
         strict: bool,
@@ -38,9 +46,6 @@ pub enum Cmd {
         /// Stop after N objects.
         #[arg(long)]
         limit: Option<usize>,
-        /// Print one JSON document.
-        #[arg(long)]
-        json: bool,
     },
     /// Print the type tree of a class.
     Tree {
@@ -52,9 +57,6 @@ pub enum Cmd {
         /// Which type-table entry of that class (MonoBehaviour has one per script).
         #[arg(long, default_value_t = 0)]
         index: usize,
-        /// Print one JSON document.
-        #[arg(long)]
-        json: bool,
     },
     /// Print the field tree of one object (the first of the class unless --path-id).
     Peek {
@@ -69,9 +71,6 @@ pub enum Cmd {
         /// Levels of nesting to expand; deeper values are summarised.
         #[arg(long, default_value_t = 2)]
         depth: usize,
-        /// Print one JSON document.
-        #[arg(long)]
-        json: bool,
         /// Fail when the type tree leaves trailing bytes.
         #[arg(long)]
         strict: bool,
@@ -80,9 +79,6 @@ pub enum Cmd {
     Formats {
         /// The bundle.
         bundle: PathBuf,
-        /// Accepted for symmetry; the output is always JSON.
-        #[arg(long)]
-        json: bool,
     },
     /// Write one `objects.json` per class under --out.
     Objects {
@@ -100,9 +96,6 @@ pub enum Cmd {
         /// Elide arrays longer than this.
         #[arg(long, default_value_t = 4096)]
         max_array: usize,
-        /// Print one JSON summary document.
-        #[arg(long)]
-        json: bool,
         /// Fail on trailing bytes or layout issues too (parse errors always fail).
         #[arg(long)]
         strict: bool,
@@ -114,78 +107,35 @@ pub enum Cmd {
         /// Output directory.
         #[arg(long)]
         out: PathBuf,
-        /// Print one JSON summary document.
-        #[arg(long)]
-        json: bool,
         /// Fail on any layout issue in the extracted SerializedFiles.
         #[arg(long)]
         strict: bool,
     },
-    /// Repack a bundle (read, re-serialize, recompress) and print the node table and hashes.
-    BundleWrite {
-        /// The input bundle.
-        input: PathBuf,
-        /// The bundle to write.
-        output: PathBuf,
-        /// Block compression: none, lz4 or lzma.
-        #[arg(long, default_value = "lz4")]
-        compression: String,
-        /// Print one JSON document.
-        #[arg(long)]
-        json: bool,
+    /// Repack a bundle (`bundle write`) and check a repack (`bundle roundtrip`).
+    #[command(name = "bundle")]
+    Bundle {
+        #[command(subcommand)]
+        cmd: BundleCmd,
     },
-    /// Convert a bundle to another Unity version (2019.4 <-> 2022.3) and report what was lost.
+    /// Convert a bundle to another Unity version (`retarget`), or report mismatches
+    /// (`retarget check`).
     ///
-    /// The input file is never modified: the result always goes to a new path, and an
+    /// Converting never modifies the input: the result always goes to a new path, and an
     /// output that already exists is only overwritten with `--force`.
+    #[command(
+        args_conflicts_with_subcommands = true,
+        subcommand_precedence_over_arg = true
+    )]
     Retarget {
-        /// The source bundle (read only).
-        input: PathBuf,
-        /// The converted bundle to write.
-        output: PathBuf,
-        /// Target version: 2019.4 or 2022.3.
-        #[arg(long)]
-        to: String,
-        /// Overwrite an existing output file.
-        #[arg(long)]
-        force: bool,
-        /// Print one JSON document.
-        #[arg(long)]
-        json: bool,
-        /// Also write the drop report as Markdown to this path.
-        #[arg(long)]
-        report: Option<PathBuf>,
-    },
-    /// Report every object, serializedVersion and container header that does not match a
-    /// Unity version, without converting (read only).
-    RetargetCheck {
-        /// The bundle to inspect.
-        bundle: PathBuf,
-        /// Version the bundle must match: 2019.4 or 2022.3.
-        #[arg(long)]
-        at: String,
-        /// Print one JSON document.
-        #[arg(long)]
-        json: bool,
-    },
-    /// Read, write and read again; report per-node and per-object equality (exit 1 on a difference).
-    BundleRoundtrip {
-        /// The bundle.
-        input: PathBuf,
-        /// Block compression of the rewritten bundle: none, lz4 or lzma.
-        #[arg(long, default_value = "lz4")]
-        compression: String,
-        /// Print one JSON document.
-        #[arg(long)]
-        json: bool,
+        #[command(flatten)]
+        convert: RetargetConvertArgs,
+        #[command(subcommand)]
+        action: Option<RetargetAction>,
     },
     /// Typed GameObject hierarchy: local TRS, world position, components, depth histogram.
     Scene {
         /// The bundle or Unity project text asset (decided by extension).
         bundle: PathBuf,
-        /// Print one JSON document.
-        #[arg(long)]
-        json: bool,
     },
     /// Decode every Texture2D (streamed and Crunch included) to PNG plus a manifest.
     Textures {
@@ -194,9 +144,6 @@ pub enum Cmd {
         /// Output directory.
         #[arg(long)]
         out: PathBuf,
-        /// Print one JSON document.
-        #[arg(long)]
-        json: bool,
     },
     /// Write every mesh as neutral JSON (and optionally OBJ/MTL) plus a channel report.
     Meshes {
@@ -208,39 +155,30 @@ pub enum Cmd {
         /// Also write `.obj` / `.mtl` files.
         #[arg(long)]
         obj: bool,
-        /// Print one JSON document.
-        #[arg(long)]
-        json: bool,
     },
     /// Materials with shader, typed properties and resolved texture files.
     Materials {
         /// The bundle or Unity project text asset (decided by extension).
         bundle: PathBuf,
-        /// Print one JSON document.
-        #[arg(long)]
-        json: bool,
     },
     /// AnimationClips: bindings, classes and curve stores.
     Anims {
         /// The bundle.
         bundle: PathBuf,
-        /// Print one JSON document.
-        #[arg(long)]
-        json: bool,
     },
-    /// Write every object as a Unity YAML document (`<ClassId>_<pathId>.asset`) plus a manifest.
+    /// Write every object as a Unity YAML document (`yaml`), or inspect one (`yaml parse`).
+    ///
+    /// `yaml` writes `<ClassId>_<pathId>.asset` plus a manifest under `--out`; `yaml parse`
+    /// reads one text asset and lists or dumps its documents.
+    #[command(
+        args_conflicts_with_subcommands = true,
+        subcommand_precedence_over_arg = true
+    )]
     Yaml {
-        /// The bundle or Unity project text asset (decided by extension).
-        bundle: PathBuf,
-        /// Output directory.
-        #[arg(long)]
-        out: PathBuf,
-        /// Re-parse every written file and report byte-identical status.
-        #[arg(long)]
-        check: bool,
-        /// Print one JSON document.
-        #[arg(long)]
-        json: bool,
+        #[command(flatten)]
+        write: YamlWriteArgs,
+        #[command(subcommand)]
+        action: Option<YamlAction>,
     },
     /// Print one field of one text document and the kind of value it holds.
     Get {
@@ -255,9 +193,6 @@ pub enum Cmd {
         /// The field path, e.g. `m_Name`, `m_Children.2`, `m_Floats`.
         #[arg(long)]
         field: String,
-        /// Print one JSON document.
-        #[arg(long)]
-        json: bool,
     },
     /// List the field paths of a text document (what can be read and set).
     Paths {
@@ -272,9 +207,6 @@ pub enum Cmd {
         /// Stop descending after this many steps.
         #[arg(long)]
         max_depth: Option<usize>,
-        /// Print one JSON document.
-        #[arg(long)]
-        json: bool,
     },
     /// Replace one field of one text document and write the file back.
     ///
@@ -307,9 +239,6 @@ pub enum Cmd {
         /// Overwrite an existing --out file.
         #[arg(long)]
         force: bool,
-        /// Print one JSON document.
-        #[arg(long)]
-        json: bool,
     },
     /// Compare two assets document by document and report what differs (exit 1 when they do).
     ///
@@ -321,9 +250,6 @@ pub enum Cmd {
         a: PathBuf,
         /// The new asset, of the same kind as `a`.
         b: PathBuf,
-        /// Print one JSON document.
-        #[arg(long)]
-        json: bool,
         /// Report additions only.
         #[arg(long, conflicts_with_all = ["only_removed", "only_changed"])]
         only_added: bool,
@@ -343,12 +269,128 @@ pub enum Cmd {
         #[arg(long)]
         class: Option<String>,
     },
+}
+
+/// `unity bundle <verb>`: the bundle writer and its check.
+#[derive(Subcommand, Debug)]
+pub enum BundleCmd {
+    /// Repack a bundle (read, re-serialize, recompress) and print the node table and hashes.
+    Write(BundleWriteArgs),
+    /// Read, write and read again; report per-node and per-object equality (exit 1 on a
+    /// difference).
+    Roundtrip(BundleRoundtripArgs),
+}
+
+/// The arguments of `unity bundle write`.
+#[derive(Args, Debug)]
+pub struct BundleWriteArgs {
+    /// The input bundle.
+    pub input: PathBuf,
+    /// The bundle to write.
+    pub output: PathBuf,
+    /// Block compression: none, lz4 or lzma.
+    #[arg(long, default_value = "lz4")]
+    pub compression: String,
+}
+
+/// The arguments of `unity bundle roundtrip`.
+#[derive(Args, Debug)]
+pub struct BundleRoundtripArgs {
+    /// The bundle.
+    pub input: PathBuf,
+    /// Block compression of the rewritten bundle: none, lz4 or lzma.
+    #[arg(long, default_value = "lz4")]
+    pub compression: String,
+}
+
+/// `unity retarget <verb>`.
+#[derive(Subcommand, Debug)]
+pub enum RetargetAction {
+    /// Report every object, serializedVersion and container header that does not match a
+    /// Unity version, without converting (read only).
+    Check(RetargetCheckArgs),
+}
+
+/// The arguments of `unity retarget check`.
+#[derive(Args, Debug)]
+pub struct RetargetCheckArgs {
+    /// The bundle to inspect.
+    pub bundle: PathBuf,
+    /// Version the bundle must match: 2019.4 or 2022.3.
+    #[arg(long)]
+    pub at: String,
+}
+
+/// The arguments of `unity retarget` (the conversion); all required, checked in `main`.
+///
+/// They are optional here only so that `unity retarget check` can take the same base command.
+#[derive(Args, Debug, Default)]
+pub struct RetargetConvertArgs {
+    /// The source bundle (read only).
+    pub input: Option<PathBuf>,
+    /// The converted bundle to write.
+    pub output: Option<PathBuf>,
+    /// Target version: 2019.4 or 2022.3.
+    #[arg(long)]
+    pub to: Option<String>,
+    /// Overwrite an existing output file.
+    #[arg(long)]
+    pub force: bool,
+    /// Also write the drop report as Markdown to this path.
+    #[arg(long)]
+    pub report: Option<PathBuf>,
+}
+
+/// `unity yaml <verb>`.
+#[derive(Subcommand, Debug)]
+pub enum YamlAction {
     /// Parse a Unity text asset (.asset/.prefab/.anim/...) and list or dump its documents.
-    YamlParse {
-        /// The YAML asset.
-        file: PathBuf,
-        /// Print one JSON document including every body.
-        #[arg(long)]
-        json: bool,
-    },
+    Parse(YamlParseArgs),
+}
+
+/// The arguments of `unity yaml parse`.
+#[derive(Args, Debug)]
+pub struct YamlParseArgs {
+    /// The YAML asset.
+    pub file: PathBuf,
+}
+
+/// The arguments of `unity yaml` (the document writer); `bundle` and `--out` are required and
+/// checked in `main`, so that `unity yaml parse` can share the base command.
+#[derive(Args, Debug, Default)]
+pub struct YamlWriteArgs {
+    /// The bundle or Unity project text asset (decided by extension).
+    pub bundle: Option<PathBuf>,
+    /// Output directory.
+    #[arg(long)]
+    pub out: Option<PathBuf>,
+    /// Re-parse every written file and report byte-identical status.
+    #[arg(long)]
+    pub check: bool,
+}
+
+impl RetargetConvertArgs {
+    /// The required parts of a conversion, or the usage error that names what is missing.
+    pub fn parts(&self) -> anyhow::Result<(PathBuf, PathBuf, String)> {
+        match (&self.input, &self.output, &self.to) {
+            (Some(input), Some(output), Some(to)) => {
+                Ok((input.clone(), output.clone(), to.clone()))
+            }
+            _ => Err(crate::error::missing_arguments(
+                "unity retarget <input> <output> --to 2019.4|2022.3",
+            )),
+        }
+    }
+}
+
+impl YamlWriteArgs {
+    /// The required parts of a document dump, or the usage error that names what is missing.
+    pub fn parts(&self) -> anyhow::Result<(PathBuf, PathBuf)> {
+        match (&self.bundle, &self.out) {
+            (Some(bundle), Some(out)) => Ok((bundle.clone(), out.clone())),
+            _ => Err(crate::error::missing_arguments(
+                "unity yaml <bundle> --out <dir>",
+            )),
+        }
+    }
 }

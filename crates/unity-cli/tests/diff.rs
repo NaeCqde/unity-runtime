@@ -11,8 +11,14 @@ fn unity(args: &[&str]) -> Output {
         .expect("run unity")
 }
 
+/// The text the run printed on the stream that carries it: stdout when it is data (`--json`),
+/// stderr for the human report (the contract keeps stdout empty for those).
 fn stdout(out: &Output) -> String {
-    String::from_utf8_lossy(&out.stdout).into_owned()
+    if out.stdout.is_empty() {
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    } else {
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
 }
 
 fn stderr(out: &Output) -> String {

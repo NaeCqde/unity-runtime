@@ -1,7 +1,7 @@
-//! `unity yaml-parse`: inspect a Unity text asset.
+//! `unity yaml parse`: inspect a Unity text asset.
 
 use crate::output::print_json;
-use anyhow::{Context, Result};
+use anyhow::Result;
 use serde_json::{json, Map, Value};
 use std::path::Path;
 use unity_asset::{Loss, TextAsset};
@@ -71,14 +71,15 @@ fn to_json(path: &Path, asset: &TextAsset) -> Value {
     })
 }
 
-/// Run `unity yaml-parse`.
+/// Run `unity yaml parse`.
 pub fn run(path: &Path, json: bool) -> Result<()> {
-    let asset = TextAsset::read(path).with_context(|| path.display().to_string())?;
+    let input = crate::input::Input::open(path)?;
+    let asset = input.asset()?;
     if json {
-        return print_json(&to_json(path, &asset));
+        return print_json(&to_json(path, asset));
     }
     let fidelity = asset.fidelity();
-    println!(
+    eprintln!(
         "{}: {} document(s), {}; byte-identical round trip: {}",
         path.display(),
         asset.documents().len(),
@@ -87,13 +88,13 @@ pub fn run(path: &Path, json: bool) -> Result<()> {
     );
     if !fidelity.byte_identical {
         for d in &fidelity.differences {
-            println!("  line {}: unity {:?} ours {:?}", d.line, d.unity, d.ours);
+            eprintln!("  line {}: unity {:?} ours {:?}", d.line, d.unity, d.ours);
         }
     }
     for d in asset.documents() {
         let stripped = if d.stripped() { " stripped" } else { "" };
         let lossy = if d.is_lossless() { "" } else { " (lossy)" };
-        println!(
+        eprintln!(
             "  !u!{:<5} &{:<22} {:<28} {} field(s){stripped}{lossy}",
             d.class_id(),
             d.file_id(),

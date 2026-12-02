@@ -4,6 +4,7 @@ use super::usage::{node_paths, Usage};
 use crate::input::Input;
 use crate::output::print_json;
 use crate::texture_formats;
+use crate::write::write_regular;
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
 use std::path::Path;
@@ -29,7 +30,7 @@ fn one(resolver: &Resolver<'_>, o: &Object<'_>, out: &Path, usage: &Usage, scene
     let file = format!("{}.png", file_stem(&tex.name, o.path_id()));
     let result = if is_decodable(&tex) {
         texture_png(resolver, &tex)
-            .and_then(|png| std::fs::write(out.join(&file), png).map_err(Into::into))
+            .and_then(|png| write_regular(&out.join(&file), &png).map(|_| ()))
     } else {
         Err(anyhow::anyhow!(
             "unsupported TextureFormat {}",
@@ -54,6 +55,7 @@ fn one(resolver: &Resolver<'_>, o: &Object<'_>, out: &Path, usage: &Usage, scene
 
 /// Run `unity textures`.
 pub fn run(path: &Path, out: &Path, json: bool) -> Result<()> {
+    crate::output::directory_out(out)?;
     let input = Input::open(path)?;
     let bundle = input.bundle()?;
     let resolver = Resolver::new(bundle);
@@ -69,22 +71,25 @@ pub fn run(path: &Path, out: &Path, json: bool) -> Result<()> {
         "failed": entries.len() - written,
         "textures": entries,
     });
-    std::fs::write(out.join("manifest.json"), serde_json::to_vec_pretty(&doc)?)?;
+    write_regular(
+        &out.join("manifest.json"),
+        &serde_json::to_vec_pretty(&doc)?,
+    )?;
     if json {
         return print_json(&doc);
     }
     for e in doc["textures"].as_array().into_iter().flatten() {
         match e["file"].as_str() {
-            Some(f) => println!(
+            Some(f) => eprintln!(
                 "{f}  {}x{} {}",
                 e["width"],
                 e["height"],
                 e["formatName"].as_str().unwrap_or("")
             ),
-            None => println!("FAILED {} {}", e["name"], e["error"]),
+            None => eprintln!("FAILED {} {}", e["name"], e["error"]),
         }
     }
-    println!(
+    eprintln!(
         "# {written} of {} textures written to {}",
         entries.len(),
         out.display()

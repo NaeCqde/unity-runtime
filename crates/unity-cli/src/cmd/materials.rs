@@ -50,14 +50,14 @@ pub fn run(path: &Path, json: bool) -> Result<()> {
         let textures = e["textures"]
             .as_array()
             .map_or(0, |t| t.iter().filter(|x| x["file"].is_string()).count());
-        println!(
+        eprintln!(
             "{}  shader={}  textures={textures}  used by {} node(s)",
             e["name"].as_str().unwrap_or(""),
             e["shader"].as_str().unwrap_or("?"),
             e["usedBy"].as_array().map_or(0, Vec::len)
         );
     }
-    println!("# {} materials, {} shaders", entries.len(), by_shader.len());
+    eprintln!("# {} materials, {} shaders", entries.len(), by_shader.len());
     Ok(())
 }
 

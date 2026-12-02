@@ -3,6 +3,7 @@
 use super::usage::{node_paths, Usage};
 use crate::input::Input;
 use crate::output::print_json;
+use crate::write::write_regular;
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
 use std::path::Path;
@@ -55,16 +56,16 @@ fn one(
         let mesh: Mesh = o.typed()?;
         let stem = file_stem(&mesh.name, o.path_id());
         let json_file = format!("{stem}.json");
-        std::fs::write(
-            out.join(&json_file),
-            serde_json::to_vec(&mesh_json(&mesh)?)?,
+        write_regular(
+            &out.join(&json_file),
+            &serde_json::to_vec(&mesh_json(&mesh)?)?,
         )?;
         let mut files = vec![json_file];
         if obj {
             let mats = obj_materials(resolver, usage, key);
             let (obj_text, mtl_text) = mesh_to_obj(&mesh, &mats, &format!("{stem}.mtl"))?;
-            std::fs::write(out.join(format!("{stem}.obj")), obj_text)?;
-            std::fs::write(out.join(format!("{stem}.mtl")), mtl_text)?;
+            write_regular(&out.join(format!("{stem}.obj")), obj_text.as_bytes())?;
+            write_regular(&out.join(format!("{stem}.mtl")), mtl_text.as_bytes())?;
             files.push(format!("{stem}.obj"));
             files.push(format!("{stem}.mtl"));
         }
@@ -87,6 +88,7 @@ fn one(
 
 /// Run `unity meshes`.
 pub fn run(path: &Path, out: &Path, obj: bool, json: bool) -> Result<()> {
+    crate::output::directory_out(out)?;
     let input = Input::open(path)?;
     let bundle = input.bundle()?;
     let resolver = Resolver::new(bundle);
@@ -101,14 +103,17 @@ pub fn run(path: &Path, out: &Path, obj: bool, json: bool) -> Result<()> {
         "failed": failed,
         "meshes": entries,
     });
-    std::fs::write(out.join("manifest.json"), serde_json::to_vec_pretty(&doc)?)?;
+    write_regular(
+        &out.join("manifest.json"),
+        &serde_json::to_vec_pretty(&doc)?,
+    )?;
     if json {
         return print_json(&doc);
     }
     for e in doc["meshes"].as_array().into_iter().flatten() {
         match e.get("error") {
-            Some(err) => println!("FAILED {} {err}", e["pathId"]),
-            None => println!(
+            Some(err) => eprintln!("FAILED {} {err}", e["pathId"]),
+            None => eprintln!(
                 "{}  {} vertices, {} indices, {} sub-meshes, {} channels",
                 e["name"].as_str().unwrap_or(""),
                 e["vertexCount"],
@@ -120,6 +125,6 @@ pub fn run(path: &Path, out: &Path, obj: bool, json: bool) -> Result<()> {
             ),
         }
     }
-    println!("# {} meshes written to {}", entries.len(), out.display());
+    eprintln!("# {} meshes written to {}", entries.len(), out.display());
     Ok(())
 }

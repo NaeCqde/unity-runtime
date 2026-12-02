@@ -53,7 +53,7 @@ pub fn run(
                     "fields": to_json_depth(&read.value, &opts, depth),
                 }));
             }
-            println!(
+            eprintln!(
                 "== {} {} path id {} ({} bytes, {} consumed)",
                 file.class_name(obj.class_id),
                 file.node_name(),
@@ -90,7 +90,7 @@ pub fn run(
                     "fields": fields,
                 }));
             }
-            println!(
+            eprintln!(
                 "== {} {} path id {} ({} bytes of text)",
                 doc.type_name(),
                 file,
@@ -131,22 +131,22 @@ fn print_val(v: &Val, indent: usize, levels: usize) {
             for (k, x) in fields {
                 match x {
                     Val::Obj(_) | Val::Arr(_) if levels > 1 => {
-                        println!("{pad}{k}: {}", scalar(x));
+                        eprintln!("{pad}{k}: {}", scalar(x));
                         print_val(x, indent + 1, levels - 1);
                     }
-                    _ => println!("{pad}{k}: {}", scalar(x)),
+                    _ => eprintln!("{pad}{k}: {}", scalar(x)),
                 }
             }
         }
         Val::Arr(items) => {
             for (i, x) in items.iter().take(8).enumerate() {
-                println!("{pad}[{i}]: {}", scalar(x));
+                eprintln!("{pad}[{i}]: {}", scalar(x));
                 if levels > 1 {
                     print_val(x, indent + 1, levels - 1);
                 }
             }
             if items.len() > 8 {
-                println!("{pad}... {} more", items.len() - 8);
+                eprintln!("{pad}... {} more", items.len() - 8);
             }
         }
         _ => {}

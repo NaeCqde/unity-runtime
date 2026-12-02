@@ -13,6 +13,9 @@
 //! of its content (entries ordered by GUID, one fixed mtime, uid/gid 0, deterministic
 //! compression), so repeated runs are byte-identical. No external `tar`/`gzip` is run.
 //!
+//! Reading accepts gzipped and plain tar input and never panics on a damaged package: what
+//! can be recovered is recovered and reported by [`Package::problems`].
+//!
 //! ```
 //! use unity_package::{AssetEntry, Guid, Meta, Package};
 //! let guid = Guid::parse("0123456789abcdef0123456789abcdef").unwrap();
@@ -28,10 +31,14 @@
 //! ```
 
 mod guid;
+mod merge;
 mod meta;
 mod package;
+mod read;
 mod tar;
+mod validate;
 
 pub use guid::Guid;
+pub use merge::{MergeConflict, MergeReport};
 pub use meta::{Importer, Meta, TextureImport};
 pub use package::{AssetEntry, Package, DEFAULT_MTIME};

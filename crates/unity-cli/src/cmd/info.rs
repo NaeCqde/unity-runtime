@@ -2,7 +2,7 @@
 
 use crate::input::Input;
 use crate::output::{human_size, print_json};
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, Result};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -34,16 +34,14 @@ fn describe(path: &Path, strict: bool) -> Result<Value> {
     let input = Input::open(path)?;
     match &input {
         Input::Bundle { .. } => bundle_doc(path, &input, strict),
-        Input::Text { asset, .. } => Ok(text_doc(path, asset, strict)),
+        Input::Text { asset, .. } => Ok(text_doc(path, asset, input.size(), strict)),
     }
 }
 
 /// Container facts of a bundle.
 fn bundle_doc(path: &Path, input: &Input, strict: bool) -> Result<Value> {
     let bundle = input.bundle()?;
-    let size = std::fs::metadata(path)
-        .with_context(|| format!("stat {}", path.display()))?
-        .len();
+    let size = input.size();
     let h = bundle.header();
     let nodes: Vec<Value> = bundle
         .nodes()
@@ -110,7 +108,7 @@ fn bundle_doc(path: &Path, input: &Input, strict: bool) -> Result<Value> {
 ///
 /// `--strict` reports the documents whose field tree cannot spell the text back (a text asset
 /// has no object bytes to check for trailing data).
-fn text_doc(path: &Path, asset: &unity_asset::TextAsset, strict: bool) -> Value {
+fn text_doc(path: &Path, asset: &unity_asset::TextAsset, size: u64, strict: bool) -> Value {
     let mut inventory: BTreeMap<i32, (String, usize)> = BTreeMap::new();
     for d in asset.documents() {
         inventory
@@ -142,7 +140,7 @@ fn text_doc(path: &Path, asset: &unity_asset::TextAsset, strict: bool) -> Value 
     let file_name = crate::input::file_name(path);
     json!({
         "path": path.display().to_string(),
-        "size": std::fs::metadata(path).map(|m| m.len()).unwrap_or(0),
+        "size": size,
         "textAsset": true,
         "unityFsVersion": 0,
         "unityVersion": "",
@@ -181,7 +179,7 @@ fn verify_objects(f: &unity_io::SerializedFile) -> Vec<String> {
 
 fn print_human(d: &Value) {
     if d["textAsset"].as_bool() == Some(true) {
-        println!(
+        eprintln!(
             "{}  {}  Unity text asset, {} document(s), {} object(s)",
             d["path"].as_str().unwrap_or(""),
             human_size(d["size"].as_u64().unwrap_or(0)),
@@ -190,7 +188,7 @@ fn print_human(d: &Value) {
         );
         return print_inventory(d);
     }
-    println!(
+    eprintln!(
         "{}  {}  UnityFS v{}  Unity {} ({})",
         d["path"].as_str().unwrap_or(""),
         human_size(d["size"].as_u64().unwrap_or(0)),
@@ -198,12 +196,12 @@ fn print_human(d: &Value) {
         d["unityRevision"].as_str().unwrap_or(""),
         d["unityVersion"].as_str().unwrap_or("")
     );
-    println!(
+    eprintln!(
         "  {} blocks, {} nodes, {} SerializedFile(s), {} objects",
         d["blocks"], d["nodeCount"], d["serializedFiles"], d["totalObjects"]
     );
     for n in d["nodes"].as_array().into_iter().flatten() {
-        println!(
+        eprintln!(
             "  node {:<10} {:>10}  {}",
             n["kind"].as_str().unwrap_or(""),
             n["size"],
@@ -216,7 +214,7 @@ fn print_human(d: &Value) {
 /// The class inventory table and the problems of one described input.
 fn print_inventory(d: &Value) {
     for c in d["classes"].as_array().into_iter().flatten() {
-        println!(
+        eprintln!(
             "  {:>5} {:<28} {}",
             c["classId"],
             c["name"].as_str().unwrap_or(""),
@@ -224,6 +222,6 @@ fn print_inventory(d: &Value) {
         );
     }
     for p in d["problems"].as_array().into_iter().flatten() {
-        println!("  problem: {}", p.as_str().unwrap_or(""));
+        eprintln!("  problem: {}", p.as_str().unwrap_or(""));
     }
 }

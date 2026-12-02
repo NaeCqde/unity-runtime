@@ -174,6 +174,31 @@ impl Bundle {
         self.node_bytes(node)
     }
 
+    /// The 16-byte hash of the decompressed data stream that the block table carries.
+    ///
+    /// Unity 2022 writes zeros in the bundles measured here; [`crate::WriteOptions`] can
+    /// copy a source's value back (the uploader keeps it, `the uploader` does the same).
+    pub fn stream_hash(&self) -> Option<[u8; 16]> {
+        self.source.info_raw.get(..16)?.try_into().ok()
+    }
+
+    /// The dictionary size recorded in the source's first LZMA block.
+    ///
+    /// This is the block the writer replaces when it repacks the bundle, so it is the
+    /// dictionary the new block should be encoded with (Unity writes 512 KiB in the
+    /// avatar bundles measured here, not the 8 MiB `lzma-rs` used to hard-code).
+    pub fn lzma_dict(&self) -> Option<u32> {
+        let index = self.blocks.iter().position(|b| {
+            matches!(
+                Compression::from_flags(u32::from(b.flags)),
+                Ok(Compression::Lzma)
+            )
+        })?;
+        let range = self.source.blocks.get(index)?;
+        let packed = self.source.raw.get(range.clone())?;
+        crate::lzma::dict_size(packed)
+    }
+
     /// Loose (non-SerializedFile) nodes with their bytes.
     pub fn resources(&self) -> impl Iterator<Item = (&BundleNode, &[u8])> {
         self.nodes

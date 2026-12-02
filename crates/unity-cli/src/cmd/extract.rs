@@ -2,6 +2,7 @@
 
 use crate::input::Input;
 use crate::output::{human_size, print_json};
+use crate::write::write_regular;
 use anyhow::{bail, Context, Result};
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -17,6 +18,7 @@ fn safe_relative(node_path: &str) -> PathBuf {
 
 /// Run `unity extract`.
 pub fn run(path: &Path, out: &Path, json: bool, strict: bool) -> Result<()> {
+    crate::output::directory_out(out)?;
     let input = Input::open(path)?;
     let bundle = input.bundle()?;
     std::fs::create_dir_all(out).with_context(|| format!("creating {}", out.display()))?;
@@ -33,7 +35,7 @@ pub fn run(path: &Path, out: &Path, json: bool, strict: bool) -> Result<()> {
         if let Some(parent) = dest.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(&dest, bytes).with_context(|| format!("writing {}", dest.display()))?;
+        write_regular(&dest, bytes)?;
         entries.push(json!({
             "path": node.path,
             "file": rel.display().to_string(),
@@ -57,11 +59,10 @@ pub fn run(path: &Path, out: &Path, json: bool, strict: bool) -> Result<()> {
         "nodes": entries,
         "problems": problems,
     });
-    std::fs::write(
-        out.join("manifest.json"),
-        serde_json::to_vec_pretty(&manifest)?,
-    )
-    .context("writing manifest.json")?;
+    write_regular(
+        &out.join("manifest.json"),
+        &serde_json::to_vec_pretty(&manifest)?,
+    )?;
     if json {
         print_json(&json!({
             "out": out.display().to_string(),
@@ -71,7 +72,7 @@ pub fn run(path: &Path, out: &Path, json: bool, strict: bool) -> Result<()> {
         }))?;
     } else {
         for e in &entries {
-            println!(
+            eprintln!(
                 "{:<10} {:>10}  {}  {}",
                 e["kind"].as_str().unwrap_or(""),
                 human_size(e["size"].as_u64().unwrap_or(0)),
@@ -79,13 +80,13 @@ pub fn run(path: &Path, out: &Path, json: bool, strict: bool) -> Result<()> {
                 e["file"].as_str().unwrap_or("")
             );
         }
-        println!(
+        eprintln!(
             "wrote {} nodes + manifest.json to {}",
             entries.len(),
             out.display()
         );
         for p in &problems {
-            println!("problem: {p}");
+            eprintln!("problem: {p}");
         }
     }
     if strict && !problems.is_empty() {

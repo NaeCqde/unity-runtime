@@ -34,7 +34,7 @@ pub fn run(path: &Path, class: &str, index: usize, json: bool) -> Result<()> {
             "tree": node_json(tree, 0),
         }));
     }
-    println!("# class {id}, tree {index} of {}", variants.len());
+    eprintln!("# class {id}, tree {index} of {}", variants.len());
     print_node(tree, 0, 0);
     Ok(())
 }
@@ -55,7 +55,7 @@ fn node_json(t: &TypeTree, i: usize) -> Value {
 
 fn print_node(t: &TypeTree, i: usize, depth: usize) {
     let Some(n) = t.node(i) else { return };
-    println!(
+    eprintln!(
         "{}{} {}  (size={}, flag={:#x})",
         "  ".repeat(depth),
         n.typ,

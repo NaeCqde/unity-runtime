@@ -4,6 +4,7 @@ use super::all_objects;
 use crate::classes;
 use crate::input::Input;
 use crate::output::print_json;
+use crate::write::write_regular;
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
@@ -56,6 +57,7 @@ struct ClassResult {
 
 /// Run `unity objects`.
 pub fn run(args: &Args) -> Result<()> {
+    crate::output::directory_out(&args.out)?;
     let input = Input::open(&args.bundle)?;
     let wanted = args
         .class
@@ -109,7 +111,7 @@ pub fn run(args: &Args) -> Result<()> {
         }))?;
     } else {
         for c in &classes {
-            println!(
+            eprintln!(
                 "{:>5} {:<26} {:>6} objects  {}",
                 c["classId"],
                 c["class"].as_str().unwrap_or(""),
@@ -118,7 +120,7 @@ pub fn run(args: &Args) -> Result<()> {
             );
         }
         for p in &problems {
-            println!("problem: {p}");
+            eprintln!("problem: {p}");
         }
     }
     if failures > 0 {
@@ -184,8 +186,7 @@ fn write_class_dir(
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(&dest, serde_json::to_vec_pretty(&Value::Object(doc))?)
-        .with_context(|| format!("writing {}", dest.display()))?;
+    write_regular(&dest, &serde_json::to_vec_pretty(&Value::Object(doc))?)?;
     Ok(ClassResult {
         summary: json!({
             "class": class,

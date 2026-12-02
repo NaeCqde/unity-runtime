@@ -1,7 +1,7 @@
-//! `unity bundle-write` and `unity bundle-roundtrip`: repack a bundle, check the repack.
+//! `unity bundle write` and `unity bundle roundtrip`: repack a bundle, check the repack.
 
-use crate::input::Input;
 use crate::output::{human_size, print_json};
+use crate::write;
 use anyhow::{bail, Result};
 use serde_json::{json, Value};
 use std::path::Path;
@@ -13,8 +13,9 @@ pub fn parse_compression(name: &str) -> Result<Compression> {
     match name.to_ascii_lowercase().as_str() {
         "none" => Ok(Compression::None),
         "lz4" => Ok(Compression::Lz4),
+        "lz4hc" => Ok(Compression::Lz4Hc),
         "lzma" => Ok(Compression::Lzma),
-        other => bail!("unknown compression {other:?}; use none, lz4 or lzma"),
+        other => bail!("unknown compression {other:?}; use none, lz4, lz4hc or lzma"),
     }
 }
 
@@ -22,6 +23,7 @@ fn compression_name(c: Compression) -> &'static str {
     match c {
         Compression::None => "none",
         Compression::Lz4 => "lz4",
+        Compression::Lz4Hc => "lz4hc",
         Compression::Lzma => "lzma",
     }
 }
@@ -63,26 +65,35 @@ fn block_summary(bundle: &Bundle) -> Value {
     })
 }
 
-/// Run `unity bundle-write`.
+/// Run `unity bundle write`.
 pub fn run(input: &Path, output: &Path, compression: &str, json: bool) -> Result<()> {
     let compression = parse_compression(compression)?;
-    let opened = Input::open(input)?;
-    let bundle = opened.bundle()?;
+    let destination = write::destination(output, json)?;
+    // Read once into memory: `-` (stdin) and pipes have no length to stat and no offset to
+    // return to, and the input hash must cover exactly the bytes that were parsed.
+    let raw = crate::input::bytes(input)?;
+    let bundle = Bundle::from_vec(raw.clone())?;
     let bytes = bundle.to_bytes(&options(compression))?;
-    std::fs::write(output, &bytes)?;
-    let in_len = std::fs::metadata(input)?.len();
-    let (in_sha, out_sha) = (sha256_hex(&std::fs::read(input)?), sha256_hex(&bytes));
+    let report = write::write_bytes(&destination, &bytes, None)?;
+    let in_len = raw.len() as u64;
+    let (in_sha, out_sha) = (sha256_hex(&raw), sha256_hex(&bytes));
     let written = Bundle::from_bytes(&bytes)?;
     if json {
         return print_json(&json!({
             "input": {"path": input.display().to_string(), "size": in_len, "sha256": in_sha,
-                      "blocks": block_summary(bundle)},
+                      "blocks": block_summary(&bundle)},
             "output": {"path": output.display().to_string(), "size": bytes.len(), "sha256": out_sha,
                        "compression": compression_name(compression), "blocks": block_summary(&written)},
             "nodes": node_table(&written),
+            "write": report.to_json(),
         }));
     }
-    println!(
+    eprintln!(
+        "{output_label}: {}",
+        report.human(),
+        output_label = output.display()
+    );
+    eprintln!(
         "{} -> {}: {} -> {} ({})",
         input.display(),
         output.display(),
@@ -91,7 +102,7 @@ pub fn run(input: &Path, output: &Path, compression: &str, json: bool) -> Result
         compression_name(compression)
     );
     for n in written.nodes() {
-        println!(
+        eprintln!(
             "  {:<8} flags {:<2} {:>10}  {}",
             n.offset,
             n.flags,
@@ -99,15 +110,15 @@ pub fn run(input: &Path, output: &Path, compression: &str, json: bool) -> Result
             n.path
         );
     }
-    println!("input  sha256 {in_sha}\noutput sha256 {out_sha}");
+    eprintln!("input  sha256 {in_sha}\noutput sha256 {out_sha}");
     Ok(())
 }
 
-/// Run `unity bundle-roundtrip`: read, write, read again, compare nodes and objects.
+/// Run `unity bundle roundtrip`: read, write, read again, compare nodes and objects.
 pub fn roundtrip(input: &Path, compression: &str, json: bool) -> Result<()> {
     let compression = parse_compression(compression)?;
-    let raw = std::fs::read(input)?;
-    let bundle = Bundle::from_bytes(&raw)?;
+    let raw = crate::input::bytes(input)?;
+    let bundle = Bundle::from_vec(raw.clone())?;
     let identical_file = bundle.to_bytes(&WriteOptions::like(&bundle))? == raw;
     let bytes = bundle.to_bytes(&options(compression))?;
     let again = Bundle::from_bytes(&bytes)?;
@@ -148,11 +159,11 @@ pub fn roundtrip(input: &Path, compression: &str, json: bool) -> Result<()> {
         }))?;
     } else {
         for (p, s) in &nodes {
-            println!("node {} {p}", if *s { "same     " } else { "DIFFERENT" });
+            eprintln!("node {} {p}", if *s { "same     " } else { "DIFFERENT" });
         }
-        println!("objects: {objects} compared, {differing} differing");
-        println!("idempotent: {same_twice}; whole-file identical with original settings: {identical_file}");
-        println!("{}", if ok { "OK" } else { "FAILED" });
+        eprintln!("objects: {objects} compared, {differing} differing");
+        eprintln!("idempotent: {same_twice}; whole-file identical with original settings: {identical_file}");
+        eprintln!("{}", if ok { "OK" } else { "FAILED" });
     }
     if !ok {
         bail!("round trip is not exact");

@@ -1,7 +1,8 @@
 //! Resolving `--class` arguments (an id or a class name) against the input.
 
+use crate::error::CliError;
 use crate::input::Input;
-use anyhow::{bail, Result};
+use anyhow::Result;
 use unity_io::class_ids;
 
 /// Resolve `spec` (`28`, `Texture2D`, case-insensitive) to a class id.
@@ -25,5 +26,8 @@ pub fn resolve(input: &Input, spec: &str) -> Result<i32> {
             return Ok(id);
         }
     }
-    bail!("unknown class `{spec}` (give a class id such as 28 or a name such as Texture2D)")
+    Err(anyhow::Error::new(
+        CliError::usage(format!("unknown class `{spec}`"))
+            .hint("give a class id such as 28 or a name such as Texture2D"),
+    ))
 }

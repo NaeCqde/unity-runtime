@@ -90,6 +90,31 @@ impl Bundle {
         Ok(())
     }
 
+    /// Rename a directory node, for example to patch the platform name Unity stored in the
+    /// node paths (the uploader rewrites `CAB-<hex>` to the platform it targets).
+    ///
+    /// The node keeps its place, size and flags; only the path changes, and the block table
+    /// is rewritten accordingly. `None` is returned when no node has that path.
+    pub fn rename_node(&mut self, old: &str, new: &str) -> Result<bool> {
+        if new.contains('\0') {
+            return Err(anyhow!("node path {new:?} contains a NUL"));
+        }
+        let node = self.nodes.iter_mut().find(|n| n.path == old);
+        let Some(node) = node else { return Ok(false) };
+        node.path = new.to_owned();
+        Ok(true)
+    }
+
+    /// Rename every directory node with one call; the first unknown path is an error.
+    pub fn rename_nodes(&mut self, renames: &[(String, String)]) -> Result<()> {
+        for (old, new) in renames {
+            if !self.rename_node(old, new)? {
+                return Err(anyhow!("no bundle node called {old:?}"));
+            }
+        }
+        Ok(())
+    }
+
     /// Open the bundle at `path`, apply `edits` and write it back to the same path
     /// (through a temporary file next to it, so a failure never truncates the original).
     pub fn edit_path(path: impl AsRef<Path>, edits: &[Edit], options: &WriteOptions) -> Result<()> {

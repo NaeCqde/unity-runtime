@@ -37,7 +37,7 @@ pub fn run(
             "value": value::to_json(found),
         }));
     }
-    println!(
+    eprintln!(
         "{} {} = {} ({})",
         select::label(doc),
         path,

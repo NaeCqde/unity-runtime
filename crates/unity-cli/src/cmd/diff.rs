@@ -5,7 +5,7 @@ use crate::cmd::all_objects;
 use crate::input::Input;
 use crate::output::print_json;
 use crate::value;
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use serde_json::{json, Value};
 use std::path::Path;
 use unity_asset::diff::{Doc, Only, Report};
@@ -32,21 +32,30 @@ pub struct Args<'a> {
 
 /// Run `unity diff`; the returned code is 0 when the two sides are equal, 1 when they differ.
 pub fn run(args: &Args<'_>) -> Result<i32> {
-    let a = Input::open(args.a)?;
-    let b = Input::open(args.b)?;
+    // Two inputs, at most one of them standard input: `-` can only be read once.
+    if args.a.as_os_str() == "-" && args.b.as_os_str() == "-" {
+        return Err(anyhow::Error::new(
+            crate::error::CliError::usage("both sides are `-`; stdin can only be read once")
+                .hint("give one side a file path (or /dev/fd/N)"),
+        ));
+    }
+    let a = open_side(args.a)?;
+    let b = open_side(args.b)?;
     let alike = matches!(
         (&a, &b),
         (Input::Text { .. }, Input::Text { .. }) | (Input::Bundle { .. }, Input::Bundle { .. })
     );
     if !alike {
-        bail!(
-            "cannot compare {} with {}: a UnityFS bundle holds objects decoded through the type \
-             trees it carries, a text asset holds YAML documents with field values inferred \
-             from the text, and the two sides would not share a single document; pass two \
-             bundles or two text assets",
-            args.a.display(),
-            args.b.display()
-        );
+        return Err(anyhow::Error::new(
+            crate::error::CliError::usage(format!(
+                "cannot compare {} with {}: a UnityFS bundle holds objects decoded through the \
+                 type trees it carries, a text asset holds YAML documents with field values \
+                 inferred from the text, and the two sides would not share a single document",
+                args.a.display(),
+                args.b.display()
+            ))
+            .hint("pass two bundles or two text assets"),
+        ));
     }
     let mut report = Report::compare(&documents(&a, args)?, &documents(&b, args)?);
     report.retain(args.only);
@@ -59,6 +68,19 @@ pub fn run(args: &Args<'_>) -> Result<i32> {
     Ok(code)
 }
 
+/// Open one side of the comparison.
+///
+/// A path that cannot be read keeps today's exit code 2 (tests assert it) and is therefore a
+/// usage failure rather than an `input` one.
+fn open_side(path: &Path) -> Result<Input> {
+    Input::open(path).map_err(|e| {
+        anyhow::Error::new(
+            crate::error::CliError::usage(format!("reading {}: {e:#}", path.display()))
+                .hint("check the path"),
+        )
+    })
+}
+
 /// Every document of `input` the selection keeps, as a comparable side.
 fn documents(input: &Input, args: &Args<'_>) -> Result<Vec<Doc>> {
     let class = args
@@ -67,7 +89,7 @@ fn documents(input: &Input, args: &Args<'_>) -> Result<Vec<Doc>> {
         .transpose()?;
     match input {
         Input::Text { asset, .. } => Ok(text_documents(asset, args.path_id, class)),
-        Input::Bundle { bundle, path } => bundle_documents(bundle, path, args.path_id, class),
+        Input::Bundle { bundle, path, .. } => bundle_documents(bundle, path, args.path_id, class),
     }
 }
 
@@ -182,20 +204,20 @@ fn as_json(report: &Report, max_items: Option<usize>) -> Value {
 /// The human-readable form: a header per document, one indented line per change.
 fn show_text(report: &Report, args: &Args<'_>) {
     let mut truncated = false;
-    println!("--- {}", args.a.display());
-    println!("+++ {}", args.b.display());
+    eprintln!("--- {}", args.a.display());
+    eprintln!("+++ {}", args.b.display());
     for doc in shown(&report.removed, args.max_items, &mut truncated) {
-        println!("- {} &{}", doc.class, doc.path_id);
+        eprintln!("- {} &{}", doc.class, doc.path_id);
     }
     more(&truncated, report.removed.len(), args.max_items, "document");
     for doc in shown(&report.added, args.max_items, &mut truncated) {
-        println!("+ {} &{}", doc.class, doc.path_id);
+        eprintln!("+ {} &{}", doc.class, doc.path_id);
     }
     more(&truncated, report.added.len(), args.max_items, "document");
     for diff in &report.documents {
-        println!("{} &{}", diff.class, diff.path_id);
+        eprintln!("{} &{}", diff.class, diff.path_id);
         for change in shown(&diff.changed, args.max_items, &mut truncated) {
-            println!(
+            eprintln!(
                 "  {}: {} -> {}",
                 change.field,
                 value::show(&change.old),
@@ -204,11 +226,11 @@ fn show_text(report: &Report, args: &Args<'_>) {
         }
         more(&truncated, diff.changed.len(), args.max_items, "change");
         for field in shown(&diff.added, args.max_items, &mut truncated) {
-            println!("  + {}: {}", field.field, value::show(&field.value));
+            eprintln!("  + {}: {}", field.field, value::show(&field.value));
         }
         more(&truncated, diff.added.len(), args.max_items, "added field");
         for field in shown(&diff.removed, args.max_items, &mut truncated) {
-            println!("  - {}: {}", field.field, value::show(&field.value));
+            eprintln!("  - {}: {}", field.field, value::show(&field.value));
         }
         more(
             &truncated,
@@ -235,7 +257,7 @@ fn more(truncated: &bool, total: usize, max_items: Option<usize>, what: &str) {
     if let (true, Some(limit)) = (*truncated, max_items) {
         let cut = total.saturating_sub(limit);
         if cut > 0 {
-            println!("  ... {cut} more {what}(s) (--max-items {limit})");
+            eprintln!("  ... {cut} more {what}(s) (--max-items {limit})");
         }
     }
 }

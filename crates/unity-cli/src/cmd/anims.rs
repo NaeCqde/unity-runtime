@@ -81,7 +81,7 @@ pub fn run(path: &Path, json: bool) -> Result<()> {
         return print_json(&json!({ "clipCount": entries.len(), "clips": entries }));
     }
     for e in &entries {
-        println!(
+        eprintln!(
             "{}  {:.2}s  bindings={} (unresolved {})  streamed={} dense={} constant={}",
             e["name"].as_str().unwrap_or(""),
             e["length"].as_f64().unwrap_or(0.0),
@@ -92,6 +92,6 @@ pub fn run(path: &Path, json: bool) -> Result<()> {
             e["constant"]["valueCount"],
         );
     }
-    println!("# {} clips", entries.len());
+    eprintln!("# {} clips", entries.len());
     Ok(())
 }

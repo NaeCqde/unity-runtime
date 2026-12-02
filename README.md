@@ -1,7 +1,7 @@
 # unity-rs
 
 A Rust reimplementation of a UnityPy-class library: fast, generic reading of Unity asset
-bundles for speed and research. Stage **M2c** (`.unitypackage` export on top of M2b; plus the **write path**: SerializedFile + UnityFS writer and `bundle-write`): container + SerializedFile + type-tree reader,
+bundles for speed and research. Stage **M2c** (`.unitypackage` export on top of M2b; plus the **write path**: SerializedFile + UnityFS writer and `bundle write`): container + SerializedFile + type-tree reader,
 a typed model layer (`unity-model`: classes, scene graph, export) and an AI-friendly CLI. Nothing is hardcoded per class: values are decoded by walking the
 type tree the bundle carries.
 
@@ -9,9 +9,10 @@ type tree the bundle carries.
 
 ```
 Cargo.toml                    workspace (resolver 2, release: lto + codegen-units=1)
-crates/unity-io/              library (deps: anyhow, lz4_flex 0.14.2, lzma-rs 0.3.0, serde_json)
+crates/unity-io/              library (deps: anyhow, lz4_flex 0.14.2, lzma-rust2 0.13, serde_json)
   src/bundle.rs               UnityFS container reader (header, blocks info, blocks, nodes)
-  src/compression.rs          block decompression: none / LZMA / LZ4 / LZ4HC
+  src/compression.rs          block (de)compression: none / LZMA / LZ4 / LZ4HC, parallel over blocks
+  src/lzma.rs                 Unity's LZMA block format (5 property bytes + bare stream), `LzmaSettings`
   src/serialized.rs           SerializedFile header, object table, externals, object reads
   src/stype.rs                SerializedType (one type-table entry)
   src/typetree.rs             TypeTree / Node, blob + legacy parsing
@@ -26,9 +27,11 @@ crates/unity-io/              library (deps: anyhow, lz4_flex 0.14.2, lzma-rs 0.
   src/typetree_write.rs       `TypeTree::write_root`: `Val` -> bytes, inverse of `typetree_read.rs`
   src/serialized/             `parse.rs` (header/metadata), `write.rs` (`to_bytes`, `write_with`), `object.rs` (`Object`, `ObjectMut`)
   src/bundle_write.rs         `Bundle::to_bytes` / `write`, `WriteOptions` (UnityFS repack)
+  src/bundle_table.rs         block table + directory encode, its compression policy, `WriteReport`
   src/bundle_edit.rs          `Edit`, `Change`, `Bundle::edit` / `edit_path`
   tests/                      typetree_reader.rs (unit tests), samples.rs (real bundles),
-                              serialized_write.rs, bundle_write.rs (write path on the real samples)
+                              serialized_write.rs, bundle_write.rs (write path on the real samples),
+                              lzma_rewrite.rs (one-LZMA-block rewrite of the retarget fixtures)
 crates/unity-model/           typed layer over `Val` (deps: unity-io, unity-textures, png, serde_json, anyhow)
   src/math.rs                 Vec3 / Quat / Mat4 (f32): TRS, mul, transform_point, inverse, column-major JSON
   src/types.rs, fields.rs     PPtr, Aabb, Color, ...; the `Model` trait (`from_val` / `to_val`) and field helpers
@@ -81,7 +84,7 @@ crates/unity-retarget/        Unity 2019.4 <-> 2022.3 conversion (deps: unity-io
   src/rebuild.rs              best-effort re-encoding of the unconvertible classes (Shader)
   src/retarget.rs             whole file: values -> type trees -> SerializedFile header -> container ->
                               `write_output` (the only function that creates a file; the input is read only)
-  src/check.rs                `retarget-check`
+  src/check.rs                `retarget check`
   src/report.rs, report/      the drop report: types, `to_json`, `markdown`
   tests/                      common/ (fixture pairing, leaf diffs), explain.rs (every difference), round_trip.rs,
                               headers.rs, guards.rs (the input is never written)
@@ -94,7 +97,7 @@ crates/unity-cli/             binary `unity`
 
 `unity-io` stays a pure parser: it has no dependency on `unity-codec` or on any texture decoder and
 knows no class beyond the id table. All typed meaning lives in `unity-model`, which links
-`unity-textures` (`/Volumes/D/work/unity-rs-codec`, path dependency) for texture decoding.
+`unity-textures` (`crates/unity-textures`) for texture decoding.
 
 ## Library API
 
@@ -136,29 +139,46 @@ bundle.write("out.bundle", &unity_io::WriteOptions::like(&bundle))?;
 - `Object::read_val`, `ObjectMut::{read_val, set_val, replace_bytes}` (`Bundle::file_mut(i)`,
   `SerializedFile::object_mut(path_id)`) for surgical edits; `Change::Bytes` is the raw-body escape hatch.
 - `Bundle::to_bytes(&WriteOptions)`, `Bundle::write(path, &options)`, `Bundle::edit`, `Bundle::edit_path`
-  (writes through a temp file and renames). `WriteOptions { compression: None|Lz4|Lzma, block_size
-  (default 128 KiB, 0 = one block), preserve_node_order, reuse_blocks }`; `WriteOptions::like(&bundle)`
-  copies the compression and block layout of the source.
+  (writes through a temp file and renames), `Bundle::to_bytes_report` (the same bytes plus a
+  [`WriteReport`] of what was chosen, JSON-printable through `WriteReport::to_json`).
+  `WriteOptions { compression: None|Lz4|Lz4Hc|Lzma, block_size (default 128 KiB, 0 = one block),
+  preserve_node_order, reuse_blocks, info_flag_bits, info_compression, lzma: LzmaSettings,
+  inherit_lzma_dict, stream_hash }`; `WriteOptions::like(&bundle)` copies the compression, the block
+  layout, the block-table stream hash and the LZMA dictionary of the source (so an unchanged bundle
+  comes out byte-identical).
+- LZMA blocks come from `lzma-rust2` (`src/lzma.rs`), not `lzma-rs`: preset 6 (0..9, `LzmaSettings`)
+  and the dictionary inherited from the replaced block's property bytes, hence output within a
+  fraction of a percent of Unity's own encoder (see the sizes below). `the uploader` packs at
+  preset 2; `LzmaSettings::new(2, dict)` reproduces it.
+- `Bundle::rename_node(old, new)` / `rename_nodes(&[(old, new)])` rewrite directory paths (the
+  uploader's CAB-name patch); node payloads and offsets stay as they were.
 - With `reuse_blocks` (default) a block whose boundaries, compression type and decoded content are
   unchanged is copied as stored, as is an unchanged block table; `reuse_blocks: false` recompresses everything.
 
 ### Observed container layout (Unity 2022.3.22f1, sample_a and sample_b) and what is written
 
 - Header: `UnityFS\0`, version 8, `5.x.x`, revision, total size, compressed/uncompressed table size,
-  flags `0x243` = LZMA table + `0x200` (data start aligned to 16) + `0x40`; padded to 16 so the table
-  starts at byte 64. Data blocks follow the table padded to 16; blocks are stored back to back with
-  **no padding between them**; directory nodes tile the decompressed stream with no gaps. The table's
-  16-byte stream hash is all zeros in these files and is written as zeros.
+  flags `0x243` = table compressed as LZ4 *labelled* LZ4HC (low bits `0x3`) + `0x200` (data start
+  aligned to 16) + `0x40`; padded to 16 so the table starts at byte 64. Data blocks follow the table
+  padded to 16; blocks are stored back to back with **no padding between them**; directory nodes tile
+  the decompressed stream with no gaps. The table's 16-byte stream hash is all zeros in these files;
+  `WriteOptions::stream_hash` (and `WriteOptions::like`) writes the source's value back.
 - Unity wrote each sample as **one LZMA block** (block flags `0x41`) holding the whole stream
   (sample_b 65,269,451 B -> 12,653,270 B; sample_a 314,620,204 B -> 98,406,199 B).
 - Inside a SerializedFile (version 22) objects start at multiples of 8 (offset % 16 is 0 or 8), the gap
   after an object is 0, 1, 4 or 5 bytes of zero padding; every object's `byte_size` is its exact
   type-tree size.
-- A written bundle: LZ4 (default) or LZMA blocks of `block_size` bytes; the table uses LZ4 (or none for
-  `Compression::None`); a block that does not shrink under LZ4 is stored with type none;
-  flags keep the `0x40` bit and the `0x200` padding rule.
+- A written bundle: LZ4 (default) or LZMA blocks of `block_size` bytes; a block that does not shrink
+  under LZ4 is stored with type none; flags keep the `0x40` bit and the `0x200` padding rule.
+- **The block table is always written compressed.** Every bundle measured keeps the low bits `0x3`
+  whatever its blocks use, and `the bundle notes we measured` records the experiment
+  "`block_info` uncompressed (type 0) -> VRChat scan failed" next to "LZ4 -> passed". So the writer
+  keeps the source's table flavour (or `info_compression`, or LZ4HC-labelled LZ4) and copies the
+  compressed bytes when the table did not change; it never falls back to flag bits 0, and a table
+  that would *grow* under compression is an error rather than a stored one. `Compression::None` for
+  the table is only reachable by asking for it explicitly (`info_compression: Some(None)`).
 
-### Results on the real samples (`cargo test --release`, `unity bundle-roundtrip`)
+### Results on the real samples (`cargo test --release`, `unity bundle roundtrip`)
 
 | check | sample_b (3330 objects) | sample_a (4919 objects) |
 |---|---|---|
@@ -172,19 +192,41 @@ bundle.write("out.bundle", &unity_io::WriteOptions::like(&bundle))?;
 | whole-file byte-identical with `WriteOptions::like` | **yes** (12,653,446 B) | **yes** (98,406,375 B) |
 
 Whole-file identity is reached because unchanged blocks and the unchanged block table are copied as
-stored. **Recompressed output differs from Unity's bytes by design**: Unity used LZMA at a high
-level; this crate's LZMA encoder (`lzma-rs`) is valid but weaker (sample_b: 26.3 MB vs 12.7 MB), and
-LZ4 output (22.0 MB for sample_b, 148.8 MB for sample_a) is a different codec. The first differing
-byte of such a repack is at offset 34 (0-based; the total-size field of the header, for LZ4 and LZMA
-alike), then the table sizes and flags (`0x243` -> `0x242` for LZ4: the table is LZ4 instead of LZMA)
-and everything after the table, because the compressed bytes differ; the decompressed content, node
-table and every object are identical. After an edit the single block changes (it holds the whole
-stream), so it is recompressed; the table and header sizes are rebuilt. Edited objects may change
-size: the following objects move and their table offsets are rewritten; resources are never touched.
+stored. **Recompressed output differs from Unity's bytes by design**: LZ4 output (22.0 MB for
+sample_b, 148.8 MB for sample_a) is a different codec, and LZMA output is a different encoder's bytes.
+The first differing byte of a recompressed repack is at offset 34 (0-based; the total-size field of the header, for LZ4 and
+LZMA alike), then the table sizes and flags (`0x243` -> `0x242` for LZ4: the table is labelled LZ4
+instead of LZ4HC) and everything after the table, because the compressed bytes differ; the decompressed
+content, node table and every object are identical. After an edit the single block changes (it holds
+the whole stream), so it is recompressed; the table and header sizes are rebuilt. Edited objects may
+change size: the following objects move and their table offsets are rewritten; resources are never
+touched.
 
 **Not preserved**: the compressed bytes when recompressing (see above). The block-table stream hash is
-written as zeros (it is zeros in the samples). A `UnityWeb`/`UnityRaw` or
-version < 17 file is rejected, never written.
+written as zeros unless `stream_hash` (or `WriteOptions::like`) carries the source's value. A
+`UnityWeb`/`UnityRaw` or version < 17 file is rejected, never written.
+
+### LZMA size: old vs new encoder (one LZMA block, `block_size: 0`, `reuse_blocks: false`)
+
+`lzma-rs` 0.3.0 (the previous writer) emits an almost literal-only stream with a hard-coded 8 MiB
+dictionary and property byte `0x16`; `lzma-rust2` 0.13 with preset 6 and the source's dictionary
+(`inherit_lzma_dict`) is what the writer uses now. Block bytes; the new numbers are whole files.
+
+| bundle | source | Unity's block | `lzma-rs` (old) | `lzma-rust2` preset 6 (new) |
+|---|---|---|---|---|
+| `/tmp/sm4task/sample_a.bundle` (98,406,375 B) | 98,406,375 | 98,406,199 | 163,792,946 (1.66x) | 98,484,161 (1.0003x) |
+| `/tmp/sm4task/sample_b.bundle` (12,653,446 B) | 12,653,446 | 12,653,270 | 26,033,415 (2.06x) | 12,674,755 (1.0017x) |
+| `crates/unity-retarget/tests/data/lzma/2022.bundle` | 46,328 | 46,168 | 135,723 (2.93x) | 47,381 (1.02x) |
+| `crates/unity-retarget/tests/data/lzma/2019.bundle` | 47,375 | 47,222 | 132,842 (2.80x) | 47,269 (1.00x) |
+| `crates/unity-retarget/tests/data/lz4/2022.bundle` | 123,253 | 123,077 (LZ4) | 135,723 (1.10x) | 47,004 (0.38x) |
+| `crates/unity-retarget/tests/data/lz4/2019.bundle` | 114,629 | 114,462 (LZ4) | 132,842 (1.16x) | 47,269 (0.41x) |
+| `crates/unity-retarget/tests/data/uncompressed/2022.bundle` | 372,032 | 371,872 (stored) | 135,723 (0.36x) | 47,004 (0.13x) |
+| `crates/unity-retarget/tests/data/uncompressed/2019.bundle` | 369,127 | 368,976 (stored) | 132,842 (0.36x) | 47,269 (0.13x) |
+
+Preset 2 (what `the uploader` ships) gives 53,275 B for `lzma/2022.bundle` (1.15x Unity) in 6 ms
+instead of 47,381 B in 75 ms; preset 9 measures the same as 6. The block table shrinks in every case
+(Unity's own tables: 173 -> 103 B, 153 -> 89 B, 153 -> 87 B, 153 -> 86 B, 219 -> 110..112 B for the
+avatar bundles; this writer reaches 153 -> 93 B with `lz4_flex`).
 
 ## CLI: `unity`
 
@@ -198,20 +240,149 @@ version < 17 file is rejected, never written.
 | anything else | text asset when the file starts with `%YAML`, otherwise a bundle |
 
 Text assets were Unity's original input format and are now the primary one: the same
-`unity ls / peek / objects / tree / yaml / yaml-parse / materials / anims / info / scene /
+`unity ls / peek / objects / tree / yaml / yaml parse / materials / anims / info / scene /
 usage` commands answer for a `.unity`, `.prefab`, `.asset`, `.mat`, `.anim`, `.controller`,
 `.mask`, `.meta` or bundle node, with the same flags and the same JSON shapes (only names
 that a bundle resolves through a `PPtr` stay `null` in text, because a text asset refers to
 other *files*, not to objects inside the same file). Naming a `.prefab` is what `unity scene`
 does for a bundle's prefab hierarchy too, so a prefab needs no separate command.
-`bundle-write`, `bundle-roundtrip`, `extract`, `retarget`, `retarget-check`, `package*`,
+`bundle write`, `bundle roundtrip`, `extract`, `retarget`, `retarget check`, `package*`,
 `avatar`, `meshes`, `textures` and `formats` need a bundle; they refuse a text asset with an
 error that says so.
 
-Every command takes `--json` (exactly one JSON document on stdout, nothing else; errors go to
-stderr) and otherwise prints a compact human form. Any parse failure exits non-zero.
-`--strict` also turns trailing bytes (type tree consumed less than the object's size) and
-layout problems into errors.
+Every command takes `--json` and otherwise prints a compact human form; see **Output
+contract** below for which stream carries what, and for the exit codes. `--strict` also turns
+trailing bytes (type tree consumed less than the object's size) and layout problems into
+errors.
+
+### Subcommands never use a hyphen
+
+A command is a noun plus, when it has one, a verb, separated by a space:
+`unity bundle write`, `unity bundle roundtrip`, `unity retarget check`, `unity yaml parse`.
+The single-word commands (`info`, `ls`, `tree`, `peek`, `formats`, `objects`, `extract`,
+`retarget`, `scene`, `textures`, `meshes`, `materials`, `anims`, `yaml`, `get`, `paths`,
+`set`, `diff`, `usage`) keep their spelling. There are no hyphenated spellings and no hidden
+aliases for them: `unity bundle-write` is an unknown subcommand. The error envelope carries
+the spaced name (`"command":"bundle write"`). A noun group is a plain `clap` subcommand
+enum, so new groups (`unity package list`, `unity package unpack`, …) are added the same way.
+
+`unity retarget` (the conversion) and `unity yaml` (the document dump) share their group with
+their verb: a first argument that is not `check` or `parse` is the positional input.
+
+## Output contract
+
+Every subcommand follows one rule, and scripts and AI agents can rely on it:
+
+**stdout is data only.** It carries either
+
+1. exactly one JSON document, when `--json` is given, or
+2. the produced **file bytes**, when `--out -` is given without `--json`.
+
+Nothing else ever reaches stdout.
+
+**Everything human-readable goes to stderr**, in both modes: the human result text, tables,
+summaries, progress, warnings, log output. So without `--json`, a reporting command (`info`,
+`ls`, `paths`, `tree`, …) prints its text on stderr and leaves stdout empty.
+
+```sh
+unity info a.bundle --json   > doc.json     # one JSON document, keys sorted
+unity info a.bundle         2> report.txt   # stdout empty, report on stderr
+unity set a.prefab --field m_Name --value Bot --out - > a.prefab   # bytes on stdout
+```
+
+* `--json` is a **global flag**: `unity --json <sub> …` and `unity <sub> … --json` both work.
+* `--json` output is one document with sorted keys, numbers as numbers, paths verbatim, no
+  colour or progress decoration on either stream, and byte-for-byte identical between runs.
+* `formats` prints JSON without `--json` too; it is a histogram, and its JSON *is* its data.
+
+### Errors
+
+With `--json`, stdout gets exactly `{"error":"please read stderr"}` (one line) and stderr gets
+exactly one object:
+
+```json
+{"error":{"message":"no field m_Nam in the document body; nearest existing sibling: m_Name",
+          "kind":"usage","command":"get",
+          "hint":"no field m_Nam in the document body; nearest existing sibling: m_Name"}}
+```
+
+`kind` is `usage`, `input`, `io` or `internal`; `command` names the subcommand; `hint` is
+omitted when there is no suggestion. Without `--json`, stdout stays empty and stderr gets
+`error: …` as before.
+
+### Inputs
+
+Every command that takes an input path also accepts `-` for standard input, and any path at
+all: a named pipe (`mkfifo p`), `/dev/fd/N`, `/dev/stdin`, process substitution. The path is
+opened and read to EOF into memory; nothing is stat-ed for a size, seek-ed or mmap-ed, so a
+pipe works like a file. A command with two inputs (`diff`) may use `-` for at most one.
+
+When the content type is ambiguous (no extension, stdin) the first bytes decide: `UnityFS\0`
+is a bundle, `%YAML` or `--- !u!` is text. `--as bundle|text` forces it; the error for content
+that is neither names that flag as the way out.
+
+### Outputs
+
+`--out` may be a regular file, a named pipe, `/dev/fd/N` or `-` (stdout, only without
+`--json`; with `--json` the command refuses with `hint:"pass --out <file> or drop --json"`).
+Non-regular targets are written in one pass: no seek, no temporary file and rename, no reading
+the path back, and no `--force` needed.
+
+All byte-writing goes through one shared writer (`crates/unity-cli/src/write/`: `mod.rs` for the
+destination and the report, `partial.rs` for the ranges, `file.rs` for `pwrite`, `atomic.rs` for
+the whole-file replace). `retarget` is the one exception: `crates/unity-retarget` owns that write
+(`retarget::write_output`), keeps the input read only and refuses `--output -`; a non-regular
+`--output` is renamed over with a regular file, so `unity retarget` cannot stream to a pipe.
+
+* a **whole-file write** is atomic: a temporary file in the same directory, `sync_all`,
+  `rename` over the target, the original permissions kept;
+* when a command knows which byte ranges it changed, **every range keeps its length**, and the
+  target **is the very file those bytes came from** (`set --in-place` splices one range), only
+  those ranges are written — `FileExt::write_at` (`pwrite`) on unix, `FileExt::seek_write` on
+  Windows — and the file is `sync_all`-ed once: the inode does not change, no other byte is
+  touched, and the file is neither read nor written whole;
+* a length-changing edit, a command with no range information, or any *other* target (a new
+  `--out` path, or a file `--force` replaces) writes the whole file;
+* when the target already holds the new bytes nothing is written at all.
+
+A partial write is **not atomic**: a crash in the middle leaves the file half edited, with the
+new bytes in some ranges and the old ones elsewhere. That is why it happens only when `--out`
+is the file the bytes were read from (the caller already owns that risk with `--in-place`) and
+never for a file being created at another path.
+
+No clone/reflink copy is used (`clonefile`, `FSCTL_DUPLICATE_EXTENTS_TO_FILE`): for a
+length-changing edit every byte after the change moves, so a clone would not save an I/O either,
+and the two platforms' clone APIs differ in ownership, alignment and failure modes. NTFS (where
+a coalesced write of the changed ranges matters most) gets the `seek_write` range write; APFS
+gets the same `pwrite` path when the file is edited in place.
+
+Commands that report a write put it in their JSON document as
+
+```json
+"write":{"bytesWritten":11,"partial":true,"ranges":[[3306,11]]}
+```
+
+`bytesWritten` is the number of bytes actually written: the sum of the changed ranges on the
+partial path, the file size on the whole-file path, and 0 with `"unchanged":true` when nothing
+was needed. `partial` says which path was taken, `ranges` lists the written `[offset,length]`
+pairs. The same numbers go to stderr as `wrote 11 bytes (1 ranges, partial)`.
+
+### Exit codes
+
+| code | meaning |
+|---|---|
+| 0 | success |
+| 1 | nothing to report, or no difference (`diff`, `bundle roundtrip`, `get` on a missing path) |
+| 2 | usage: the command line does not make sense |
+| 3 | input: the asset cannot be read or is not what the command needs |
+| 4 | I/O: writing the result failed |
+| 5 | internal: the program contradicted itself |
+
+### For AI agents
+
+stdout is data only (JSON with `--json`, file bytes with `--out -`); read **stderr** for
+everything a human reads. On failure stdout is `{"error":"please read stderr"}` and stderr
+holds the error object with `kind`, `command` and, when there is one, `hint`.
 
 | command | what it does |
 |---|---|
@@ -222,11 +393,11 @@ layout problems into errors.
 | `unity diff <a> <b> [--json] [--only-added\|--only-removed\|--only-changed] [--max-items N] [--path-id N] [--class C]` | what differs between two text assets or two bundles, document by document and field by field; exits 0 when they are equal, 1 when they differ, 2 on error |
 | `unity formats <bundle>` | Texture2D histogram over `m_Width`/`m_Height`/`m_TextureFormat`/`m_MipCount` (always JSON) |
 | `unity objects <bundle> --out DIR [--class C] [--max-bytes N] [--max-array N] [--strict] [--json]` | per-class `DIR/<id>_<Class>/objects.json` shaped `{"class","classId","count","objects":[...]}`; huge arrays and byte blobs become `{"elided":true,"len":N,...}`; identifying fields (names, ids, sizes, formats, PPtrs) are never elided |
-| `unity bundle-write <in> <out> [--compression none\|lz4\|lzma] [--json]` | repack: re-serialize every SerializedFile, copy resources byte-for-byte, recompress every block (default lz4); prints the node table (offset, flags, size, sha256), block summary, sizes, and the sha256 of input and output file |
-| `unity bundle-roundtrip <in> [--compression ...] [--json]` | read -> write -> read; reports per-node equality (name, flags, size, bytes), per-object `Val` equality, idempotence (second repack byte-identical) and whether a repack with the original settings reproduces the input file; exits 1 on any difference |
+| `unity bundle write <in> <out> [--compression none\|lz4\|lzma] [--json]` | repack: re-serialize every SerializedFile, copy resources byte-for-byte, recompress every block (default lz4); prints the node table (offset, flags, size, sha256), block summary, sizes, and the sha256 of input and output file |
+| `unity bundle roundtrip <in> [--compression ...] [--json]` | read -> write -> read; reports per-node equality (name, flags, size, bytes), per-object `Val` equality, idempotence (second repack byte-identical) and whether a repack with the original settings reproduces the input file; exits 1 on any difference |
 | `unity extract <bundle> --out DIR [--strict] [--json]` | writes every SerializedFile node and loose resource node (`.resS`, `.resource`, ...) plus `manifest.json` with size and SHA-256 |
 | `unity retarget <in.bundle> <out.bundle> --to 2019.4\|2022.3 [--force] [--json] [--report PATH.md]` | converts a bundle to the other Unity version (values, type trees, SerializedFile header, UnityFS container) and always prints the drop report; the input file is never modified |
-| `unity retarget-check <bundle> --at 2019.4\|2022.3 [--json]` | reports every object, `serializedVersion` and container header that does not match the target version, without converting (read only) |
+| `unity retarget check <bundle> --at 2019.4\|2022.3 [--json]` | reports every object, `serializedVersion` and container header that does not match the target version, without converting (read only) |
 
 ## Version retargeting (`unity retarget`)
 
@@ -238,12 +409,12 @@ trees and type trees; nothing in the table is a guess unless it says `unverified
 ```sh
 unity retarget in.bundle out.bundle --to 2022.3
 unity retarget in.bundle out.bundle --to 2019.4 --report drop.md --json
-unity retarget-check bundle.bundle --at 2019.4 --json
+unity retarget check bundle.bundle --at 2019.4 --json
 ```
 
 * **The input is read only.** The result always goes to a *new* path: an output equal to the
   input is refused even with `--force`, an existing output is only replaced with `--force`, and
-  `retarget-check` writes nothing. Every file this crate creates comes from
+  `retarget check` writes nothing. Every file this crate creates comes from
   `retarget::write_output`; `tests/guards.rs` asserts the input's sha256 and mtime are unchanged
   by a run and that no other module opens a file for writing.
 * **Losses warn and continue** (exit 0). The report lists what was dropped and what kept its
@@ -252,7 +423,7 @@ unity retarget-check bundle.bundle --at 2019.4 --json
 * **The container is retargeted too**: UnityFS format 7 <-> 8, flags `0x43` <-> `0x243`,
   SerializedFile version 21 <-> 22, `unityVersion` `2019.4.31f1` <-> `2022.3.22f1`. A bundle
   whose objects are rewritten but whose header still says 22 is not a 2019 bundle, so every
-  converted file is re-checked with `retarget-check` against its target before it is written.
+  converted file is re-checked with `retarget check` against its target before it is written.
 
 Rule table (`crates/unity-retarget/src/rules/`, one file per class id). `2019 -> 2022` is the way
 the rows are written; the other direction is the inverse (`add` <-> `drop`, `rename` both ways):
@@ -375,7 +546,7 @@ spelling, `PPtr` for `{fileID: n}`).
 | command | what it does |
 |---|---|
 | `unity yaml <bundle> --out DIR [--check] [--json]` | every object as `DIR/<ClassId>_<pathId>.asset` (one Unity YAML document) plus `manifest.json` (class, classId, fileId, size); `--check` re-parses each file and reports `byteIdentical` (re-emit equals the file) and `valIdentical` (read back equals the object); any failure exits non-zero |
-| `unity yaml-parse <file> [--json]` | documents of a YAML asset (class id, file id, type, field count), `byteIdentical` re-emit status; `--json` includes every body (object keys sorted) |
+| `unity yaml parse <file> [--json]` | documents of a YAML asset (class id, file id, type, field count), `byteIdentical` re-emit status; `--json` includes every body (object keys sorted) |
 
 Fixture origin: `crates/unity-yaml/tests/fixtures/` holds 13 small assets copied from the
 real Unity export of the "harusame Shabon Angel Set" `.unitypackage` extracted at
@@ -423,7 +594,7 @@ cases instead of hiding them. Editing a document (`TextDocument::val_mut`, `set_
 it write from its field tree.
 
 What text cannot represent is **reported, not guessed** (`TextAsset::losses()`, `Loss` per
-document, `unity yaml-parse --json`): `1` is `bool` or `int`, `1.0` is `f32` or `f64`, an
+document, `unity yaml parse --json`): `1` is `bool` or `int`, `1.0` is `f32` or `f64`, an
 all-zero string is a byte blob or a string, `{fileID: 5}` is a `PPtr` or a plain struct,
 `{x: 1, y: 2, z: 3}` is a Vector3 or a plain struct, and `m_TagString: Player` names a tag the
 text does not define (a bundle has the index, text has the name; `m_Tag = Manager::tag_index`
@@ -546,8 +717,8 @@ unity diff a.mat b.mat --only-changed --class Material
 * **Bundles** compare the same way, object by object, through `unity-io`'s bundle reader and the
   type trees the file carries. A bundle and a text asset are refused: their document sets share
   no vocabulary (type tree values vs. inferred text values), so nothing would pair.
-* **Exit code**: 0 equal, 1 different, 2 error — `diff`'s convention, so `unity diff a b && ...`
-  works.
+* **Exit code**: 0 equal, 1 different, and the usual 2/3/4/5 for usage, input, I/O and
+  internal failures — `diff`'s convention, so `unity diff a b && ...` works.
 * Text output is one short header per document (`SkinnedMeshRenderer &8962456486344264816`, in
   the order the documents pair) plus one indented line per change; no colour, no pager.
   `--max-items N` truncates every list to N entries, keeps `summary` counting everything, sets
@@ -688,7 +859,7 @@ and with `--json` (reformatted from one line, `summary` unchanged):
 
 Two bundles compare the same way, by the objects of every SerializedFile (`Shader &…`, then its
 field paths); `unity diff a.unity3d b.unity3d` exits 0 when the objects are equal. A bundle
-against a text asset is refused with exit code 2 and a message saying which two kinds were
+against a text asset is refused with exit code 3 and a message saying which two kinds were
 given.
 
 ## Model API (`unity-model`)

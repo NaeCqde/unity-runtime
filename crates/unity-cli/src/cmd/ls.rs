@@ -60,7 +60,7 @@ pub fn run(path: &Path, class: Option<&str>, limit: Option<usize>, json: bool) -
         }));
     }
     for r in &rows {
-        println!(
+        eprintln!(
             "{:>20} {:>5} {:<24} {:>9}  {}",
             r["pathId"],
             r["classId"],
@@ -69,7 +69,7 @@ pub fn run(path: &Path, class: Option<&str>, limit: Option<usize>, json: bool) -
             r["name"].as_str().unwrap_or("")
         );
     }
-    println!("{} objects", rows.len());
+    eprintln!("{} objects", rows.len());
     Ok(())
 }
 

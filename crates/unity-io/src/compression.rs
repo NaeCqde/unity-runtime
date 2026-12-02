@@ -1,17 +1,24 @@
 //! UnityFS block compression: none, LZMA, LZ4 and LZ4HC, decoded in parallel.
 
+use crate::lzma::{self, LzmaSettings};
 use anyhow::{anyhow, bail, Result};
 use std::sync::Mutex;
 
 /// Compression type stored in the low six bits of the bundle and block flags.
+///
+/// `Lz4` and `Lz4Hc` decode identically; they differ only in the label the file carries
+/// (Unity writes `3` for the table of every measured bundle, whatever the blocks use) and,
+/// on the compressing side, in how hard the encoder is asked to work.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Compression {
     /// Stored as is.
     None,
     /// Unity's LZMA variant: five property bytes then the raw stream.
     Lzma,
-    /// LZ4 block format (also used by LZ4HC, which only differs when compressing).
+    /// LZ4 block format.
     Lz4,
+    /// The same LZ4 block format, labelled as written by the high-compression encoder.
+    Lz4Hc,
 }
 
 impl Compression {
@@ -20,8 +27,39 @@ impl Compression {
         match flags & 0x3F {
             0 => Ok(Compression::None),
             1 => Ok(Compression::Lzma),
-            2 | 3 => Ok(Compression::Lz4),
+            2 => Ok(Compression::Lz4),
+            3 => Ok(Compression::Lz4Hc),
             m => bail!("unknown compression type {m}"),
+        }
+    }
+
+    /// `true` for both LZ4 labels, which share one decoder and one encoder.
+    pub fn is_lz4(self) -> bool {
+        matches!(self, Compression::Lz4 | Compression::Lz4Hc)
+    }
+
+    /// `true` when the two labels mean the same codec (`Lz4` vs `Lz4Hc`).
+    pub fn same_codec(self, other: Compression) -> bool {
+        self == other || (self.is_lz4() && other.is_lz4())
+    }
+
+    /// The value stored in the low six bits of flags.
+    pub fn flag_bits(self) -> u32 {
+        match self {
+            Compression::None => 0,
+            Compression::Lzma => 1,
+            Compression::Lz4 => 2,
+            Compression::Lz4Hc => 3,
+        }
+    }
+
+    /// A short name for reports: `none`, `lzma`, `lz4` or `lz4hc`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Compression::None => "none",
+            Compression::Lzma => "lzma",
+            Compression::Lz4 => "lz4",
+            Compression::Lz4Hc => "lz4hc",
         }
     }
 }
@@ -39,33 +77,13 @@ pub fn decompress_into(src: &[u8], dst: &mut [u8], mode: Compression) -> Result<
             }
             dst.copy_from_slice(src);
         }
-        Compression::Lz4 => {
+        mode if mode.is_lz4() => {
             let n = lz4_flex::block::decompress_into(src, dst).map_err(|e| anyhow!("lz4: {e}"))?;
             if n != dst.len() {
                 bail!("lz4 block produced {n} bytes, expected {}", dst.len());
             }
         }
-        Compression::Lzma => {
-            if src.len() < 5 {
-                bail!("short LZMA block");
-            }
-            // Unity omits the 8-byte uncompressed size of the .lzma header; splice it in.
-            let mut input = Vec::with_capacity(src.len() + 8);
-            input.extend_from_slice(&src[..5]);
-            input.extend_from_slice(&(dst.len() as u64).to_le_bytes());
-            input.extend_from_slice(&src[5..]);
-            let mut out = Vec::with_capacity(dst.len());
-            lzma_rs::lzma_decompress(&mut std::io::Cursor::new(input), &mut out)
-                .map_err(|e| anyhow!("lzma: {e:?}"))?;
-            if out.len() != dst.len() {
-                bail!(
-                    "lzma block produced {} bytes, expected {}",
-                    out.len(),
-                    dst.len()
-                );
-            }
-            dst.copy_from_slice(&out);
-        }
+        _ => lzma::decompress_into(src, dst)?,
     }
     Ok(())
 }
@@ -137,37 +155,42 @@ pub fn decompress_blocks(jobs: &[BlockJob<'_>]) -> Result<Vec<u8>> {
     }
 }
 
-/// Compress `src` into one storage block of the given type.
+/// Compress `src` into one storage block of the given type, with the default LZMA settings.
 ///
-/// LZ4 uses `lz4_flex`'s block encoder (the decoder-compatible fast mode, not LZ4HC).
-/// LZMA uses `lzma-rs`, whose encoder only emits literals: the stream is valid for Unity's
-/// decoder but about the size of the input (a few bytes larger). Output of the LZMA
-/// mode is the five property bytes followed by the raw stream, without the `.lzma` size.
+/// LZ4 uses `lz4_flex`'s block encoder; the `Lz4Hc` label only changes the flag bits, not the
+/// bytes. LZMA uses `lzma-rust2` (the encoder `the uploader` proved against VRChat); its
+/// output is the five property bytes followed by the raw stream, without the `.lzma` size.
 pub fn compress(src: &[u8], mode: Compression) -> Result<Vec<u8>> {
+    compress_with(src, mode, LzmaSettings::default())
+}
+
+/// [`compress`] with explicit LZMA settings (preset and dictionary size).
+pub fn compress_with(src: &[u8], mode: Compression, settings: LzmaSettings) -> Result<Vec<u8>> {
     match mode {
         Compression::None => Ok(src.to_vec()),
-        Compression::Lz4 => Ok(lz4_flex::block::compress(src)),
-        Compression::Lzma => {
-            let options = lzma_rs::compress::Options {
-                unpacked_size: lzma_rs::compress::UnpackedSize::SkipWritingToHeader,
-            };
-            let mut out = Vec::new();
-            lzma_rs::lzma_compress_with_options(&mut std::io::Cursor::new(src), &mut out, &options)
-                .map_err(|e| anyhow!("lzma: {e}"))?;
-            Ok(out)
-        }
+        mode if mode.is_lz4() => Ok(lz4_flex::block::compress(src)),
+        _ => lzma::compress(src, settings),
     }
 }
 
 /// Compress every chunk with `mode`, one result per input, using all cores.
 pub fn compress_chunks(chunks: &[&[u8]], mode: Compression) -> Result<Vec<Vec<u8>>> {
+    compress_chunks_with(chunks, mode, LzmaSettings::default())
+}
+
+/// [`compress_chunks`] with explicit LZMA settings.
+pub fn compress_chunks_with(
+    chunks: &[&[u8]],
+    mode: Compression,
+    settings: LzmaSettings,
+) -> Result<Vec<Vec<u8>>> {
     let next = std::sync::atomic::AtomicUsize::new(0);
     let results: Mutex<Vec<Option<Result<Vec<u8>>>>> =
         Mutex::new((0..chunks.len()).map(|_| None).collect());
     let run = || loop {
         let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let Some(chunk) = chunks.get(i) else { break };
-        let packed = compress(chunk, mode);
+        let packed = compress_with(chunk, mode, settings);
         let mut slots = results.lock().unwrap_or_else(|e| e.into_inner());
         slots[i] = Some(packed);
     };
@@ -190,20 +213,10 @@ pub fn compress_chunks(chunks: &[&[u8]], mode: Compression) -> Result<Vec<Vec<u8
         .collect()
 }
 
-impl Compression {
-    /// The value stored in the low six bits of flags.
-    pub fn flag_bits(self) -> u32 {
-        match self {
-            Compression::None => 0,
-            Compression::Lzma => 1,
-            Compression::Lz4 => 2,
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::{decompress, decompress_blocks, BlockJob, Compression};
+    use crate::lzma::{dict_size, LzmaSettings};
 
     #[test]
     fn stored_blocks_round_trip() {
@@ -232,13 +245,22 @@ mod tests {
             decompress(&packed, raw.len(), Compression::Lz4).unwrap(),
             raw
         );
+        assert_eq!(
+            decompress(&packed, raw.len(), Compression::Lz4Hc).unwrap(),
+            raw
+        );
         assert!(decompress(&packed, raw.len() + 1, Compression::Lz4).is_err());
     }
 
     #[test]
     fn every_mode_round_trips() {
         let raw: Vec<u8> = (0..5000u32).flat_map(|i| (i % 97).to_le_bytes()).collect();
-        for mode in [Compression::None, Compression::Lz4, Compression::Lzma] {
+        for mode in [
+            Compression::None,
+            Compression::Lz4,
+            Compression::Lz4Hc,
+            Compression::Lzma,
+        ] {
             let packed = super::compress(&raw, mode).unwrap();
             assert_eq!(
                 decompress(&packed, raw.len(), mode).unwrap(),
@@ -249,12 +271,33 @@ mod tests {
     }
 
     #[test]
+    fn lzma_uses_the_given_dictionary() {
+        let raw: Vec<u8> = (0..5000u32).flat_map(|i| (i % 97).to_le_bytes()).collect();
+        let settings = LzmaSettings::new(1, 1 << 16);
+        let packed = super::compress_with(&raw, Compression::Lzma, settings).unwrap();
+        assert_eq!(dict_size(&packed), Some(1 << 16));
+        assert_eq!(
+            decompress(&packed, raw.len(), Compression::Lzma).unwrap(),
+            raw
+        );
+    }
+
+    #[test]
     fn chunks_keep_their_order() {
         let a = vec![1u8; 1000];
         let b = vec![2u8; 10];
         let out = super::compress_chunks(&[&a, &b], Compression::Lz4).unwrap();
         assert_eq!(decompress(&out[0], 1000, Compression::Lz4).unwrap(), a);
         assert_eq!(decompress(&out[1], 10, Compression::Lz4).unwrap(), b);
+    }
+
+    #[test]
+    fn flags_keep_the_lz4_label() {
+        assert_eq!(Compression::from_flags(2).unwrap(), Compression::Lz4);
+        assert_eq!(Compression::from_flags(3).unwrap(), Compression::Lz4Hc);
+        assert_eq!(Compression::Lz4Hc.flag_bits(), 3);
+        assert!(Compression::Lz4.same_codec(Compression::Lz4Hc));
+        assert!(!Compression::Lz4.same_codec(Compression::Lzma));
     }
 
     #[test]

@@ -25,6 +25,14 @@ pub struct Args<'a> {
 /// Run `unity retarget`.
 pub fn run(args: Args) -> Result<()> {
     let to = Version::parse(args.to)?;
+    // The converter writes a file itself (`unity-retarget` owns the write), so there is no
+    // byte stream to hand to stdout; say so instead of writing a file named `-`.
+    if crate::output::is_stdout(args.output) {
+        return Err(anyhow::Error::new(
+            crate::error::CliError::usage("retarget writes a file through unity-retarget")
+                .hint("pass a file path to --output; `-` is not available for this command"),
+        ));
+    }
     if let Some(path) = &args.report {
         if retarget::same_file(args.input, path)? {
             bail!(
@@ -60,7 +68,7 @@ pub fn run(args: Args) -> Result<()> {
 }
 
 fn print_text(report: &unity_retarget::report::Report, size: u64) {
-    println!(
+    eprintln!(
         "{} -> {}: {} ({} objects in {} file(s), {} converted, {} type trees replaced)",
         report.from,
         report.to,
@@ -70,7 +78,7 @@ fn print_text(report: &unity_retarget::report::Report, size: u64) {
         report.converted,
         report.types_replaced
     );
-    println!(
+    eprintln!(
         "container: UnityFS {} -> {}, flags 0x{:x} -> 0x{:x}, SerializedFile {} -> {}, unityVersion {} -> {}",
         report.container.before.unity_fs,
         report.container.after.unity_fs,
@@ -81,7 +89,7 @@ fn print_text(report: &unity_retarget::report::Report, size: u64) {
         report.container.before.unity_version,
         report.container.after.unity_version
     );
-    println!(
+    eprintln!(
         "input {} is unchanged; wrote {}",
         report.input,
         human_size(size)
@@ -92,11 +100,11 @@ fn print_text(report: &unity_retarget::report::Report, size: u64) {
         .filter(|r| r.hits > 0 && matches!(r.kind, "drop" | "retype"))
         .collect();
     if dropped.is_empty() {
-        println!("dropped: nothing");
+        eprintln!("dropped: nothing");
     } else {
-        println!("dropped ({}):", dropped.len());
+        eprintln!("dropped ({}):", dropped.len());
         for row in dropped {
-            println!(
+            eprintln!(
                 "  {} {} `{}` — {}{}{}",
                 row.class,
                 row.kind,
@@ -116,9 +124,9 @@ fn print_text(report: &unity_retarget::report::Report, size: u64) {
         .collect();
     meaning.dedup_by(|a, b| a.class_id == b.class_id && a.path == b.path);
     if !meaning.is_empty() {
-        println!("changed meaning ({}):", meaning.len());
+        eprintln!("changed meaning ({}):", meaning.len());
         for row in meaning {
-            println!(
+            eprintln!(
                 "  {} `{}` — {}{}",
                 row.class,
                 row.path,
@@ -128,10 +136,10 @@ fn print_text(report: &unity_retarget::report::Report, size: u64) {
         }
     }
     for warning in &report.warnings {
-        println!("warning: {warning}");
+        eprintln!("warning: {warning}");
     }
     if let Some(check) = &report.self_check {
-        println!(
+        eprintln!(
             "self-check against {}: {} ({} objects encoded, {} skipped, {} problem(s))",
             report.to,
             if check.ok { "clean" } else { "MISMATCH" },
@@ -141,8 +149,8 @@ fn print_text(report: &unity_retarget::report::Report, size: u64) {
         );
     }
     if report.lossy() {
-        println!("result: converted with losses (see the list above)");
+        eprintln!("result: converted with losses (see the list above)");
     } else {
-        println!("result: converted without losses");
+        eprintln!("result: converted without losses");
     }
 }

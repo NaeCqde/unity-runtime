@@ -57,10 +57,10 @@ pub fn run(
     let many = listed.len() > 1;
     for (path_id, class, paths) in &listed {
         if many {
-            println!("# {class} &{path_id}");
+            eprintln!("# {class} &{path_id}");
         }
         for path in paths {
-            println!("{path}");
+            eprintln!("{path}");
         }
     }
     Ok(())

@@ -19,11 +19,13 @@
 
 pub mod bundle;
 pub mod bundle_edit;
+pub mod bundle_table;
 pub mod bundle_write;
 pub mod class_ids;
 pub mod common_strings;
 pub mod compression;
 pub mod json;
+pub mod lzma;
 pub mod reader;
 pub mod serialized;
 pub mod sha256;
@@ -36,8 +38,10 @@ pub mod writer;
 
 pub use bundle::{BlockInfo, Bundle, BundleHeader, BundleNode};
 pub use bundle_edit::{Change, Edit};
+pub use bundle_table::WriteReport;
 pub use bundle_write::WriteOptions;
 pub use compression::Compression;
+pub use lzma::LzmaSettings;
 pub use reader::Reader;
 pub use serialized::{
     External, Object, ObjectEdit, ObjectEntry, ObjectMut, ObjectRead, SerializedFile,

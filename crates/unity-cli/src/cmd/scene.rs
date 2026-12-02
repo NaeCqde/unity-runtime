@@ -89,14 +89,14 @@ pub fn run(path: &Path, json: bool) -> Result<()> {
             line(&scene.nodes[i], &mut out);
         }
     }
-    print!("{out}");
-    println!(
+    eprint!("{out}");
+    eprintln!(
         "# {} nodes, {} roots, {} orphans",
         scene.nodes.len(),
         scene.roots.len(),
         scene.orphans.len()
     );
     let h: Vec<String> = hist.iter().map(|(d, n)| format!("{d}:{n}")).collect();
-    println!("# depth histogram: {}", h.join(" "));
+    eprintln!("# depth histogram: {}", h.join(" "));
     Ok(())
 }

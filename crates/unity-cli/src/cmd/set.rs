@@ -10,9 +10,11 @@
 //! scalar was, or a flow collection long enough for the emitter to wrap), the emitter
 //! re-renders the enclosing entry, and `--json` reports it (`bytesReRendered`, `reRendered`).
 //!
-//! The result goes to a regular file (`--out`, `--in-place`), to stdout (`--out -`), or down a
-//! non-regular sink such as a named pipe or `/dev/fd/N`, which is written sequentially in one
-//! pass: no seek, no temp file and rename, no reading the path back.
+//! The result goes through the shared writer (`crate::write`): a regular file (`--out`,
+//! `--in-place`) gets a whole-file atomic replace, or — when the change keeps its length and the
+//! range the splicer produced is known — only that range is written with `pwrite`, leaving the
+//! inode and every other byte alone; stdout (`--out -`) and a non-regular sink such as a named
+//! pipe get one sequential write.
 //!
 //! The kinds the command line can write are the ones the text dialect spells without guessing:
 //! `int`, `float`, `string`, `bool`, a whole struct or array from a flow literal, and a
@@ -26,11 +28,11 @@ use crate::output::print_json;
 use crate::select;
 use crate::value;
 mod literal;
-use anyhow::{anyhow, bail, Context, Result};
+use crate::write::{self, Destination};
+use anyhow::{anyhow, bail, Result};
 use literal::{one_line, plan};
 use serde_json::json;
-use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use unity_asset::{lookup, node_get, node_set, FieldPath, TextDocument};
 use unity_yaml::Node;
 
@@ -60,13 +62,16 @@ pub struct Args<'a> {
 
 /// Run `unity set`.
 pub fn run(args: Args<'_>) -> Result<()> {
-    let target = destination(&args)?;
+    let target = target(&args)?;
     let input = Input::open(args.file)?;
     let class = args
         .class
         .map(|name| classes::resolve(&input, name))
         .transpose()?;
     let (_, mut asset) = input.into_asset()?;
+    // The text as the file holds it now: the write is one range of it, when the edit keeps the
+    // length, so the bytes around it never leave the disk.
+    let original = asset.to_text();
     let path = FieldPath::parse(args.field)?;
     let at = select::document_with_field(&asset, args.file, args.path_id, class, &path)?;
     let label = select::label(&asset.documents()[at]);
@@ -107,7 +112,23 @@ pub fn run(args: Args<'_>) -> Result<()> {
         ),
     };
     let text = asset.to_text();
-    write_text(&target, &text)?;
+    // A range-by-range write is only safe onto the very file the text was read from: any other
+    // target (a new path, or an existing one `--force` replaces) is written whole.
+    let editing_the_input = matches!(&target, Destination::File(path) if *path == args.file);
+    // Not one byte of the input changes: leave the file alone instead of replacing it with
+    // itself.
+    let report = if editing_the_input && text == original {
+        write::Report::untouched()
+    } else {
+        // Only the file the text was read from has the bytes the ranges were measured
+        // against, so only it can be edited in place; any other target is written whole.
+        let edits = if editing_the_input {
+            write::Edits::from_text(args.file, &original, &text)
+        } else {
+            None
+        };
+        write::write_bytes(&target, text.as_bytes(), edits.as_ref())?
+    };
     if args.json {
         return print_json(&json!({
             "pathId": asset.documents()[at].file_id(),
@@ -120,123 +141,73 @@ pub fn run(args: Args<'_>) -> Result<()> {
             "documentsChanged": documents_changed,
             "bytesReRendered": bytes_re_rendered,
             "reRendered": re_rendered,
+            "write": report.to_json(),
         }));
     }
-    // With `--out -` the document owns stdout, so the report goes to stderr.
-    let mut stdout = std::io::stdout();
-    let mut stderr = std::io::stderr();
-    let say: &mut dyn Write = match target {
-        Destination::Stdout => &mut stderr,
-        _ => &mut stdout,
-    };
-    writeln!(
-        say,
+    // Every human line goes to stderr, in both modes: stdout is data only.
+    eprintln!(
         "{label} {}: {} -> {}",
         path,
         value::show(&old),
         value::show(&new)
-    )?;
-    writeln!(
-        say,
+    );
+    eprintln!(
         "wrote {} ({} bytes, {} of {} document(s) changed{})",
         target.describe(),
         text.len(),
         documents_changed,
         before.len(),
         if changed { "" } else { ", value unchanged" }
-    )?;
+    );
+    eprintln!("{}", report.human());
     if !re_rendered.is_empty() {
-        writeln!(
-            say,
+        eprintln!(
             "re-rendered {bytes_re_rendered} byte(s) with the emitter: {}",
             re_rendered.join(", ")
-        )?;
+        );
     }
     Ok(())
 }
 
-/// Where `set` writes its result.
-enum Destination {
-    /// A regular file, created or overwritten.
-    File(PathBuf),
-    /// A non-regular sink (a named pipe, `/dev/fd/N`, `/dev/stdout`, …): one sequential write.
-    Stream(PathBuf),
-    /// Standard output (`--out -`).
-    Stdout,
-}
-
-impl Destination {
-    /// The destination, for a message.
-    fn describe(&self) -> String {
-        match self {
-            Destination::File(path) | Destination::Stream(path) => path.display().to_string(),
-            Destination::Stdout => "stdout".to_owned(),
-        }
-    }
-}
-
-/// Write `text` to `destination`.
-fn write_text(destination: &Destination, text: &str) -> Result<()> {
-    match destination {
-        Destination::File(path) => {
-            std::fs::write(path, text).with_context(|| format!("writing {}", path.display()))
-        }
-        // A pipe has no offset to seek and nothing to rename over: one `write` call, in order,
-        // and nothing is read back from the path to check it.
-        Destination::Stream(path) => {
-            std::fs::write(path, text).with_context(|| format!("writing {}", path.display()))
-        }
-        Destination::Stdout => {
-            let mut out = std::io::stdout().lock();
-            out.write_all(text.as_bytes())?;
-            out.flush()?;
-            Ok(())
-        }
-    }
-}
-
 /// The file to write, after the refusal rules of `--out` and `--in-place`.
-fn destination(args: &Args) -> Result<Destination> {
+fn target(args: &Args) -> Result<Destination> {
+    /// A wrong invocation (the argument combination, not the asset).
+    fn usage(message: impl Into<String>) -> crate::error::CliError {
+        crate::error::CliError::usage(message)
+    }
+
     match (args.out, args.in_place) {
         (Some(out), false) => {
-            if out.as_os_str() == "-" {
-                if args.json {
-                    bail!("--json reports on stdout: pass a file to --out, not `-`");
-                }
-                return Ok(Destination::Stdout);
+            let destination = write::destination(out, args.json)?;
+            if !args.force && destination.is_file() && out.exists() {
+                return Err(usage(format!(
+                    "{} exists: pass --force to overwrite it",
+                    out.display()
+                ))
+                .into());
             }
-            match std::fs::metadata(out) {
-                Ok(meta) if meta.is_dir() => bail!("{} is a directory", out.display()),
-                // A named pipe or `/dev/fd/N` is not overwritten: the bytes go down it.
-                Ok(meta) if !meta.is_file() => Ok(Destination::Stream(out.to_path_buf())),
-                Ok(_) if !args.force => {
-                    bail!("{} exists: pass --force to overwrite it", out.display())
-                }
-                _ => Ok(Destination::File(out.to_path_buf())),
-            }
+            Ok(destination)
         }
         (None, true) => {
-            let meta = std::fs::metadata(args.file)
-                .with_context(|| format!("reading {}", args.file.display()))?;
-            if !meta.is_file() {
-                bail!(
-                    "{} is not a regular file: pass --out <file> instead of --in-place",
-                    args.file.display()
-                );
-            }
-            if meta.permissions().readonly() {
-                bail!(
+            let destination = write::in_place(args.file)?;
+            let readonly = std::fs::metadata(args.file)
+                .map(|meta| meta.permissions().readonly())
+                .unwrap_or(false);
+            if readonly {
+                return Err(usage(format!(
                     "{} is read-only: pass --out <file> instead of --in-place",
                     args.file.display()
-                );
+                ))
+                .into());
             }
-            Ok(Destination::File(args.file.to_path_buf()))
+            Ok(destination)
         }
-        (None, false) => bail!(
+        (None, false) => Err(usage(format!(
             "pass --out <file> to write a new file, or --in-place to rewrite {}",
             args.file.display()
-        ),
-        (Some(_), true) => bail!("pass exactly one of --out <file> and --in-place"),
+        ))
+        .into()),
+        (Some(_), true) => Err(usage("pass exactly one of --out <file> and --in-place").into()),
     }
 }
 
