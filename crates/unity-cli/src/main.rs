@@ -21,6 +21,7 @@ mod value;
 use anyhow::Result;
 use clap::Parser;
 use cli::{Cli, Cmd};
+use unity_asset::diff::Only;
 
 fn run(cli: Cli) -> Result<()> {
     match cli.cmd {
@@ -158,6 +159,45 @@ fn run(cli: Cli) -> Result<()> {
             force,
             json,
         }),
+        Cmd::Diff {
+            a,
+            b,
+            json,
+            only_added,
+            only_removed,
+            only_changed,
+            max_items,
+            path_id,
+            class,
+        } => {
+            let only = if only_added {
+                Only::Added
+            } else if only_removed {
+                Only::Removed
+            } else if only_changed {
+                Only::Changed
+            } else {
+                Only::All
+            };
+            let args = cmd::diff::Args {
+                a: &a,
+                b: &b,
+                json,
+                only,
+                max_items,
+                path_id,
+                class: class.as_deref(),
+            };
+            // A difference is a result, not a failure: 1 when the sides differ (`diff`), 2
+            // when the comparison itself fails.
+            match cmd::diff::run(&args) {
+                Ok(code) => std::process::exit(code),
+                Err(e) => {
+                    eprintln!("error: {e:#}");
+                    std::process::exit(2);
+                }
+            }
+        }
         Cmd::YamlParse { file, json } => cmd::yaml_parse::run(&file, json),
     }
 }

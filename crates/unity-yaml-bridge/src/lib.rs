@@ -6,8 +6,8 @@
 //!   `{fileID: …}` mapping is the reference Unity wrote, not a bundle pointer).
 //! * [`node_to_val_like`] reads YAML back using the original `Val` as a *type template*,
 //!   which restores everything the text form loses (`bool` vs `int`, `f32` vs `f64`,
-//!   `u64` vs `i64`, byte blobs, `PPtr` structs). `Val → Node → text → Node → Val` is
-//!   then the identity.
+//!   `u64` vs `i64`, byte blobs, and the `PPtr` struct, whose text spelling is a reference).
+//!   `Val → Node → text → Node → Val` is then the identity.
 //! * [`object_document`], [`write_asset`] and [`read_asset`] frame one object as a
 //!   Unity YAML document.
 //!
@@ -22,8 +22,14 @@
 //! | `Bytes` | lower-case hex string (`m_IndexBuffer: 0001...`; empty → `key: `) |
 //! | `Typeless` | two sibling keys: `<name>: <byte count>` then `_typelessdata: <hex>` (`m_DataSize`, `image data`) |
 //! | `Arr` | block sequence, `[]` when empty |
-//! | `Obj` | block mapping; `x/y/z/w`, `r/g/b/a` or `x/y/width/height` structs of scalars as one-line flow; a struct whose first member is `fileID` as a one-line reference (`{fileID: 1, guid: …, type: 2}`) |
-//! | `PPtr` (`m_FileID`, `m_PathID`) | `{fileID: <path id>}`; a non-zero file index adds `m_FileID: <n>` |
+//! | `Obj` | block mapping; `x/y/z/w`, `r/g/b/a` or `x/y/width/height` structs of scalars as one-line flow; a struct with a `fileID` member as a one-line reference (`{fileID: 1}`, `{fileID: 1, guid: …, type: 2}`) |
+//! | `PPtr` (`m_FileID`, `m_PathID`, a bundle value) | `{fileID: <path id>}`; a non-zero file index adds `m_FileID: <n>` |
+//!
+//! A text reference has **one** representation on the way in: a struct whose members are the
+//! keys the text spells (`fileID`, `guid`, `type`), so `{fileID: 9}` and
+//! `{fileID: 9, guid: …, type: 3}` are both references and neither turns into the bundle's
+//! `{m_FileID, m_PathID}` pair. [`unity_io::Val::pptr`] reads both spellings as the pair, which
+//! is how the scene and model layer keeps resolving text pointers.
 //!
 //! Differences from a Unity-written file: no field is added or renamed (Unity adds
 //! `m_ObjectHideFlags`, `serializedVersion`, `m_CorrespondingSourceObject` ... only when

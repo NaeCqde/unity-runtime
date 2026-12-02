@@ -26,8 +26,9 @@
 //! * Importer `.meta` files: plain YAML without documents. They are kept verbatim
 //!   ([`TextAsset::is_plain`]); they carry no objects, and writing them back is identity.
 //! * Text cannot say what the field tree says: `1` is `bool` or `int`, `1.0` is `f32` or
-//!   `f64`, an all-zero string is a byte blob or a string, `{fileID: 5}` is a `PPtr` or a
-//!   plain struct, and `m_TagString: Player` replaces the runtime `m_Tag: 5` index. A field
+//!   `f64`, an all-zero string is a byte blob or a string, and `m_TagString: Player` replaces
+//!   the runtime `m_Tag: 5` index. What the text *does* say is a reference: `{fileID: 5}` and
+//!   `{fileID: 5, guid: …, type: 3}` both read as one reference value. A field
 //!   tree edited in place is therefore written with the spelling of the text it came from
 //!   ([`spelling`] keeps the lexemes of unchanged values, their flow or block layout and
 //!   their number text), and only a *changed* value can be spelled differently:
@@ -45,6 +46,7 @@
 //! line that can change.
 
 mod asset;
+pub mod diff;
 mod document;
 mod fidelity;
 mod kind;

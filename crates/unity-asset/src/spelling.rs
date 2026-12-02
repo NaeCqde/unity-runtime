@@ -27,7 +27,7 @@ use unity_yaml_bridge::{identical, node_to_val, val_to_node, TYPELESS_KEY};
 ///
 /// The identity check comes first: when the source node still reads back as `value`, the node
 /// is kept as it is, keys and all. Two spellings of the same value then count as unchanged —
-/// the text's `{fileID: 1}` against the field tree's `{m_FileID, m_PathID}` — instead of
+/// `fileID: 1` and `00000000000000000000000000000001` are the same reference — instead of
 /// being rewritten from the field tree.
 pub fn spell(source: &Node, value: &Val) -> Node {
     if identical(&node_to_val(source), value) {

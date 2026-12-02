@@ -219,6 +219,10 @@ fn walk_mut<'a>(cur: &'a mut Val, steps: &[Step]) -> Option<&'a mut Val> {
 
 /// Every field path of `root`, in document order, leaves and containers alike.
 ///
+/// A reference is listed as one path (`m_Father`), never as its members
+/// (`m_Father/fileID`): the dialect spells a pointer as one value. Reading such a member still
+/// works ([`lookup`] walks the struct as it stands), it is just not a field of its own.
+///
 /// `max_depth` caps the number of steps (`Some(1)` lists the top-level fields only).
 pub fn paths_of(root: &Val, max_depth: Option<usize>) -> Vec<String> {
     let mut out = Vec::new();
@@ -252,7 +256,18 @@ fn emit(value: &Val, steps: &mut Vec<Step>, max_depth: Option<usize>, out: &mut 
         return;
     }
     out.push(FieldPath::from_steps(steps.clone()).to_string());
+    // A reference is one value, whatever its spelling (`{fileID: 9}` and
+    // `{fileID: 9, guid: …, type: 3}` alike): its members are not fields of their own, so the
+    // list stops at it, the same way it stops at a scalar.
+    if is_reference(value) {
+        return;
+    }
     collect(value, steps, max_depth, out);
+}
+
+/// True for a value the text dialect spells as a reference (a mapping with a `fileID`).
+fn is_reference(value: &Val) -> bool {
+    value.get("fileID").is_some()
 }
 
 /// The node `path` names in a document body (the spelling tree of [`lookup`]).
@@ -440,9 +455,7 @@ mod tests {
                 "m_Layer",
                 "m_Children",
                 "m_Children[0]",
-                "m_Children[0]/fileID",
                 "m_Children[1]",
-                "m_Children[1]/fileID",
                 "m_TexEnvs",
                 "m_TexEnvs[0]",
                 "m_TexEnvs[0]/first",
@@ -464,6 +477,27 @@ mod tests {
                 "m_TexEnvs",
                 "m_TexEnvs[0]",
             ]
+        );
+    }
+
+    #[test]
+    fn a_reference_is_one_leaf_whatever_its_spelling() {
+        let v = obj(&[
+            ("m_Father", obj(&[("fileID", Val::Int(9))])),
+            (
+                "m_Script",
+                obj(&[
+                    ("fileID", Val::Int(0)),
+                    ("guid", Val::Str("0".repeat(32))),
+                    ("type", Val::Int(2)),
+                ]),
+            ),
+        ]);
+        assert_eq!(paths_of(&v, None), ["m_Father", "m_Script"]);
+        // Its members are still readable: the walk lays out the struct as it stands.
+        assert_eq!(
+            lookup(&v, &path("m_Script/guid")).expect("guid"),
+            &Val::Str("0".repeat(32))
         );
     }
 

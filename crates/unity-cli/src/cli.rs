@@ -311,6 +311,38 @@ pub enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Compare two assets document by document and report what differs (exit 1 when they do).
+    ///
+    /// Documents are paired by `(path id, class)` and their fields are compared as values, not
+    /// as text: two spellings of one value (`{fileID: 1}` and `{m_FileID: 0, m_PathID: 1}`,
+    /// `0` and `-0`, `1` and `true`) are equal. Both sides must be text assets or both bundles.
+    Diff {
+        /// The old asset (a text asset or a bundle).
+        a: PathBuf,
+        /// The new asset, of the same kind as `a`.
+        b: PathBuf,
+        /// Print one JSON document.
+        #[arg(long)]
+        json: bool,
+        /// Report additions only.
+        #[arg(long, conflicts_with_all = ["only_removed", "only_changed"])]
+        only_added: bool,
+        /// Report removals only.
+        #[arg(long, conflicts_with_all = ["only_added", "only_changed"])]
+        only_removed: bool,
+        /// Report changed fields only.
+        #[arg(long, conflicts_with_all = ["only_added", "only_removed"])]
+        only_changed: bool,
+        /// Truncate every reported list to N entries.
+        #[arg(long)]
+        max_items: Option<usize>,
+        /// Compare only the documents with this path id.
+        #[arg(long)]
+        path_id: Option<i64>,
+        /// Compare only the documents of this class (id or name).
+        #[arg(long)]
+        class: Option<String>,
+    },
     /// Parse a Unity text asset (.asset/.prefab/.anim/...) and list or dump its documents.
     YamlParse {
         /// The YAML asset.

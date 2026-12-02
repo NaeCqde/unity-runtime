@@ -4,14 +4,15 @@
 //! collection, and everything else is convention. The two trees the crate keeps classify a
 //! value differently on purpose:
 //!
-//! * [`Kind::of_val`] is what the *reader* inferred (a `{fileID: 0}` struct is a `ref`, an
+//! * [`Kind::of_val`] is what the *reader* inferred (a mapping with a `fileID` is a `ref`, an
 //!   empty struct an `obj`), which is what `unity get` reports;
 //! * [`Kind::of_node`] is what the *text* says (an integer literal stays an int, a flow
 //!   collection stays a map or a sequence), which is what an edit has to keep.
 //!
 //! Writing is limited to the kinds the dialect can spell without guessing: `bool`, `int`,
-//! `float` and `string`. A `ref` (a `{fileID: ...}` struct) and a byte blob have no value the
-//! command line could give them, so an edit refuses them instead of silently changing them.
+//! `float`, `string`, and a `ref` (written as the one-line `{fileID: …}` Unity spells). A byte
+//! blob has no value the command line could give it, so an edit refuses that instead of
+//! silently changing it.
 
 use unity_io::Val;
 use unity_yaml::Node;

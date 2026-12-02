@@ -104,7 +104,42 @@ fn inference_without_a_template() {
     let val = unity_yaml_bridge::read_asset(text).expect("read");
     assert_eq!(val.get("m_Name").and_then(Val::as_str), Some("Cube"));
     assert_eq!(val.get("m_Layer"), Some(&Val::Int(3)));
+    // A reference is read as it is spelled, not as the bundle's `{m_FileID, m_PathID}` pair...
+    assert_eq!(
+        val.get("m_Mesh"),
+        Some(&Val::Obj(vec![("fileID".into(), Val::Int(9))]))
+    );
+    // ...yet it is still a pointer to the model layer, whichever spelling it has.
     assert_eq!(val.get("m_Mesh").and_then(Val::pptr), Some((0, 9)));
     assert_eq!(val.dig(&["m_Scale", "y"]), Some(&Val::F32(0.5)));
     assert!(val.dig(&["m_Icon", "guid"]).is_some());
+    // A reference that names a GUID points into another file, so there is no file index.
+    assert_eq!(val.get("m_Icon").and_then(Val::pptr), None);
+}
+
+#[test]
+fn a_reference_reads_as_one_value_whatever_its_spelling() {
+    let text = "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!4 &1\nTransform:\n  m_Father: {fileID: 963194225}\n";
+    let val = unity_yaml_bridge::read_asset(text).expect("read");
+    let father = val.get("m_Father").expect("m_Father");
+    assert_eq!(father.get("fileID").and_then(Val::as_i64), Some(963194225));
+    assert!(father.get("m_PathID").is_none(), "{father:?}");
+    assert_eq!(father.pptr(), Some((0, 963194225)));
+
+    // A file index the text spells as `m_FileID` still comes back as the bundle's pair.
+    let text = "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!4 &1\nTransform:\n  m_Father: {fileID: 7, m_FileID: 2}\n";
+    let val = unity_yaml_bridge::read_asset(text).expect("read");
+    assert_eq!(
+        val.get("m_Father").and_then(Val::pptr),
+        Some((2, 7)),
+        "{val:?}"
+    );
+
+    // Writing a local reference back spells Unity's one-line form, not a pair.
+    let val = Val::Obj(vec![(
+        "m_Father".into(),
+        Val::Obj(vec![("fileID".into(), Val::Int(963194225))]),
+    )]);
+    let out = unity_yaml::node_to_string(&unity_yaml_bridge::val_to_node(&val), 0);
+    assert_eq!(out, "m_Father: {fileID: 963194225}\n");
 }

@@ -142,11 +142,23 @@ impl Val {
         }
     }
 
-    /// A `PPtr<T>` as `(m_FileID, m_PathID)`.
+    /// A `PPtr<T>` as `(m_FileID, m_PathID)`, whatever spelling the tree came from.
+    ///
+    /// A bundle spells a pointer as the struct `{m_FileID, m_PathID}`; Unity's text form
+    /// spells the same pointer as the reference `{fileID: N}` (and adds `m_FileID: F` when it
+    /// names another file), which points inside its own file by default (file index 0).
+    /// Reading both here keeps every pointer reader working on either tree. A reference that
+    /// names a `guid` points into another file, whose index only a bundle's externals list
+    /// gives, so it is not a pointer.
     pub fn pptr(&self) -> Option<(i64, i64)> {
-        let f = self.get("m_FileID")?.as_i64()?;
-        let p = self.get("m_PathID")?.as_i64()?;
-        Some((f, p))
+        if let (Some(f), Some(p)) = (self.get("m_FileID"), self.get("m_PathID")) {
+            return Some((f.as_i64()?, p.as_i64()?));
+        }
+        if self.get("guid").is_some() {
+            return None;
+        }
+        let file = self.get("m_FileID").and_then(Val::as_i64).unwrap_or(0);
+        Some((file, self.get("fileID")?.as_i64()?))
     }
 
     /// A `Vector3f`/`Vector4f`/`Quaternionf`/`ColorRGBA` (or a float array) as floats.

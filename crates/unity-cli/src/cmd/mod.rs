@@ -2,6 +2,7 @@
 
 pub mod anims;
 pub mod bundle_write;
+pub mod diff;
 pub mod extract;
 pub mod formats;
 pub mod get;

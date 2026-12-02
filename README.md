@@ -47,6 +47,7 @@ crates/unity-asset/          Unity project **text assets** as the primary input 
   src/document.rs             `TextDocument { class_id, file_id, type_name, val, source }`: the field tree plus the text it came from
   src/fidelity.rs             `Fidelity` (round trip, line diffs) and `Loss` (what the field tree cannot spell back)
   src/scene.rs                text documents -> `unity_model::scene::Scene` objects (`m_TagString` -> `m_Tag`)
+  src/diff.rs                 `unity diff`: two sides of documents paired by `(path id, class)`, compared by `Val`
   tests/round_trip.rs         every fixture in `tests/data/{2019,2022}` is byte-identical, plus field values and losses
 crates/unity-yaml/            Unity text-YAML reader/writer (deps: anyhow only)
   src/document.rs             `parse`, `UnityDocument { class_id, file_id, type, stripped, body }`, `%YAML`/`%TAG` header
@@ -88,7 +89,7 @@ crates/unity-retarget/        Unity 2019.4 <-> 2022.3 conversion (deps: unity-io
 crates/unity-cli/             binary `unity`
   src/main.rs, cmd/*.rs       one module per subcommand (`cmd/package.rs`: package, package-read, package-unpack)
   src/input.rs                `Input::open`: bundle or text asset, decided by extension, then by a `%YAML` sniff
-  tests/cli.rs                end-to-end tests of the binary
+  tests/cli.rs, tests/diff.rs  end-to-end tests of the binary
 ```
 
 `unity-io` stays a pure parser: it has no dependency on `unity-codec` or on any texture decoder and
@@ -218,6 +219,7 @@ layout problems into errors.
 | `unity ls <input> [--class ID\|Name] [--limit N] [--json]` | path ids, class, size, name when cheaply reachable (reads only up to `m_Name`) |
 | `unity tree <input> --class ID\|Name [--index N] [--json]` | type tree of a class (bundle: from the type tree; text: the union of the parsed fields); `--index` picks a MonoBehaviour script variant |
 | `unity peek <input> --class ID\|Name [--path-id ID] [--depth N] [--strict] [--json]` | one object's field tree, nested values summarised below `--depth` |
+| `unity diff <a> <b> [--json] [--only-added\|--only-removed\|--only-changed] [--max-items N] [--path-id N] [--class C]` | what differs between two text assets or two bundles, document by document and field by field; exits 0 when they are equal, 1 when they differ, 2 on error |
 | `unity formats <bundle>` | Texture2D histogram over `m_Width`/`m_Height`/`m_TextureFormat`/`m_MipCount` (always JSON) |
 | `unity objects <bundle> --out DIR [--class C] [--max-bytes N] [--max-array N] [--strict] [--json]` | per-class `DIR/<id>_<Class>/objects.json` shaped `{"class","classId","count","objects":[...]}`; huge arrays and byte blobs become `{"elided":true,"len":N,...}`; identifying fields (names, ids, sizes, formats, PPtrs) are never elided |
 | `unity bundle-write <in> <out> [--compression none\|lz4\|lzma] [--json]` | repack: re-serialize every SerializedFile, copy resources byte-for-byte, recompress every block (default lz4); prints the node table (offset, flags, size, sha256), block summary, sizes, and the sha256 of input and output file |
@@ -520,6 +522,174 @@ Fixture origin: `crates/unity-asset/tests/data/{2019,2022}/` are Unity-written a
 `fixture_rotation.anim`, `fixture_properties.asset`. Each is asserted byte-identical after a
 text -> `TextAsset` -> text round trip, and their field values are asserted against the
 tables in the test file.
+
+## Diffing two assets (`unity diff`)
+
+```sh
+unity diff a.prefab b.prefab
+unity diff old.bundle new.bundle --json --max-items 20
+unity diff a.mat b.mat --only-changed --class Material
+```
+
+* **Pairing.** Documents pair by `(path id, class)` — the `&<id>` marker of a text asset, the
+  object-table entry of a bundle. A document only one side has is reported as added or removed
+  whole. A key that occurs twice (two SerializedFiles of one bundle) pairs in the order found,
+  and the surplus is added/removed.
+* **Value-level, not text-level.** Both sides are read as `Val` and compared by meaning, so two
+  spellings of one value are equal: `{fileID: 1}` and `{m_FileID: 0, m_PathID: 1}`, `0`, `0.0`
+  and `-0`, `1` and `1.0`, `1` and `true` (the text form cannot say which of the two a field is).
+  Field order is not a value; an array compares by index. A reference into another file (one that
+  names a `guid`) is not a local `PPtr`, so it compares as the members it is spelled with.
+* **Field paths** are the ones `unity paths` prints
+  (`m_SavedProperties/m_TexEnvs[5]/_MainTex/m_Texture`). A path only one side has is reported
+  whole, at its topmost field, not leaf by leaf.
+* **Bundles** compare the same way, object by object, through `unity-io`'s bundle reader and the
+  type trees the file carries. A bundle and a text asset are refused: their document sets share
+  no vocabulary (type tree values vs. inferred text values), so nothing would pair.
+* **Exit code**: 0 equal, 1 different, 2 error — `diff`'s convention, so `unity diff a b && ...`
+  works.
+* Text output is one short header per document (`SkinnedMeshRenderer &8962456486344264816`, in
+  the order the documents pair) plus one indented line per change; no colour, no pager.
+  `--max-items N` truncates every list to N entries, keeps `summary` counting everything, sets
+  `"truncated": true` and says `... 9 more document(s) (--max-items 2)` in text mode; without
+  it nothing is truncated.
+* `--path-id`, `--class` select the documents on both sides (same syntax as the other commands);
+  `--only-added`, `--only-removed`, `--only-changed` keep one kind of difference, and then only
+  the documents that still have one are printed.
+
+```json
+{"added":[{"pathId":1,"class":"GameObject"}],"removed":[],
+ "documents":[{"pathId":2100000,"class":"Material",
+   "changes":[{"field":"serializedVersion","old":6,"new":8}],
+   "added":[{"field":"m_Parent","value":{"fileID":0}}],
+   "removed":[{"field":"m_ShaderKeywords","value":""}]}],
+ "summary":{"documentsAdded":1,"documentsRemoved":0,"documentsChanged":1,
+   "fieldsChanged":1,"fieldsAdded":1,"fieldsRemoved":1,"truncated":false}}
+```
+
+The lists hold at most `--max-items` entries each (`added`/`removed` are the documents that only
+one side has, `documents` the paired ones).
+
+### Worked example: the two `fixture_prefab.prefab` fixtures
+
+`tests/data/2019/fixture_prefab.prefab` and `tests/data/2022/fixture_prefab.prefab` hold the
+same prefab (6 GameObjects, 6 Transforms, MeshFilter, MeshRenderer, SkinnedMeshRenderer, 4
+bones), written by each editor. Comparing them directly:
+
+```sh
+unity diff crates/unity-asset/tests/data/2019/fixture_prefab.prefab \
+           crates/unity-asset/tests/data/2022/fixture_prefab.prefab
+--- crates/unity-asset/tests/data/2019/fixture_prefab.prefab
++++ crates/unity-asset/tests/data/2022/fixture_prefab.prefab
+- GameObject &270816770842710737
+- Transform &7346570344885982224
+- GameObject &2169255674435054914
+...
++ GameObject &564584836897337511
++ Transform &4862685196660239448
++ GameObject &1184683113564397282
+...
+```
+
+15 documents removed, 15 added, none paired; exit code 1.
+
+**Every path id is new** (hundreds of digits apart) and the material/mesh guids the two files
+reference differ as well, so nothing pairs and all 15 documents are reported removed and 15
+added (exit code 1). That is the truthful answer at path-id granularity: Unity keeps an
+object's path id while editing inside one project, but the two fixtures were written by two
+editors in two projects, so the two files share no document identity. The diff says "different
+files", not "what changed" — for what changed, align the ids:
+
+```sh
+cp 2019/fixture_prefab.prefab /tmp/a.prefab      # then rewrite each &<id> in /tmp/a.prefab to the
+cp 2022/fixture_prefab.prefab /tmp/b.prefab      # 2022 &<id> of the document with the same m_Name
+unity diff /tmp/a.prefab /tmp/b.prefab
+Transform &1777448046451428445
+  + serializedVersion: 2
+  + m_ConstrainProportionsScale: 0
+  - m_RootOrder: 1
+MeshFilter &6754163031488558944
+  m_Mesh/guid: "f8ebbe8ed911d2c409b7618e896704d0" -> "be49f584648f4844fbf50d13738909ef"
+MeshRenderer &6150892076344937840
+  m_Materials[0]/guid: "54c14353f9d75fb46a565c7474da520f" -> "21c673bb45f421749adbdc869fd2ca18"
+  + m_StaticShadowCaster: 0
+  + m_RayTraceProcedural: 0
+  + m_AdditionalVertexStreams: {"fileID":0}
+SkinnedMeshRenderer &8962456486344264816
+  m_RayTracingMode: 0 -> 3
+  m_Materials[0]/guid: "1d1a510b2ff9fea478991a63305d1f30" -> "66392054bb57d5e4f8294a78be8ce872"
+  m_Mesh/guid: "f24c50788527b654396647302f4519dd" -> "d8484ad328c031941813dc300af0725e"
+  + m_StaticShadowCaster: 0
+  + m_RayTraceProcedural: 0
+```
+
+`Transform` gains `serializedVersion: 2` and `m_ConstrainProportionsScale: 0` and loses
+`m_RootOrder`, for all 6 transforms; every renderer gains `m_StaticShadowCaster: 0` and
+`m_RayTraceProcedural: 0`, the MeshRenderer gains `m_AdditionalVertexStreams: {fileID: 0}`, and
+the SkinnedMeshRenderer's `m_RayTracingMode` moves `0 -> 3`. The `guid` lines are not a version
+difference: the two projects hold different materials and mesh assets.
+
+What the retarget crate claims and what this diff shows, field for field (its rules are written
+for bundles, so it converts nothing here; the `yaml_only` list exists only to record what the
+editors' text says):
+
+| `crates/unity-retarget/src/rules/` | claim | `unity diff` on the aligned pair |
+|---|---|---|
+| `yaml_only.rs` `Transform` | `m_RootOrder` removed, `m_ConstrainProportionsScale` added, `serializedVersion 2` | `+ serializedVersion: 2`, `+ m_ConstrainProportionsScale: 0`, `- m_RootOrder: N`, on all 6 transforms |
+| `renderer.rs` 23, 137 | `m_StaticShadowCaster` and `m_RayTraceProcedural` added | `+ m_StaticShadowCaster: 0`, `+ m_RayTraceProcedural: 0` |
+| `renderer.rs` 23/137 | `m_RayTracingMode` 0 (2019) vs 3 (2022), marked `unverified` | `m_RayTracingMode: 0 -> 3` (the only pair of these two fixtures so marked) |
+| `yaml_only.rs` `MeshRenderer` | `m_AdditionalVertexStreams` in YAML, `m_EnlightenVertexStream` in the binary tree | `+ m_AdditionalVertexStreams: {"fileID":0}` |
+| `yaml_only.rs` `Material` | `m_Parent`, `m_LockedProperties`, `m_ModifiedSerializedProperties` added | `+` all three, plus `m_ValidKeywords`/`m_InvalidKeywords` for the dropped `m_ShaderKeywords` |
+
+The fixtures that do keep their path ids (`Material &2100000`, `Texture2D &2800000`,
+`RenderTexture &8400000`, `AnimatorController &9100000`) diff at field level with no help —
+the Material pair below shows the `m_ShaderKeywords` -> `m_ValidKeywords`/`m_InvalidKeywords`
+and `m_Parent` changes the rules describe. One real run, 2019 vs 2022 `mat_standard.mat`:
+
+```sh
+$ unity diff crates/unity-asset/tests/data/2019/mat_standard.mat \
+               crates/unity-asset/tests/data/2022/mat_standard.mat; echo "exit=$?"
+--- crates/unity-asset/tests/data/2019/mat_standard.mat
++++ crates/unity-asset/tests/data/2022/mat_standard.mat
+Material &2100000
+  serializedVersion: 6 -> 8
+  m_SavedProperties/m_TexEnvs[5]/_MainTex/m_Texture/guid: "f9ae5cff1496e9a4caf0fd98b958692c" -> "3117f353d5c63f14ab0468afde0123e7"
+  + m_SavedProperties/m_Ints: []
+  + m_Parent: {"fileID":0}
+  + m_ModifiedSerializedProperties: 0
+  + m_ValidKeywords: []
+  + m_InvalidKeywords: []
+  + m_LockedProperties: ""
+  + m_BuildTextureStacks: []
+  - m_ShaderKeywords: ""
+exit=1
+```
+
+and with `--json` (reformatted from one line, `summary` unchanged):
+
+```json
+{"added":[],"removed":[],
+ "documents":[{"pathId":2100000,"class":"Material",
+   "changes":[{"field":"serializedVersion","old":6,"new":8},
+              {"field":"m_SavedProperties/m_TexEnvs[5]/_MainTex/m_Texture/guid",
+               "old":"f9ae5cff1496e9a4caf0fd98b958692c",
+               "new":"3117f353d5c63f14ab0468afde0123e7"}],
+   "added":[{"field":"m_SavedProperties/m_Ints","value":[]},
+            {"field":"m_Parent","value":{"fileID":0}},
+            {"field":"m_ModifiedSerializedProperties","value":0},
+            {"field":"m_ValidKeywords","value":[]},
+            {"field":"m_InvalidKeywords","value":[]},
+            {"field":"m_LockedProperties","value":""},
+            {"field":"m_BuildTextureStacks","value":[]}],
+   "removed":[{"field":"m_ShaderKeywords","value":""}]}],
+ "summary":{"documentsAdded":0,"documentsRemoved":0,"documentsChanged":1,
+   "fieldsChanged":2,"fieldsAdded":7,"fieldsRemoved":1,"truncated":false}}
+```
+
+Two bundles compare the same way, by the objects of every SerializedFile (`Shader &…`, then its
+field paths); `unity diff a.unity3d b.unity3d` exits 0 when the objects are equal. A bundle
+against a text asset is refused with exit code 2 and a message saying which two kinds were
+given.
 
 ## Model API (`unity-model`)
 

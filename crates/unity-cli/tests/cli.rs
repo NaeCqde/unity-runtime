@@ -442,8 +442,8 @@ fn get_reads_a_scalar_an_array_and_a_struct() {
         "m_CorrespondingSourceObject",
         "--json",
     ]);
-    assert_eq!(source["kind"], "object");
-    assert_eq!(source["value"]["m_FileID"], 0);
+    assert_eq!(source["kind"], "ref");
+    assert_eq!(source["value"]["fileID"], 0);
 
     // A dotted index path settles on the same element as the bracketed one.
     let dotted = json_of(&[
@@ -515,12 +515,8 @@ fn paths_lists_what_can_be_set() {
     let text = String::from_utf8_lossy(&out.stdout);
     let lines: Vec<&str> = text.lines().collect();
     assert_eq!(lines.first(), Some(&"m_ObjectHideFlags"));
-    for want in [
-        "m_Name",
-        "m_Component[0]",
-        "m_Component[0]/component/m_FileID",
-        "m_CorrespondingSourceObject/m_PathID",
-    ] {
+    // A reference is one value: `{fileID: 0}` here, and not its `fileID` member.
+    for want in ["m_Name", "m_Component[0]", "m_CorrespondingSourceObject"] {
         assert!(lines.contains(&want), "missing {want} in {text}");
     }
 
@@ -611,6 +607,76 @@ fn set_out_changes_only_the_edited_line() {
     );
     // The input file was not touched.
     assert_eq!(std::fs::read_to_string(input).expect("read"), before);
+}
+
+/// The Transform of `2022/scene_prefab_instance.unity` whose `m_Father` is a local reference.
+const CHILD_TRANSFORM: &str = "1567147610";
+
+#[test]
+fn a_local_reference_is_one_value_for_get_paths_and_set() {
+    let f = fixture("2022/scene_prefab_instance.unity");
+    let got = json_of(&[
+        "get",
+        &f,
+        "--path-id",
+        CHILD_TRANSFORM,
+        "--field",
+        "m_Father",
+        "--json",
+    ]);
+    assert_eq!(got["kind"], "ref");
+    assert_eq!(got["value"], serde_json::json!({"fileID": 1646016950}));
+
+    // `paths` lists the reference once, not its members.
+    let out = unity(&["paths", &f, "--path-id", CHILD_TRANSFORM]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let paths = String::from_utf8(out.stdout).expect("utf-8 paths");
+    assert!(paths.lines().any(|l| l == "m_Father"), "{paths}");
+    assert!(
+        !paths.lines().any(|l| l.starts_with("m_Father/")),
+        "{paths}"
+    );
+
+    // Setting it writes Unity's spelling and changes one line.
+    let copy = copy_fixture("set-local-ref", "2022/scene_prefab_instance.unity");
+    let path = copy.to_str().expect("utf-8 path");
+    let before = std::fs::read_to_string(&copy).expect("read the copy");
+    let report = json_of(&[
+        "set",
+        path,
+        "--path-id",
+        CHILD_TRANSFORM,
+        "--field",
+        "m_Father",
+        "--value",
+        "{fileID: 963194225}",
+        "--in-place",
+        "--json",
+    ]);
+    assert_eq!(report["old"], serde_json::json!({"fileID": 1646016950}));
+    assert_eq!(report["new"], serde_json::json!({"fileID": 963194225}));
+    assert_eq!(report["changed"], true);
+    let after = std::fs::read_to_string(&copy).expect("read the output");
+    assert_eq!(
+        changed_lines(&before, &after),
+        ["  m_Father: {fileID: 963194225}".to_owned()]
+    );
+    // It reads back as the same reference.
+    let back = json_of(&[
+        "get",
+        path,
+        "--path-id",
+        CHILD_TRANSFORM,
+        "--field",
+        "m_Father",
+        "--json",
+    ]);
+    assert_eq!(back["kind"], "ref");
+    assert_eq!(back["value"], serde_json::json!({"fileID": 963194225}));
 }
 
 #[test]
@@ -936,7 +1002,8 @@ fn set_refuses_what_the_text_dialect_cannot_say() {
             "--out",
             out,
         ],
-        "the text spells `m_CorrespondingSourceObject` as `{fileID: 0}`",
+        "no field `m_PathID` in `m_CorrespondingSourceObject`; nearest existing sibling: \
+         `m_CorrespondingSourceObject/fileID`",
     );
     refused(
         &[

@@ -6,9 +6,8 @@ use unity_yaml::{format_f32, Node};
 
 /// Read a node, inferring the `Val` variants from the spelling: integers become `Int`
 /// (`UInt` above `i64::MAX`), floats `F32` when the text is the shortest `f32` spelling
-/// and `F64` otherwise, a bare `{fileID: P}` a bundle `PPtr` (`{m_FileID, m_PathID}`), a
-/// `{fileID, guid, type}` a reference struct whose members stay the maps' keys, and strings
-/// `Str`.
+/// and `F64` otherwise, a `{fileID: P}` / `{fileID, guid, type}` mapping a reference (one
+/// value whose members are its keys, as Unity spells it), and strings `Str`.
 ///
 /// A template ([`node_to_val_like`]) only decides how nested values are typed; the mapping
 /// itself is read from its own spelling, so a text asset and a bundle agree on it.
@@ -90,11 +89,14 @@ fn unhex(s: &str) -> Option<Vec<u8>> {
 }
 
 fn map_to_val(m: &[(String, Node)], template: Option<&Val>) -> Val {
-    // `{fileID: P}` alone is a bundle `PPtr` (`{m_FileID, m_PathID}`) — the scene and model
-    // layer resolves objects through it — and a `{fileID, guid, type}` reference stays the map
-    // it is (a reference is one value, not a struct with members).
-    if let Some(v) = pptr(m) {
-        return v;
+    // A bundle `PPtr` template restores the bundle layout `{m_FileID, m_PathID}` from the
+    // text's reference, which is the only way the text can spell a pointer. Without such a
+    // template the mapping is read exactly as it is written: a `{fileID}` / `{fileID, guid,
+    // type}` reference is one value whose members are the keys, so it reads back the same.
+    if template.is_some_and(is_bundle_pptr) {
+        if let Some(pair) = bundle_pptr(m) {
+            return pair;
+        }
     }
     let mut out: Vec<(String, Val)> = Vec::with_capacity(m.len());
     for (k, v) in m {
@@ -125,11 +127,11 @@ fn map_to_val(m: &[(String, Node)], template: Option<&Val>) -> Val {
     Val::Obj(out)
 }
 
-/// `{fileID: P}` / `{fileID: P, m_FileID: F}` → `{m_FileID, m_PathID}`.
+/// `{fileID: P}` / `{fileID: P, m_FileID: F}` → the bundle `PPtr` `{m_FileID, m_PathID}`.
 ///
-/// A `{fileID, guid, type}` reference (a real Unity asset reference) is *not* a bundle
-/// `PPtr`; it stays a plain struct with its `fileID`/`guid`/`type` members.
-fn pptr(m: &[(String, Node)]) -> Option<Val> {
+/// Only used with a bundle template: the text's reference is the pointer that template holds
+/// (a `{fileID, guid, type}` reference names a GUID, not a file index, so it stays a struct).
+fn bundle_pptr(m: &[(String, Node)]) -> Option<Val> {
     let find = |k: &str| m.iter().find(|(n, _)| n == k).map(|(_, v)| v);
     let path = find("fileID")?;
     if m.iter().any(|(k, _)| k != "fileID" && k != "m_FileID") {
@@ -141,4 +143,11 @@ fn pptr(m: &[(String, Node)]) -> Option<Val> {
         ("m_FileID".to_owned(), Val::Int(file)),
         ("m_PathID".to_owned(), Val::Int(path)),
     ]))
+}
+
+/// True for the bundle layout of a pointer: exactly `{m_FileID, m_PathID}`.
+fn is_bundle_pptr(value: &Val) -> bool {
+    value
+        .obj()
+        .is_some_and(|f| f.len() == 2 && f[0].0 == "m_FileID" && f[1].0 == "m_PathID")
 }
