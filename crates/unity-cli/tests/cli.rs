@@ -327,7 +327,8 @@ fn yaml_parse_reports_the_round_trip_of_a_scene() {
     ]);
     assert_eq!(parsed["byteIdentical"], true);
     assert_eq!(parsed["documents"].as_array().unwrap().len(), 18);
-    // The emitter wraps this scene's m_Children lists differently; the file is still reproduced.
+    // The emitter wraps long flow items at column 80 where this batch-mode save did not; the
+    // file itself is still reproduced from its own text, and the gap is reported, not hidden.
     assert_eq!(parsed["emitterIdentical"], false);
     assert!(!parsed["emitterDifferences"].as_array().unwrap().is_empty());
 }
@@ -796,16 +797,80 @@ fn set_kind_converts_or_refuses() {
 }
 
 #[test]
-fn set_refuses_what_the_text_dialect_cannot_say() {
-    let copy = copy_fixture("set-refuse-value", "2022/fixture_prefab.prefab");
+fn set_writes_a_reference_in_unity_spelling() {
+    let copy = copy_fixture("set-reference", "2022/fixture_prefab.prefab");
     let path = copy.to_str().expect("utf-8 path");
-    let dir = temp_dir("set-refuse-value-out");
+    let dir = temp_dir("set-reference-out");
     std::fs::create_dir_all(&dir).expect("temp dir");
-    let out = dir.join("out.prefab");
-    let out = out.to_str().expect("utf-8 path");
+    let flow = dir.join("flow.prefab");
+    let flow = flow.to_str().expect("utf-8 path");
+    let guid = "11111111111111111111111111111111";
 
-    // A reference struct: writing it would drop `guid`/`type`, so it is refused.
-    let bad = unity(&[
+    // A reference is one value, written the way Unity writes one: a single flow map with
+    // `fileID` first, whatever order the value used.
+    let report = json_of(&[
+        "set",
+        path,
+        "--path-id",
+        RENDERER,
+        "--field",
+        "m_Materials[0]",
+        "--value",
+        &format!("{{type: 2, guid: {guid}, fileID: 2100000}}"),
+        "--out",
+        flow,
+        "--json",
+    ]);
+    assert_eq!(report["new"]["fileID"].as_i64(), Some(2100000));
+    assert_eq!(report["new"]["guid"], guid);
+    let text = std::fs::read_to_string(flow).expect("read the written prefab");
+    assert!(
+        text.contains(&format!("  - {{fileID: 2100000, guid: {guid}, type: 2}}\n")),
+        "text: {text}"
+    );
+    let got = json_of(&[
+        "get",
+        flow,
+        "--path-id",
+        RENDERER,
+        "--field",
+        "m_Materials[0]",
+        "--json",
+    ]);
+    assert_eq!(got["kind"], "ref");
+    assert_eq!(got["value"]["fileID"].as_i64(), Some(2100000));
+    assert_eq!(got["value"]["guid"], guid);
+    assert_eq!(got["value"]["type"].as_i64(), Some(2));
+
+    // The block form is the same reference.
+    let block = dir.join("block.prefab");
+    let block = block.to_str().expect("utf-8 path");
+    let out = unity(&[
+        "set",
+        path,
+        "--path-id",
+        RENDERER,
+        "--field",
+        "m_Materials[0]",
+        "--value",
+        &format!("fileID: 2100000\nguid: {guid}\ntype: 2"),
+        "--out",
+        block,
+    ]);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        std::fs::read(block).expect("read the block form"),
+        std::fs::read(flow).expect("read the flow form")
+    );
+
+    // A pointer without a GUID is `{fileID: N}` alone, and keeps that spelling too.
+    let bare = dir.join("bare.prefab");
+    let bare = bare.to_str().expect("utf-8 path");
+    unity(&[
         "set",
         path,
         "--path-id",
@@ -813,55 +878,131 @@ fn set_refuses_what_the_text_dialect_cannot_say() {
         "--field",
         "m_CorrespondingSourceObject",
         "--value",
-        "{m_FileID: 0, m_PathID: 0}",
+        "{fileID: 2100000}",
         "--out",
-        out,
+        bare,
     ]);
-    assert_eq!(bad.status.code(), Some(1));
-    let err = String::from_utf8_lossy(&bad.stderr);
-    assert!(err.contains("is the reference struct"), "stderr: {err}");
+    let text = std::fs::read_to_string(bare).expect("read the bare form");
+    assert!(
+        text.contains("m_CorrespondingSourceObject: {fileID: 2100000}\n"),
+        "text: {text}"
+    );
+}
 
-    let err = String::from_utf8_lossy(&bad.stderr);
-    assert!(err.contains("read-only for `set`"), "stderr: {err}");
-    assert!(err.contains("{fileID: 0}"), "stderr: {err}");
+#[test]
+fn set_refuses_what_the_text_dialect_cannot_say() {
+    let copy = copy_fixture("set-refuse-value", "2022/fixture_prefab.prefab");
+    let path = copy.to_str().expect("utf-8 path");
+    let dir = temp_dir("set-refuse-value-out");
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let out = dir.join("out.prefab");
+    let out = out.to_str().expect("utf-8 path");
+    let refused = |args: &[&str], want: &str| {
+        let run = unity(args);
+        assert_eq!(run.status.code(), Some(1), "args: {args:?}");
+        let err = String::from_utf8_lossy(&run.stderr);
+        assert!(err.contains(want), "stderr: {err}");
+        assert!(!std::path::Path::new(out).exists(), "nothing written");
+    };
 
-    // Its members cannot be set either: the text says `fileID`, the field tree `m_FileID`.
-    let bad = unity(&[
-        "set",
-        path,
-        "--path-id",
-        GAME_OBJECT,
-        "--field",
-        "m_CorrespondingSourceObject/m_PathID",
-        "--value",
-        "42",
-        "--out",
-        out,
-    ]);
-    assert_eq!(bad.status.code(), Some(1));
-    let err = String::from_utf8_lossy(&bad.stderr);
-    assert!(err.contains("m_FileID`/`m_PathID`"), "stderr: {err}");
-    assert!(!std::path::Path::new(out).exists(), "nothing written");
+    // A pointer is `{fileID: ...}`; the bundle shape `{m_FileID, m_PathID}` is not a reference.
+    refused(
+        &[
+            "set",
+            path,
+            "--path-id",
+            GAME_OBJECT,
+            "--field",
+            "m_CorrespondingSourceObject",
+            "--value",
+            "{m_FileID: 0, m_PathID: 0}",
+            "--out",
+            out,
+        ],
+        "no `fileID`",
+    );
+    // The text's `fileID` and the field tree's `m_PathID` are the same pointer, spelled
+    // differently; the pointer is set whole, not member by member.
+    refused(
+        &[
+            "set",
+            path,
+            "--path-id",
+            GAME_OBJECT,
+            "--field",
+            "m_CorrespondingSourceObject/m_PathID",
+            "--value",
+            "42",
+            "--out",
+            out,
+        ],
+        "the text spells `m_CorrespondingSourceObject` as `{fileID: 0}`",
+    );
+    refused(
+        &[
+            "set",
+            path,
+            "--path-id",
+            RENDERER,
+            "--field",
+            "m_Materials[0]",
+            "--value",
+            "{fileID: 1, guid: nope}",
+            "--out",
+            out,
+        ],
+        "`guid` must be 32 hexadecimal digits",
+    );
+    refused(
+        &[
+            "set",
+            path,
+            "--path-id",
+            RENDERER,
+            "--field",
+            "m_Materials[0]",
+            "--value",
+            "{fileID: 1, type: two}",
+            "--out",
+            out,
+        ],
+        "`type` must be an integer",
+    );
+    refused(
+        &[
+            "set",
+            path,
+            "--path-id",
+            RENDERER,
+            "--field",
+            "m_Materials[0]",
+            "--value",
+            "42",
+            "--out",
+            out,
+        ],
+        "must be a reference too",
+    );
+    // An array of references is still an array, not one reference.
+    refused(
+        &[
+            "set",
+            path,
+            "--path-id",
+            RENDERER,
+            "--field",
+            "m_Materials",
+            "--value",
+            "{fileID: 0}",
+            "--out",
+            out,
+        ],
+        "it is an array",
+    );
 
+    // The whole array is one value the command line can write.
     let array = dir.join("array.prefab");
     let array = array.to_str().expect("utf-8 path");
-    let bad = unity(&[
-        "set",
-        path,
-        "--path-id",
-        RENDERER,
-        "--field",
-        "m_Materials",
-        "--value",
-        "{fileID: 0}",
-        "--out",
-        array,
-    ]);
-    assert_eq!(bad.status.code(), Some(1));
-    let err = String::from_utf8_lossy(&bad.stderr);
-    assert!(err.contains("it is an array"), "stderr: {err}");
-    assert!(err.contains("fileID: 0"), "stderr: {err}");
-
     let report = json_of(&[
         "set",
         path,

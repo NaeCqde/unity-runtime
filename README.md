@@ -444,14 +444,28 @@ Reading and changing one field of one document, for a script or an agent.
 | `unity paths <file> [--path-id N] [--class C] [--max-depth D] [--json]` | every field path of a document (that document only with `--path-id`, every document otherwise), leaves and containers, arrays as `name[i]` |
 | `unity set <file> --field P --value V [--kind auto\|int\|float\|string\|bool] (--out F \| --in-place) [--force] [--json]` | replaces one field and writes the file back |
 
-`--path-id` is optional when the file holds exactly one document that matches; otherwise the
-error lists the candidates. `--class` takes an id or a name. The three commands need a text
+`--path-id` is optional when the file holds exactly one document that matches, or when only one
+of the matching documents has the field; otherwise the error lists the candidates. `--class` takes
+an id or a name. The three commands need a text
 asset (a bundle is refused: `is a UnityFS bundle: it has no text documents, fields or field
 paths (a bundle cannot answer this); pass the .prefab/.asset/.unity text asset instead`).
 
 **Path grammar**: field names separated by `/` (or `.`), array elements as `[i]` or `.i`.
 `m_Name`, `m_SavedProperties/m_TexEnvs[0]/first`, `m_Children.2`, `m_Floats`,
 `m_CorrespondingSourceObject/m_FileID`. No leading or trailing separator, no empty segment.
+
+**References** are values, not structs: `--value '{fileID: 2100000, guid: <32 hex>, type: 2}'`,
+`--value '{fileID: 2100000}'` (any member order, or the members one per line — still written as
+Unity's single-line flow map, `fileID` first). `get` returns them as `kind: "ref"` with
+`{"fileID","guid","type"}`. A guid must be 32 hex digits and a type an integer, or the command
+refuses and writes nothing.
+
+Editing keeps Unity's own spelling: flow maps and sequences stay flow (`{x: 1, y: 2}`,
+`{fileID: …, guid: …, type: 2}`, `[]`), plain scalars stay plain, quoted ones keep their quotes, and
+ids keep their digits (`00000000000000000000000000000000` does not become `0`). Only the edited
+lines change — the other chunks of the file are written back verbatim. What the text dialect
+really cannot say is reported, not hidden: a set string that must be quoted, a `-0` set as `0`,
+and a wide flow item Unity left unwrapped while the writer wraps past column 80.
 
 **`--json` shapes**:
 

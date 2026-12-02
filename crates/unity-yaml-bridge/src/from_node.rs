@@ -6,7 +6,12 @@ use unity_yaml::{format_f32, Node};
 
 /// Read a node, inferring the `Val` variants from the spelling: integers become `Int`
 /// (`UInt` above `i64::MAX`), floats `F32` when the text is the shortest `f32` spelling
-/// and `F64` otherwise, mappings with a `fileID` key `PPtr` structs, strings `Str`.
+/// and `F64` otherwise, a bare `{fileID: P}` a bundle `PPtr` (`{m_FileID, m_PathID}`), a
+/// `{fileID, guid, type}` a reference struct whose members stay the maps' keys, and strings
+/// `Str`.
+///
+/// A template ([`node_to_val_like`]) only decides how nested values are typed; the mapping
+/// itself is read from its own spelling, so a text asset and a bundle agree on it.
 pub fn node_to_val(n: &Node) -> Val {
     match n {
         Node::Null => Val::Str(String::new()),
@@ -85,6 +90,9 @@ fn unhex(s: &str) -> Option<Vec<u8>> {
 }
 
 fn map_to_val(m: &[(String, Node)], template: Option<&Val>) -> Val {
+    // `{fileID: P}` alone is a bundle `PPtr` (`{m_FileID, m_PathID}`) — the scene and model
+    // layer resolves objects through it — and a `{fileID, guid, type}` reference stays the map
+    // it is (a reference is one value, not a struct with members).
     if let Some(v) = pptr(m) {
         return v;
     }
@@ -120,7 +128,7 @@ fn map_to_val(m: &[(String, Node)], template: Option<&Val>) -> Val {
 /// `{fileID: P}` / `{fileID: P, m_FileID: F}` → `{m_FileID, m_PathID}`.
 ///
 /// A `{fileID, guid, type}` reference (a real Unity asset reference) is *not* a bundle
-/// `PPtr`; it stays a plain struct.
+/// `PPtr`; it stays a plain struct with its `fileID`/`guid`/`type` members.
 fn pptr(m: &[(String, Node)]) -> Option<Val> {
     let find = |k: &str| m.iter().find(|(n, _)| n == k).map(|(_, v)| v);
     let path = find("fileID")?;

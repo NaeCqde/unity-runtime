@@ -33,8 +33,8 @@ fn builder_and_layout() {
 }
 
 #[test]
-fn flow_wraps_after_a_comma_past_column_80() {
-    // Same shape as the real export: key at indent 4, continuation at indent 6.
+fn a_flow_collection_wraps_past_column_80() {
+    // Same shape as the real export: a reference inside a nested map, 100 columns long.
     let body = Node::map_from([(
         "m_Outer",
         Node::map_from([(
@@ -43,15 +43,24 @@ fn flow_wraps_after_a_comma_past_column_80() {
         )]),
     )]);
     let text = doc(body);
-    assert!(text.contains(
-        "    m_Mesh: {fileID: 6488115866520380597, guid: 1e6debf59ab72c74599a3f03dce2c0e3,\n      type: 3}\n"
-    ));
-    let docs = parse(&text).expect("wrapped flow parses");
-    assert_eq!(to_string(&docs), text);
+    // A comma that lands past column 80 starts a new line, the way libyaml writes it.
+    assert!(
+        text.contains(
+            "    m_Mesh: {fileID: 6488115866520380597, guid: 1e6debf59ab72c74599a3f03dce2c0e3,\n      type: 3}\n"
+        ),
+        "text: {text}"
+    );
+    // A flow collection Unity itself wrapped still parses (and is read as one value).
+    let wrapped = "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!114 &7\nMonoBehaviour:\n  m_Outer:\n    m_Mesh: {fileID: 6488115866520380597, guid: 1e6debf59ab72c74599a3f03dce2c0e3,\n      type: 3}\n";
+    let docs = parse(wrapped).expect("a wrapped flow parses");
     let mesh = docs[0].body.get("m_Outer").and_then(|o| o.get("m_Mesh"));
     assert_eq!(
         mesh.and_then(|m| m.get("type")).and_then(Node::as_i64),
         Some(3)
+    );
+    assert_eq!(
+        mesh.and_then(|m| m.get("guid")).and_then(Node::as_str),
+        Some("1e6debf59ab72c74599a3f03dce2c0e3")
     );
 }
 

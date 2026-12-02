@@ -144,23 +144,30 @@ fn inline(out: &mut String, indent: usize, v: &Node) {
     }
 }
 
-/// Unity (libyaml) breaks a flow collection after a comma once the line is wider than this.
-const BEST_WIDTH: usize = 80;
+/// Columns a flow collection is wrapped at, libyaml's default `best_width`.
+const FLOW_WIDTH: usize = 80;
 
-/// Separator between flow items: `, `, or a comma and a line break when the line is
-/// already past [`BEST_WIDTH`] columns (continuation lines sit at `indent`).
+/// Separator between flow items: `, `, or a line break once the line is too wide.
+///
+/// Whether a writer wraps is its own choice and both spellings are in the wild: libyaml-backed
+/// output breaks at the comma that lands past column [`FLOW_WIDTH`] (`m_Mesh: {fileID: …,
+/// guid: …,` then `      type: 3}` in a real 2022 export), while Unity's own writer keeps a
+/// 92-column `- target: {fileID: …, guid: …, type: 3}` on one line. This reproduces the first
+/// and re-spells the second; a document nothing edits is written from its own text and is
+/// unaffected.
 fn flow_comma(out: &mut String, indent: usize) {
     out.push(',');
-    let col = match out.rfind('\n') {
-        Some(p) => out[p + 1..].chars().count(),
-        None => out.chars().count(),
-    };
-    if col > BEST_WIDTH {
+    if column(out) > FLOW_WIDTH {
         out.push('\n');
         pad(out, indent);
     } else {
         out.push(' ');
     }
+}
+
+/// The column the next character would be written at.
+fn column(out: &str) -> usize {
+    out.chars().rev().take_while(|c| *c != '\n').count()
 }
 
 fn flow(out: &mut String, v: &Node, indent: usize) {

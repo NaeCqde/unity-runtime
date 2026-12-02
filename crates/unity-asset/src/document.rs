@@ -2,7 +2,9 @@
 
 use unity_io::Val;
 use unity_yaml::UnityDocument;
-use unity_yaml_bridge::{node_to_val, val_to_node};
+use unity_yaml_bridge::node_to_val;
+
+use crate::spelling;
 
 /// One `--- !u!<class> &<file id>` document of a text asset.
 ///
@@ -10,11 +12,12 @@ use unity_yaml_bridge::{node_to_val, val_to_node};
 /// (bool vs int, `f32` vs `f64`, byte blobs, `PPtr` structs):
 ///
 /// * the original chunk, written back verbatim while the document is untouched;
-/// * the parsed nodes, which back the field tree and the Unity-style spelling;
+/// * the parsed nodes, which back the field tree and the Unity-style spelling, and are what
+///   an edited document is written from (see [`crate::spelling`]);
 /// * the field tree itself, inferred once by [`node_to_val`].
 ///
 /// Editing the field tree switches the document to writing that tree
-/// ([`crate::TextDocument::to_document`]).
+/// ([`crate::TextDocument::from_val`]).
 #[derive(Clone, Debug)]
 pub struct TextDocument {
     doc: UnityDocument,
@@ -123,13 +126,15 @@ impl TextDocument {
         }
     }
 
-    /// The document as the field tree spells it (ignoring the parsed nodes).
+    /// The document as the field tree spells it: every field the value still agrees with is
+    /// kept exactly as the parsed nodes spell it (a flow collection stays on one line, a
+    /// zero-padded id stays zero-padded), the rest is written from the value.
     pub fn from_val(&self) -> UnityDocument {
         let mut doc = UnityDocument::new(
             self.doc.class_id,
             self.doc.file_id,
             self.doc.r#type.clone(),
-            val_to_node(&self.val),
+            spelling::spell(&self.doc.body, &self.val),
         );
         doc.stripped = self.doc.stripped;
         doc
@@ -137,8 +142,9 @@ impl TextDocument {
 
     /// True when writing the field tree would reproduce the text Unity wrote.
     ///
-    /// `false` is the text form losing type information (see [`crate::Loss`]); the file
-    /// still round-trips, because an untouched document echoes its original text.
+    /// `false` is the text form losing type information *for a changed value* (see
+    /// [`crate::Loss`]); the file still round-trips, because an untouched document echoes its
+    /// original text.
     pub fn is_lossless(&self) -> bool {
         self.source.trim_end_matches('\n') == self.from_val_text().trim_end_matches('\n')
     }

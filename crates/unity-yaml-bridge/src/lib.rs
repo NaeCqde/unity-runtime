@@ -2,7 +2,8 @@
 //! YAML ([`unity_yaml::Node`]).
 //!
 //! * [`val_to_node`] writes a `Val` the way Unity's YAML serializer lays it out.
-//! * [`node_to_val`] reads YAML back, inferring the `Val` variants from the spelling.
+//! * [`node_to_val`] reads YAML back, inferring the `Val` variants from the spelling (a
+//!   `{fileID: …}` mapping is the reference Unity wrote, not a bundle pointer).
 //! * [`node_to_val_like`] reads YAML back using the original `Val` as a *type template*,
 //!   which restores everything the text form loses (`bool` vs `int`, `f32` vs `f64`,
 //!   `u64` vs `i64`, byte blobs, `PPtr` structs). `Val → Node → text → Node → Val` is
@@ -21,7 +22,7 @@
 //! | `Bytes` | lower-case hex string (`m_IndexBuffer: 0001...`; empty → `key: `) |
 //! | `Typeless` | two sibling keys: `<name>: <byte count>` then `_typelessdata: <hex>` (`m_DataSize`, `image data`) |
 //! | `Arr` | block sequence, `[]` when empty |
-//! | `Obj` | block mapping; `x/y/z/w` or `r/g/b/a` structs of scalars as one-line flow |
+//! | `Obj` | block mapping; `x/y/z/w`, `r/g/b/a` or `x/y/width/height` structs of scalars as one-line flow; a struct whose first member is `fileID` as a one-line reference (`{fileID: 1, guid: …, type: 2}`) |
 //! | `PPtr` (`m_FileID`, `m_PathID`) | `{fileID: <path id>}`; a non-zero file index adds `m_FileID: <n>` |
 //!
 //! Differences from a Unity-written file: no field is added or renamed (Unity adds
@@ -33,7 +34,7 @@ mod from_node;
 mod to_node;
 
 pub use from_node::{node_to_val, node_to_val_like};
-pub use to_node::{val_to_node, val_to_node_with, PPtrHook};
+pub use to_node::{reference, val_to_node, val_to_node_with, PPtrHook, TYPELESS_KEY};
 
 use anyhow::{anyhow, Result};
 use unity_io::class_ids::class_name;

@@ -10,6 +10,12 @@ use unity_yaml::Node;
 
 /// The first GameObject of `2022/fixture_prefab.prefab`.
 const GAME_OBJECT: i64 = 564584836897337511;
+/// The SkinnedMeshRenderer of `2022/fixture_prefab.prefab`.
+const RENDERER: i64 = 8962456486344264816;
+/// A Transform of `2022/scene_prefab_instance.unity`.
+const TRANSFORM: i64 = 514706037;
+/// The GUID written into `m_Materials[0]` by the reference edits.
+const GUID: &str = "11111111111111111111111111111111";
 
 fn data(rel: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -32,16 +38,56 @@ fn chunks(text: &str) -> Vec<String> {
     out
 }
 
+/// The chunks that differ, asserting the two files split the same way.
+fn changed_chunks(before: &str, after: &str) -> Vec<usize> {
+    let (old, new) = (chunks(before), chunks(after));
+    assert_eq!(
+        old.len(),
+        new.len(),
+        "the same documents, in the same order"
+    );
+    let changed: Vec<usize> = old
+        .iter()
+        .zip(&new)
+        .enumerate()
+        .filter(|(_, (a, b))| a != b)
+        .map(|(i, _)| i)
+        .collect();
+    for (i, (a, b)) in old.iter().zip(&new).enumerate() {
+        if !changed.contains(&i) {
+            assert_eq!(a, b, "chunk {i} changed but was not reported");
+        }
+    }
+    changed
+}
+
+/// The line indices that differ in one chunk, asserting its line count is unchanged.
+fn changed_lines(before: &str, after: &str) -> Vec<usize> {
+    let (a, b): (Vec<&str>, Vec<&str>) = (before.lines().collect(), after.lines().collect());
+    assert_eq!(a.len(), b.len(), "the chunk keeps its line count");
+    a.iter()
+        .zip(&b)
+        .enumerate()
+        .filter(|(_, (x, y))| x != y)
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// The document holding `file_id`, in file order.
+fn position_of(asset: &TextAsset, file_id: i64) -> usize {
+    asset
+        .documents()
+        .iter()
+        .position(|d| d.file_id() == file_id)
+        .expect("the document is in the file")
+}
+
 #[test]
 fn setting_one_name_changes_only_that_line() {
     let path = data("2022/fixture_prefab.prefab");
     let before = std::fs::read_to_string(&path).expect("read fixture");
     let mut asset = TextAsset::from_text(&before).expect("parse fixture");
-    let at = asset
-        .documents()
-        .iter()
-        .position(|d| d.file_id() == GAME_OBJECT)
-        .expect("the first GameObject");
+    let at = position_of(&asset, GAME_OBJECT);
     assert_eq!(asset.documents()[at].type_name(), "GameObject");
     let field = FieldPath::parse("m_Name").expect("a field path");
     let mut doc = asset.documents()[at].to_document();
@@ -51,28 +97,13 @@ fn setting_one_name_changes_only_that_line() {
     asset.documents_mut()[at].set_document(doc);
     let after = asset.to_text();
 
-    let (old, new) = (chunks(&before), chunks(&after));
-    assert_eq!(old.len(), new.len());
-    assert_eq!(new.len(), 16, "15 documents plus the directive preamble");
-    let mut changed: Vec<usize> = Vec::new();
-    for (i, (a, b)) in old.iter().zip(&new).enumerate() {
-        if a != b {
-            changed.push(i);
-        }
-    }
+    let changed = changed_chunks(&before, &after);
     assert_eq!(changed, [1], "only the first GameObject's chunk may change");
-    assert!(new[1].starts_with("--- !u!1 &564584836897337511\n"));
-    let (a, b): (Vec<&str>, Vec<&str>) = (old[1].lines().collect(), new[1].lines().collect());
-    assert_eq!(a.len(), b.len());
-    let lines: Vec<usize> = a
-        .iter()
-        .zip(&b)
-        .enumerate()
-        .filter(|(_, (x, y))| x != y)
-        .map(|(i, _)| i)
-        .collect();
+    assert!(chunks(&after)[1].starts_with("--- !u!1 &564584836897337511\n"));
+    let (old, new) = (chunks(&before), chunks(&after));
+    let lines = changed_lines(&old[1], &new[1]);
     assert_eq!(lines.len(), 1, "one line changed, not {lines:?}");
-    assert_eq!(b[lines[0]], "  m_Name: edited");
+    assert_eq!(new[1].lines().nth(lines[0]), Some("  m_Name: edited"));
     // The value is what a reader sees, and the original file is untouched on disk.
     assert_eq!(
         asset.documents()[at].val().get("m_Name"),
@@ -82,15 +113,89 @@ fn setting_one_name_changes_only_that_line() {
 }
 
 #[test]
+fn a_reference_edit_changes_one_line() {
+    // `m_Materials` is a block sequence of flow-spelled references; writing one of them back
+    // must not re-spell the sequence, the other references, or any vector in the document.
+    let path = data("2022/fixture_prefab.prefab");
+    let before = std::fs::read_to_string(&path).expect("read fixture");
+    let mut asset = TextAsset::from_text(&before).expect("parse fixture");
+    let at = position_of(&asset, RENDERER);
+    let field = FieldPath::parse("m_Materials[0]").expect("a field path");
+    let mut doc = asset.documents()[at].to_document();
+    assert!(node_set(
+        &mut doc.body,
+        &field,
+        Node::asset_ref(2100000, GUID, 2)
+    ));
+    asset.documents_mut()[at].set_document(doc);
+    let after = asset.to_text();
+
+    let changed = changed_chunks(&before, &after);
+    assert_eq!(changed.len(), 1, "only the renderer's chunk changes");
+    let (old, new) = (chunks(&before), chunks(&after));
+    assert!(new[changed[0]].starts_with("--- !u!137 &8962456486344264816\nSkinnedMeshRenderer:\n"));
+    let lines = changed_lines(&old[changed[0]], &new[changed[0]]);
+    assert_eq!(lines.len(), 1, "one line changed, not {lines:?}");
+    assert_eq!(
+        new[changed[0]].lines().nth(lines[0]),
+        Some("  - {fileID: 2100000, guid: 11111111111111111111111111111111, type: 2}")
+    );
+    // The same edit through the field tree is spelled the same way, and nothing else moves.
+    let mut val = asset.documents()[at].val().clone();
+    let unity_io::Val::Obj(fields) = &mut val else {
+        panic!("a document body is an object");
+    };
+    let Some((_, unity_io::Val::Arr(slots))) =
+        fields.iter_mut().find(|(name, _)| name == "m_Materials")
+    else {
+        panic!("m_Materials is an array");
+    };
+    assert_eq!(slots.len(), 1);
+    slots[0] = unity_io::Val::Obj(vec![
+        ("fileID".to_owned(), unity_io::Val::Int(2100000)),
+        ("guid".to_owned(), unity_io::Val::Str(GUID.to_owned())),
+        ("type".to_owned(), unity_io::Val::Int(2)),
+    ]);
+    asset.documents_mut()[at].set_val(val);
+    assert_eq!(asset.to_text(), after);
+}
+
+#[test]
+fn a_vector_component_edit_changes_one_line() {
+    // `m_LocalPosition` is a flow-spelled vector; setting one component keeps the others and
+    // the whole rest of the scene byte for byte, including the all-zero id the settings
+    // document spells out in full.
+    let path = data("2022/scene_prefab_instance.unity");
+    let before = std::fs::read_to_string(&path).expect("read fixture");
+    let mut asset = TextAsset::from_text(&before).expect("parse fixture");
+    let at = position_of(&asset, TRANSFORM);
+    let field = FieldPath::parse("m_LocalPosition/x").expect("a field path");
+    let mut doc = asset.documents()[at].to_document();
+    let current = node_get(&doc.body, &field).expect("x in the text");
+    assert_eq!(unity_yaml::node_to_string(current, 0).trim(), "1");
+    assert!(node_set(&mut doc.body, &field, Node::float(1.25)));
+    asset.documents_mut()[at].set_document(doc);
+    let after = asset.to_text();
+
+    let changed = changed_chunks(&before, &after);
+    assert_eq!(changed.len(), 1, "one document changes, not {changed:?}");
+    let (old, new) = (chunks(&before), chunks(&after));
+    let lines = changed_lines(&old[changed[0]], &new[changed[0]]);
+    assert_eq!(lines.len(), 1, "one line changed, not {lines:?}");
+    assert_eq!(
+        new[changed[0]].lines().nth(lines[0]),
+        Some("  m_LocalPosition: {x: 1.25, y: 2, z: 3}")
+    );
+    // The all-zero id of the settings document keeps its spelling, mid-file.
+    assert!(after.contains("\n  m_SceneGUID: 00000000000000000000000000000000\n"));
+}
+
+#[test]
 fn a_set_struct_keeps_the_flow_spelling() {
     let path = data("2022/fixture_prefab.prefab");
     let before = std::fs::read_to_string(&path).expect("read fixture");
     let mut asset = TextAsset::from_text(&before).expect("parse fixture");
-    let at = asset
-        .documents()
-        .iter()
-        .position(|d| d.file_id() == 8962456486344264816)
-        .expect("the SkinnedMeshRenderer");
+    let at = position_of(&asset, RENDERER);
     let field = FieldPath::parse("m_Materials").expect("a field path");
     let mut doc = asset.documents()[at].to_document();
     let empty = unity_yaml::parse(&format!("{}--- !u!1 &1\nType: []\n", unity_yaml::HEADER))
@@ -101,6 +206,7 @@ fn a_set_struct_keeps_the_flow_spelling() {
     asset.documents_mut()[at].set_document(doc);
     let after = asset.to_text();
     assert!(after.contains("\n  m_Materials: []\n"), "flow form kept");
+    assert_eq!(changed_chunks(&before, &after).len(), 1);
     assert_eq!(
         asset.documents()[at].val().get("m_Materials"),
         Some(&unity_io::Val::Arr(Vec::new()))

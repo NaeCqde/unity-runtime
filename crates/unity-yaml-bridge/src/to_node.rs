@@ -5,6 +5,10 @@ use unity_yaml::Node;
 
 const XYZW: [&str; 4] = ["x", "y", "z", "w"];
 const RGBA: [&str; 4] = ["r", "g", "b", "a"];
+const RECT: [&str; 4] = ["x", "y", "width", "height"];
+
+/// The members of a reference, in the order Unity writes them.
+const REFERENCE: [&str; 3] = ["fileID", "guid", "type"];
 
 /// Receives `(m_FileID, m_PathID)` of every `PPtr` and returns the node to write for it.
 pub type PPtrHook<'a> = &'a mut dyn FnMut(i64, i64) -> Node;
@@ -71,9 +75,38 @@ fn obj_to_node(fields: &[(String, Val)], hook: PPtrHook<'_>) -> Node {
     }
     if is_flow_struct(fields) {
         Node::flow_from(entries)
+    } else if let Some(reference) = reference(&entries) {
+        reference
     } else {
         Node::map_from(entries)
     }
+}
+
+/// A reference (`{fileID: 1}`, `{fileID: 1, guid: …, type: 2}`) as the one-line flow map Unity
+/// writes, its members in Unity's order (`fileID`, `guid`, `type`, then anything else).
+///
+/// `None` when `entries` has no `fileID` member, which is what makes it a reference: a
+/// mapping without one is an ordinary struct. The field tree may hold the members in any
+/// order (a `set` value is parsed from user text), so they are reordered here.
+pub fn reference(entries: &[(String, Node)]) -> Option<Node> {
+    entries.iter().find(|(key, _)| key == "fileID")?;
+    let take = |name: &str| {
+        entries
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(key, node)| (key.clone(), node.clone()))
+    };
+    let mut ordered: Vec<(String, Node)> = Vec::with_capacity(entries.len());
+    for name in REFERENCE {
+        ordered.extend(take(name));
+    }
+    ordered.extend(
+        entries
+            .iter()
+            .filter(|(key, _)| !REFERENCE.contains(&key.as_str()))
+            .cloned(),
+    );
+    Some(Node::flow_from(ordered))
 }
 
 /// `{m_FileID, m_PathID}` → `{fileID: path}`; a file index other than 0 is kept as an
@@ -102,5 +135,5 @@ fn is_flow_struct(fields: &[(String, Val)]) -> bool {
     let numeric = fields
         .iter()
         .all(|(_, v)| matches!(v, Val::F32(_) | Val::F64(_) | Val::Int(_) | Val::UInt(_)));
-    numeric && (names(&XYZW) || names(&RGBA))
+    numeric && (names(&XYZW) || names(&RGBA) || names(&RECT))
 }

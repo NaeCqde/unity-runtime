@@ -125,8 +125,8 @@ fn material_fields_are_typed() {
         .unwrap();
     assert_eq!(floats.len(), 16);
     assert_eq!(floats[1].get("_Cutoff").and_then(Val::as_f32), Some(0.5));
-    // The field tree drops the inline `{...}` spelling of the shader reference (below).
-    assert_eq!(mat.losses().len(), 1);
+    // The spelling is kept: the inline `{fileID: 46, guid: …, type: 0}` stays one line.
+    assert!(mat.losses().is_empty());
 }
 
 #[test]
@@ -159,30 +159,41 @@ fn animation_clip_and_controller_objects() {
     assert_eq!(mask.documents()[0].type_name(), "AvatarMask");
 }
 
-/// Text cannot say everything the field tree says; the loss is reported, never silent.
+/// The field tree now re-spells the text it came from, so Unity's own spelling survives in
+/// both directions: nothing Unity wrote is dropped on the way out.
 #[test]
-fn losses_are_reported() {
-    // An inline flow map `{fileID: 46, guid: ..., type: 0}` becomes a block style struct.
-    let mat = TextAsset::read(&data("2022/mat_standard.mat")).unwrap();
+fn nothing_unity_wrote_is_lost() {
+    for (rel, _) in FIXTURES {
+        if *rel == "2022/scene_prefab_instance.unity" {
+            continue; // The one writer that left long flow items unwrapped: below.
+        }
+        let asset = TextAsset::read(&data(rel)).unwrap();
+        let losses = asset.losses();
+        assert!(losses.is_empty(), "{rel}: {losses:#?}");
+    }
+}
+
+/// A value edited into something the text cannot spell the same way is reported, never silent.
+#[test]
+fn a_changed_value_that_cannot_be_spelled_is_reported() {
+    // `m_Shader` is one flow map in the text; a scalar where it stood cannot be that spelling.
+    let mut mat = TextAsset::read(&data("2022/mat_standard.mat")).unwrap();
+    let mut val = mat.documents()[0].val().clone();
+    if let Val::Obj(fields) = &mut val {
+        for (name, value) in fields.iter_mut() {
+            if name == "m_Shader" {
+                *value = Val::Int(46);
+            }
+        }
+    }
+    mat.documents_mut()[0].set_val(val);
     let losses = mat.losses();
     assert_eq!(losses.len(), 1);
     assert_eq!(losses[0].class_id, 21);
     assert!(losses[0]
         .differences
         .iter()
-        .any(|d| d.unity.contains("m_Shader: {fileID: 46,")));
-
-    // `-0` is written by Unity for a float key frame; the text form reads it as integer 0.
-    let anim = TextAsset::read(&data("2019/clip_transform.anim")).unwrap();
-    let losses = anim.losses();
-    assert_eq!(losses.len(), 1);
-    let signs: Vec<&str> = losses[0]
-        .differences
-        .iter()
-        .map(|d| d.unity.trim())
-        .filter(|l| l == &"value: -0")
-        .collect();
-    assert_eq!(signs.len(), 2);
+        .any(|d| d.unity.contains("m_Shader: {fileID: 46,") && d.ours.trim() == "m_Shader: 46"));
 }
 
 #[test]
@@ -227,19 +238,28 @@ fn scene_with_prefab_instance_round_trips() {
     assert_eq!(scene.of_class(1).count(), 4);
 }
 
-/// Where the emitter's spelling differs from Unity's, it is reported, not hidden.
+/// The emitter spells everything the way Unity did — except where one Unity writer folded a
+/// long flow collection onto one line (the batch-mode scene save) while the other wraps at
+/// column 80 (real 2022 exports). That is the only spelling left it cannot infer.
 #[test]
-fn emitter_spelling_gap_is_reported() {
-    let scene = TextAsset::read(&data("2022/scene_prefab_instance.unity")).unwrap();
-    let report = scene.emitter_fidelity();
-    assert!(!report.byte_identical);
-    // Unity keeps `- target: {fileID: ..., guid: ..., type: 3}` on one line; the emitter
-    // breaks it after the guid, so only that shape differs.
-    assert!(report
-        .differences
-        .iter()
-        .any(|d| d.unity.contains("- target: {fileID:")));
-    for d in &report.differences {
-        println!("{}", d.describe());
+fn emitter_reproduces_unity_spelling() {
+    for (rel, _) in FIXTURES {
+        let asset = TextAsset::read(&data(rel)).unwrap();
+        let report = asset.emitter_fidelity();
+        if report.byte_identical {
+            continue;
+        }
+        // The one spelling the emitter cannot infer: a writer that left a wide flow item on
+        // one line (the batch-mode scene save) where libyaml breaks at column 80.
+        assert_eq!(*rel, "2022/scene_prefab_instance.unity");
+        let first = &report.differences[0];
+        assert_eq!(
+            first.ours.trim_end(),
+            "    - target: {fileID: 4234847982868753141, guid: e42aa7037a5f71b44ab10e269f03cc73,"
+        );
+        assert_eq!(
+            first.unity.trim_end(),
+            "    - target: {fileID: 4234847982868753141, guid: e42aa7037a5f71b44ab10e269f03cc73, type: 3}"
+        );
     }
 }

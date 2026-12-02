@@ -6,9 +6,10 @@
 //! chunk it came from, so it cannot change at all.
 //!
 //! The kinds the command line can write are the ones the text dialect spells without guessing:
-//! `int`, `float`, `string` and `bool`. Everything else fails with a reason instead of being
-//! coerced: a reference struct would lose its `guid`/`type`, a byte blob has no scalar form,
-//! and an integral float literal would read back as an int.
+//! `int`, `float`, `string`, `bool`, a whole struct or array from a flow literal, and a
+//! reference (`{fileID: 1, guid: …, type: 2}`), which is written as the one-line flow map Unity
+//! spells. Everything else fails with a reason instead of being coerced: a byte blob has no
+//! scalar form, and an integral float literal would read back as an int.
 
 use crate::classes;
 use crate::input::Input;
@@ -145,24 +146,19 @@ fn destination(args: &Args) -> Result<PathBuf> {
 
 /// The error for a path the field tree has but the text does not spell the same way.
 ///
-/// A document reference is the one place where the two trees disagree: the text says
-/// `{fileID: 0}` and the field tree says `m_FileID`/`m_PathID`. Saying which one it is beats
+/// The two trees disagree for the keys the text rewrites (`_typelessdata` is folded into the
+/// blob field, `m_TagString` replaces the runtime `m_Tag`); saying which path it was beats
 /// "missing".
 fn not_in_text(body: &Node, path: &FieldPath, label: &str) -> anyhow::Error {
     let steps = path.steps();
     let parent = FieldPath::from_steps(steps[..steps.len().saturating_sub(1)].to_vec());
     if let Some(node) = node_get(body, &parent) {
-        let reference = node
-            .as_map()
-            .is_some_and(|map| map.iter().any(|(key, _)| key == "fileID"));
-        if reference {
-            return anyhow!(
-                "{label}: cannot set `{path}`: the text spells the enclosing reference as `{}` \
-                 while the field tree names its members `m_FileID`/`m_PathID`, so the two cannot \
-                 be matched; a reference struct is not editable field by field",
-                one_line(node)
-            );
-        }
+        return anyhow!(
+            "{label}: cannot set `{path}`: the text spells `{}` as `{}`, whose members are not \
+             the field tree's",
+            parent,
+            one_line(node)
+        );
     }
     anyhow!("{label}: `{path}` is in the field tree but not in the text (the two disagree)")
 }
@@ -177,12 +173,7 @@ fn plan(path: &FieldPath, current: &Node, kind: &str, value: &str) -> Result<Nod
         })?
     };
     match kind {
-        Kind::Ref => bail!(
-            "cannot set `{path}`: it is the reference struct `{}`; the text spells a reference \
-             as `{{fileID: ...}}` or `{{fileID, guid, type}}`, which the field tree reads as \
-             `m_FileID`/`m_PathID`, so a reference is read-only for `set`",
-            one_line(current)
-        ),
+        Kind::Ref => reference(path, current, value),
         Kind::Bytes => bail!(
             "cannot set `{path}`: it is a byte blob, which the text dialect only spells as a \
              hexadecimal string (that would read back as a string)"
@@ -228,13 +219,89 @@ fn container(path: &FieldPath, current: &Node, kind: Kind, value: &str) -> Resul
 /// `value` as the YAML node it spells (a flow collection, a scalar, ...).
 fn flow(value: &str) -> Result<Node> {
     let wrapped = format!("{}--- !u!1 &1\nX: {value}\n", unity_yaml::HEADER);
-    let docs = unity_yaml::parse(&wrapped)
-        .map_err(|e| anyhow!("cannot read `{value}` as a YAML value: {e}"))?;
+    parse_value(&wrapped, value)
+}
+
+/// `value` in block form: the same members one per line (`fileID: 1`).
+fn block(value: &str) -> Result<Node> {
+    let body: String = value.lines().map(|line| format!("  {line}\n")).collect();
+    let wrapped = format!("{}--- !u!1 &1\nX:\n{body}", unity_yaml::HEADER);
+    parse_value(&wrapped, value)
+}
+
+fn parse_value(wrapped: &str, what: &str) -> Result<Node> {
+    let docs = unity_yaml::parse(wrapped)
+        .map_err(|e| anyhow!("cannot read `{what}` as a YAML value: {e}"))?;
     // A document's top-level key is its `Type:`; the body is the value under the key.
     match docs.first() {
         Some(doc) if doc.r#type == "X" => Ok(doc.body.clone()),
-        _ => Err(anyhow!("cannot read `{value}` as a YAML value")),
+        _ => Err(anyhow!("cannot read `{what}` as a YAML value")),
     }
+}
+
+/// How a reference may be written, for the error messages.
+const REFERENCE_FORM: &str =
+    "`{fileID: N}` or `{fileID: N, guid: <32 hex>, type: N}`, or the same members one per line";
+
+/// A reference value, written the way Unity spells one.
+///
+/// A reference is `{fileID}`, `{fileID, guid, type}` or `{fileID, guid, type, …}` — one value,
+/// not a struct with members — so it is written as a single flow map with `fileID` first,
+/// whatever order the value used (`--value 'guid: …, fileID: 1'` still writes Unity's order).
+fn reference(path: &FieldPath, current: &Node, value: &str) -> Result<Node> {
+    // `{…}` and `[…]` are flow; a value that names members one per line is the block form.
+    let first = value.trim_start().chars().next();
+    let block_form = !matches!(first, Some('{' | '[')) && value.contains(':');
+    let parsed = if block_form {
+        block(value)?
+    } else {
+        flow(value)?
+    };
+    let Some(entries) = parsed.as_map() else {
+        bail!(
+            "cannot set `{path}`: it is the reference `{}`, so the value must be a reference too \
+             ({REFERENCE_FORM})",
+            one_line(current)
+        );
+    };
+    let member = |name: &str| entries.iter().find(|(key, _)| key == name).map(|(_, v)| v);
+    let Some(file) = member("fileID") else {
+        bail!(
+            "cannot set `{path}`: the value has no `fileID`, which every reference names \
+             ({REFERENCE_FORM})"
+        );
+    };
+    if file.as_i64().is_none() {
+        bail!(
+            "cannot set `{path}`: `fileID` must be an integer, not `{}`",
+            one_line(file)
+        );
+    }
+    if let Some(guid) = member("guid") {
+        let text = guid.scalar_text().unwrap_or_default();
+        if !is_guid(text) {
+            bail!("cannot set `{path}`: `guid` must be 32 hexadecimal digits, not `{text}`");
+        }
+    }
+    if let Some(kind) = member("type") {
+        if kind.as_i64().is_none() {
+            bail!(
+                "cannot set `{path}`: `type` must be an integer, not `{}`",
+                one_line(kind)
+            );
+        }
+    }
+    unity_yaml_bridge::reference(entries).ok_or_else(|| {
+        anyhow!(
+            "cannot set `{path}`: `{}` is not a reference",
+            one_line(&parsed)
+        )
+    })
+}
+
+/// 32 hexadecimal digits, Unity's spelling of a GUID.
+fn is_guid(text: &str) -> bool {
+    text.len() == 32 && text.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// An integer literal (a float spelling with no fraction is accepted: `4.0` is `4`).

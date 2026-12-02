@@ -27,20 +27,22 @@
 //!   ([`TextAsset::is_plain`]); they carry no objects, and writing them back is identity.
 //! * Text cannot say what the field tree says: `1` is `bool` or `int`, `1.0` is `f32` or
 //!   `f64`, an all-zero string is a byte blob or a string, `{fileID: 5}` is a `PPtr` or a
-//!   plain struct, and `m_TagString: Player` replaces the runtime `m_Tag: 5` index. The
-//!   inferred tree is therefore reported, not silently trusted: [`TextAsset::losses`]
-//!   lists every document whose re-emitted field tree differs from the text Unity wrote.
+//!   plain struct, and `m_TagString: Player` replaces the runtime `m_Tag: 5` index. A field
+//!   tree edited in place is therefore written with the spelling of the text it came from
+//!   ([`spelling`] keeps the lexemes of unchanged values, their flow or block layout and
+//!   their number text), and only a *changed* value can be spelled differently:
+//!   [`TextAsset::losses`] reports those.
 //!
 //! # Round trip
 //!
 //! `text -> TextAsset -> text` is byte-identical for every Unity-written file, because each
 //! document keeps the chunk of text it came from and an untouched document echoes it.
-//! [`TextAsset::fidelity`] is that gate (every fixture in `tests/data` asserts it), also for a
-//! file whose flow-collection wrapping the emitter spells differently
-//! ([`TextAsset::emitter_fidelity`] reports those cases). A document edited through
-//! [`TextDocument::val_mut`] is written from its field tree instead, which is where the
-//! spelling differences above can appear, unless the edit kept the parsed nodes
-//! ([`TextDocument::set_document`], what `unity set` does): then only the edited line differs.
+//! [`TextAsset::fidelity`] is that gate (every fixture in `tests/data` asserts it), and
+//! [`TextAsset::emitter_fidelity`] checks the stricter promise: writing the parsed nodes
+//! reproduces the original text too, so an *edited* document differs from it only on the
+//! lines the edit touched. A document edited through [`TextDocument::val_mut`] is written
+//! from its field tree with the original spelling kept ([`spelling`]) — the edit is the only
+//! line that can change.
 
 mod asset;
 mod document;
@@ -48,6 +50,7 @@ mod fidelity;
 mod kind;
 mod path;
 mod scene;
+pub mod spelling;
 mod split;
 
 pub use asset::TextAsset;
