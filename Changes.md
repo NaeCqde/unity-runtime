@@ -1,5 +1,11 @@
 # 変更履歴
 
+## 未リリース
+
+- 対応表を `crates/unity-restore/data/` からリポジトリ直下の `data/` へ移した(`shader-map.json` 316→299 件、`script-map.json` 72→35 件)
+- VRChat 固有の行(`VRChat/*` のシェーダ 17 件、VRChat SDK のスクリプト 37 件)は `vrchat-rs` の `data/` へ移し、`unity-restore` からは外した。`vrchat` CLI は `vrchat-restore` が重ねて読む
+
+
 最新リリースの変更点です。リリースのたびにこのファイルを書き直すので、過去の履歴は積みません。
 
 ## 追加

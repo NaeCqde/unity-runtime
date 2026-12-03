@@ -75,15 +75,28 @@ impl RefMap {
         self.entries.extend(other.entries);
     }
 
-    /// The shader table shipped with this crate: names measured from Unity and from the
-    /// shader packages the bundles use.
+    /// The shader table of this repository (`data/shader-map.json`): names measured from
+    /// Unity and from the shader packages the bundles use.
     pub fn bundled_shaders() -> Result<RefMap> {
-        RefMap::from_json(include_str!("../data/shader-map.json"), SHADER_FILE_ID)
+        RefMap::from_json(
+            include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../data/shader-map.json"
+            )),
+            SHADER_FILE_ID,
+        )
     }
 
-    /// The script table shipped with this crate: VRChat SDK classes measured in Unity.
+    /// The script table of this repository (`data/script-map.json`): script types measured in
+    /// Unity. VRChat's own types are not here; `vrchat-restore` layers them on top.
     pub fn bundled_scripts() -> Result<RefMap> {
-        RefMap::from_json(include_str!("../data/script-map.json"), SCRIPT_FILE_ID)
+        RefMap::from_json(
+            include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../data/script-map.json"
+            )),
+            SCRIPT_FILE_ID,
+        )
     }
 }
 
@@ -131,7 +144,7 @@ mod tests {
         assert_ne!(mine.guid.as_str(), shipped);
         assert_eq!(table.get("Mine").unwrap().guid.as_str(), G);
         // Everything else the crate ships is still there.
-        assert!(table.len() > 100);
+        assert!(table.len() > 200);
     }
 
     #[test]

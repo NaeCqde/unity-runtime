@@ -63,6 +63,10 @@ re-serialized with only the edited values replaced.
 | `unity-restore` | exports a bundle as a `.unitypackage`: prefabs, materials, textures, clips, meshes, with GUID wiring |
 | `unity-cli` | the `unity` binary |
 
+The tables `unity-restore` reads live in `data/` at the root of this repository: `shader-map.json`
+(299 entries) and `script-map.json` (35 entries). VRChat's own rows are not here; they live in
+`vrchat-rs`'s `data/`, and its `vrchat-restore` layers them on top.
+
 `unity-io` stays a pure parser. It depends neither on the texture decoder nor on code that knows a
 particular product. Knowing what a class means starts at `unity-model`.
 
