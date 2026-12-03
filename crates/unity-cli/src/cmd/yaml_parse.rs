@@ -72,8 +72,8 @@ fn to_json(path: &Path, asset: &TextAsset) -> Value {
 }
 
 /// Run `unity yaml parse`.
-pub fn run(path: &Path, json: bool) -> Result<()> {
-    let input = crate::input::Input::open(path)?;
+pub async fn run(path: &Path, json: bool) -> Result<()> {
+    let input = crate::input::Input::open_async(path).await?;
     let asset = input.asset()?;
     if json {
         return print_json(&to_json(path, asset));

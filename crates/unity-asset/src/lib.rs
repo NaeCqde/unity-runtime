@@ -46,6 +46,8 @@
 //! line that can change.
 
 mod asset;
+#[cfg(feature = "async")]
+mod asset_async;
 pub mod diff;
 mod document;
 mod fidelity;

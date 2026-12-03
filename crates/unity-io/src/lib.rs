@@ -16,8 +16,14 @@
 //! }
 //! # Ok(()) }
 //! ```
+//!
+//! With the default `async` feature every file entry point has an `_async` twin
+//! ([`Bundle::open_async`], [`Bundle::write_async`], [`Bundle::edit_path_async`]) that reads
+//! and writes without blocking the calling task; the blocking ones are kept as they were.
 
 pub mod bundle;
+#[cfg(feature = "async")]
+mod bundle_async;
 pub mod bundle_edit;
 pub mod bundle_table;
 pub mod bundle_write;

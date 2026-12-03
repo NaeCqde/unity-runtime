@@ -10,3 +10,11 @@ publish.workspace = true
 anyhow.workspace = true
 serde_json.workspace = true
 unity-io = { path = "../unity-io" }
+tokio = { workspace = true, optional = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt"] }
+
+[features]
+default = ["async"]
+async = ["dep:tokio"]

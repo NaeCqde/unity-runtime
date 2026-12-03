@@ -23,7 +23,7 @@ pub struct Args<'a> {
 }
 
 /// Run `unity retarget`.
-pub fn run(args: Args) -> Result<()> {
+pub async fn run(args: Args<'_>) -> Result<()> {
     let to = Version::parse(args.to)?;
     // The converter writes a file itself (`unity-retarget` owns the write), so there is no
     // byte stream to hand to stdout; say so instead of writing a file named `-`.
@@ -41,17 +41,19 @@ pub fn run(args: Args) -> Result<()> {
             );
         }
     }
-    let report = retarget::retarget(
+    let report = unity_retarget::retarget_async(
         args.input,
         args.output,
         &Options {
             to,
             force: args.force,
         },
-    )?;
+    )
+    .await?;
     if let Some(path) = &args.report {
         report
-            .write_markdown(path)
+            .write_markdown_async(path)
+            .await
             .with_context(|| format!("writing the report to {}", path.display()))?;
     }
     let size = std::fs::metadata(args.output).map(|m| m.len()).unwrap_or(0);

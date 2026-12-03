@@ -31,7 +31,7 @@ pub struct Args<'a> {
 }
 
 /// Run `unity diff`; the returned code is 0 when the two sides are equal, 1 when they differ.
-pub fn run(args: &Args<'_>) -> Result<i32> {
+pub async fn run(args: &Args<'_>) -> Result<i32> {
     // Two inputs, at most one of them standard input: `-` can only be read once.
     if args.a.as_os_str() == "-" && args.b.as_os_str() == "-" {
         return Err(anyhow::Error::new(
@@ -39,8 +39,8 @@ pub fn run(args: &Args<'_>) -> Result<i32> {
                 .hint("give one side a file path (or /dev/fd/N)"),
         ));
     }
-    let a = open_side(args.a)?;
-    let b = open_side(args.b)?;
+    let a = open_side(args.a).await?;
+    let b = open_side(args.b).await?;
     let alike = matches!(
         (&a, &b),
         (Input::Text { .. }, Input::Text { .. }) | (Input::Bundle { .. }, Input::Bundle { .. })
@@ -72,8 +72,8 @@ pub fn run(args: &Args<'_>) -> Result<i32> {
 ///
 /// A path that cannot be read keeps today's exit code 2 (tests assert it) and is therefore a
 /// usage failure rather than an `input` one.
-fn open_side(path: &Path) -> Result<Input> {
-    Input::open(path).map_err(|e| {
+async fn open_side(path: &Path) -> Result<Input> {
+    Input::open_async(path).await.map_err(|e| {
         anyhow::Error::new(
             crate::error::CliError::usage(format!("reading {}: {e:#}", path.display()))
                 .hint("check the path"),

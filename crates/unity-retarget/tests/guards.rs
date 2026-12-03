@@ -224,7 +224,9 @@ fn only_the_output_writers_open_a_file_for_writing() {
                     continue;
                 }
                 let allowed = (entry == "unity-retarget/src"
-                    && (name == "retarget.rs" || name == "report.rs"))
+                    && (name == "retarget.rs"
+                        || name == "report.rs"
+                        || (name == "retarget_async.rs" && cfg!(feature = "async"))))
                     || (entry == "unity-cli/src/cmd"
                         && (name == "retarget.rs" || name == "retarget_check.rs"));
                 if !allowed {

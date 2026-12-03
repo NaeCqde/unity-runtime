@@ -108,9 +108,9 @@ fn bundle_jobs(bundle: &Bundle) -> (Vec<(&SerializedFile, &ObjectEntry)>, Vec<St
 }
 
 /// Run `unity yaml`.
-pub fn run(args: &Args) -> Result<()> {
+pub async fn run(args: &Args) -> Result<()> {
     crate::output::directory_out(&args.out)?;
-    let input = Input::open(&args.bundle)?;
+    let input = Input::open_async(&args.bundle).await?;
     std::fs::create_dir_all(&args.out)
         .with_context(|| format!("creating {}", args.out.display()))?;
     let records = match &input {
@@ -144,6 +144,7 @@ pub fn run(args: &Args) -> Result<()> {
                     },
                 }
             })
+            .await
         }
         Input::Text { asset, .. } => {
             let names = names(
@@ -167,6 +168,7 @@ pub fn run(args: &Args) -> Result<()> {
                     args.check,
                 )
             })
+            .await
         }
     };
     let failures = records.iter().filter(|r| r.failed).count();

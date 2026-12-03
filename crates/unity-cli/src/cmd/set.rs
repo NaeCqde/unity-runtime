@@ -61,9 +61,9 @@ pub struct Args<'a> {
 }
 
 /// Run `unity set`.
-pub fn run(args: Args<'_>) -> Result<()> {
+pub async fn run(args: Args<'_>) -> Result<()> {
     let target = target(&args)?;
-    let input = Input::open(args.file)?;
+    let input = Input::open_async(args.file).await?;
     let class = args
         .class
         .map(|name| classes::resolve(&input, name))

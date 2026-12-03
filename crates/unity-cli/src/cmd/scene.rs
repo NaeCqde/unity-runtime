@@ -70,8 +70,8 @@ fn scene_of(input: &Input) -> Result<Scene> {
 }
 
 /// Run `unity scene`.
-pub fn run(path: &Path, json: bool) -> Result<()> {
-    let input = Input::open(path)?;
+pub async fn run(path: &Path, json: bool) -> Result<()> {
+    let input = Input::open_async(path).await?;
     let scene = scene_of(&input)?;
     let hist = scene.depth_histogram();
     if json {

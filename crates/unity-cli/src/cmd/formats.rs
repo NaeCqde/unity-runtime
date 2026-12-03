@@ -13,8 +13,8 @@ use unity_io::Reader;
 const TEXTURE2D: i32 = 28;
 
 /// Run `unity formats` (JSON only).
-pub fn run(path: &Path) -> Result<()> {
-    let input = Input::open(path)?;
+pub async fn run(path: &Path) -> Result<()> {
+    let input = Input::open_async(path).await?;
     let bundle = input.bundle()?;
     let mut hist: BTreeMap<(i64, i64, i64, i64), usize> = BTreeMap::new();
     let mut total = 0usize;

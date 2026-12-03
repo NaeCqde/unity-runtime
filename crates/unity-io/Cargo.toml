@@ -11,3 +11,11 @@ anyhow.workspace = true
 lz4_flex.workspace = true
 lzma-rust2.workspace = true
 serde_json.workspace = true
+tokio = { workspace = true, optional = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt"] }
+
+[features]
+default = ["async"]
+async = ["dep:tokio"]

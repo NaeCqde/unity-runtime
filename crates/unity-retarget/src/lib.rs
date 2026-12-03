@@ -19,6 +19,10 @@
 //!
 //! The input file is read-only here: no module in this crate opens the source bundle for
 //! writing, and [`retarget::guard`] refuses an output path that names the input.
+//!
+//! With the default `async` feature [`retarget_async`] and [`write_output_async`] run the
+//! same conversion on the blocking pool ([`Report::write_markdown_async`] writes the report
+//! the same way); the blocking entry points are kept as they were.
 
 pub mod check;
 pub mod convert;
@@ -27,7 +31,12 @@ pub mod lit;
 pub mod rebuild;
 pub mod report;
 pub mod retarget;
+#[cfg(feature = "async")]
+mod retarget_async;
 pub mod rule;
 pub mod rules;
 pub mod trees;
 pub mod version;
+
+#[cfg(feature = "async")]
+pub use retarget_async::{check_path_async, retarget_async, write_output_async};

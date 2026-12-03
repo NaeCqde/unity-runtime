@@ -34,25 +34,31 @@ pub fn all_objects(bundle: &Bundle) -> impl Iterator<Item = (&SerializedFile, &O
 }
 
 /// Map `f` over `items` on all cores, keeping the input order.
-pub fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
-    let threads = std::thread::available_parallelism()
-        .map_or(1, usize::from)
-        .min(items.len().max(1));
-    let chunk = items.len().div_ceil(threads).max(1);
-    std::thread::scope(|s| {
-        let handles: Vec<_> = items
-            .chunks(chunk)
-            .map(|part| s.spawn(|| part.iter().map(&f).collect::<Vec<R>>()))
-            .collect();
-        // A worker that panicked must not silently shrink the output (the manifest
-        // counts would be wrong), so surface the panic instead of dropping its chunk.
-        let mut out = Vec::with_capacity(items.len());
-        for handle in handles {
-            match handle.join() {
-                Ok(chunk) => out.extend(chunk),
-                Err(payload) => std::panic::resume_unwind(payload),
+///
+/// The work runs on the caller's thread with [`std::thread::scope`] — the workers borrow
+/// `items` and `f`, so it cannot move to `spawn_blocking` — and [`tokio::task::block_in_place`]
+/// tells the runtime that this thread is busy, so the other tasks keep running.
+pub async fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    tokio::task::block_in_place(|| {
+        let threads = std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(items.len().max(1));
+        let chunk = items.len().div_ceil(threads).max(1);
+        std::thread::scope(|s| {
+            let handles: Vec<_> = items
+                .chunks(chunk)
+                .map(|part| s.spawn(|| part.iter().map(&f).collect::<Vec<R>>()))
+                .collect();
+            // A worker that panicked must not silently shrink the output (the manifest
+            // counts would be wrong), so surface the panic instead of dropping its chunk.
+            let mut out = Vec::with_capacity(items.len());
+            for handle in handles {
+                match handle.join() {
+                    Ok(chunk) => out.extend(chunk),
+                    Err(payload) => std::panic::resume_unwind(payload),
+                }
             }
-        }
-        out
+            out
+        })
     })
 }

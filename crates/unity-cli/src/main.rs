@@ -26,29 +26,31 @@ mod write;
 use anyhow::Result;
 use clap::Parser;
 use cli::{Cli, Cmd};
+use std::io::Write as _;
+use std::process::ExitCode;
 use unity_asset::diff::Only;
 
-fn run(cmd: Cmd, json: bool) -> Result<()> {
+async fn run(cmd: Cmd, json: bool) -> Result<ExitCode> {
     match cmd {
-        Cmd::Info { bundles, strict } => cmd::info::run(&bundles, json, strict),
+        Cmd::Info { bundles, strict } => cmd::info::run(&bundles, json, strict).await?,
         Cmd::Ls {
             bundle,
             class,
             limit,
-        } => cmd::ls::run(&bundle, class.as_deref(), limit, json),
+        } => cmd::ls::run(&bundle, class.as_deref(), limit, json).await?,
         Cmd::Tree {
             bundle,
             class,
             index,
-        } => cmd::tree::run(&bundle, &class, index, json),
+        } => cmd::tree::run(&bundle, &class, index, json).await?,
         Cmd::Peek {
             bundle,
             class,
             path_id,
             depth,
             strict,
-        } => cmd::peek::run(&bundle, &class, path_id, depth, json, strict),
-        Cmd::Formats { bundle } => cmd::formats::run(&bundle),
+        } => cmd::peek::run(&bundle, &class, path_id, depth, json, strict).await?,
+        Cmd::Formats { bundle } => cmd::formats::run(&bundle).await?,
         Cmd::Objects {
             bundle,
             out,
@@ -56,29 +58,32 @@ fn run(cmd: Cmd, json: bool) -> Result<()> {
             max_bytes,
             max_array,
             strict,
-        } => cmd::objects::run(&cmd::objects::Args {
-            bundle,
-            out,
-            class,
-            max_bytes,
-            max_array,
-            json,
-            strict,
-        }),
+        } => {
+            cmd::objects::run(&cmd::objects::Args {
+                bundle,
+                out,
+                class,
+                max_bytes,
+                max_array,
+                json,
+                strict,
+            })
+            .await?
+        }
         Cmd::Extract {
             bundle,
             out,
             strict,
-        } => cmd::extract::run(&bundle, &out, json, strict),
+        } => cmd::extract::run(&bundle, &out, json, strict).await?,
         Cmd::Bundle { cmd } => match cmd {
-            cli::BundleCmd::Write(args) => run_bundle_write(&args, json),
+            cli::BundleCmd::Write(args) => run_bundle_write(&args, json).await?,
             cli::BundleCmd::Roundtrip(args) => {
-                cmd::bundle_write::roundtrip(&args.input, &args.compression, json)
+                cmd::bundle_write::roundtrip(&args.input, &args.compression, json).await?
             }
         },
         Cmd::Retarget { convert, action } => match action {
             Some(cli::RetargetAction::Check(args)) => {
-                cmd::retarget_check::run(&args.bundle, &args.at, json)
+                cmd::retarget_check::run(&args.bundle, &args.at, json).await?
             }
             None => {
                 let (input, output, to) = convert.parts()?;
@@ -90,15 +95,16 @@ fn run(cmd: Cmd, json: bool) -> Result<()> {
                     json,
                     report: convert.report,
                 })
+                .await?
             }
         },
-        Cmd::Scene { bundle } => cmd::scene::run(&bundle, json),
-        Cmd::Textures { bundle, out } => cmd::textures::run(&bundle, &out, json),
-        Cmd::Meshes { bundle, out, obj } => cmd::meshes::run(&bundle, &out, obj, json),
-        Cmd::Materials { bundle } => cmd::materials::run(&bundle, json),
-        Cmd::Anims { bundle } => cmd::anims::run(&bundle, json),
+        Cmd::Scene { bundle } => cmd::scene::run(&bundle, json).await?,
+        Cmd::Textures { bundle, out } => cmd::textures::run(&bundle, &out, json).await?,
+        Cmd::Meshes { bundle, out, obj } => cmd::meshes::run(&bundle, &out, obj, json).await?,
+        Cmd::Materials { bundle } => cmd::materials::run(&bundle, json).await?,
+        Cmd::Anims { bundle } => cmd::anims::run(&bundle, json).await?,
         Cmd::Yaml { write, action } => match action {
-            Some(cli::YamlAction::Parse(args)) => cmd::yaml_parse::run(&args.file, json),
+            Some(cli::YamlAction::Parse(args)) => cmd::yaml_parse::run(&args.file, json).await?,
             None => {
                 let (bundle, out) = write.parts()?;
                 cmd::yaml::run(&cmd::yaml::Args {
@@ -107,6 +113,7 @@ fn run(cmd: Cmd, json: bool) -> Result<()> {
                     check: write.check,
                     json,
                 })
+                .await?
             }
         },
         Cmd::Get {
@@ -114,13 +121,13 @@ fn run(cmd: Cmd, json: bool) -> Result<()> {
             path_id,
             class,
             field,
-        } => cmd::get::run(&file, path_id, class.as_deref(), &field, json),
+        } => cmd::get::run(&file, path_id, class.as_deref(), &field, json).await?,
         Cmd::Paths {
             file,
             path_id,
             class,
             max_depth,
-        } => cmd::paths::run(&file, path_id, class.as_deref(), max_depth, json),
+        } => cmd::paths::run(&file, path_id, class.as_deref(), max_depth, json).await?,
         Cmd::Set {
             file,
             path_id,
@@ -131,18 +138,21 @@ fn run(cmd: Cmd, json: bool) -> Result<()> {
             out,
             in_place,
             force,
-        } => cmd::set::run(cmd::set::Args {
-            file: &file,
-            path_id,
-            class: class.as_deref(),
-            field: &field,
-            value: &value,
-            kind: &kind,
-            out: out.as_deref(),
-            in_place,
-            force,
-            json,
-        }),
+        } => {
+            cmd::set::run(cmd::set::Args {
+                file: &file,
+                path_id,
+                class: class.as_deref(),
+                field: &field,
+                value: &value,
+                kind: &kind,
+                out: out.as_deref(),
+                in_place,
+                force,
+                json,
+            })
+            .await?
+        }
         Cmd::Diff {
             a,
             b,
@@ -173,17 +183,18 @@ fn run(cmd: Cmd, json: bool) -> Result<()> {
             };
             // A difference is a result, not a failure: 1 when the sides differ; a failure to
             // compare is an error with its own kind and code.
-            match cmd::diff::run(&args) {
-                Ok(code) => std::process::exit(code),
-                Err(e) => fail(json, "diff", &e),
-            }
+            return match cmd::diff::run(&args).await {
+                Ok(code) => Ok(ExitCode::from(code as u8)),
+                Err(e) => Ok(report_error(json, "diff", &e)),
+            };
         }
     }
+    Ok(ExitCode::SUCCESS)
 }
 
 /// Repack a bundle (`unity bundle write`).
-fn run_bundle_write(args: &cli::BundleWriteArgs, json: bool) -> Result<()> {
-    cmd::bundle_write::run(&args.input, &args.output, &args.compression, json)
+async fn run_bundle_write(args: &cli::BundleWriteArgs, json: bool) -> Result<()> {
+    cmd::bundle_write::run(&args.input, &args.output, &args.compression, json).await
 }
 
 /// The subcommand name the error object carries: the space-separated form the user typed
@@ -221,8 +232,8 @@ fn command_name(cmd: &Cmd) -> String {
     }
 }
 
-/// Report `err` on the streams the contract assigns and exit with its code.
-fn fail(json: bool, command: &str, err: &anyhow::Error) -> ! {
+/// Report `err` on the streams the contract assigns and return its exit code.
+fn report_error(json: bool, command: &str, err: &anyhow::Error) -> std::process::ExitCode {
     if json {
         if let Err(inner) = output::print_error_marker() {
             eprintln!("error: {inner:#}");
@@ -236,15 +247,20 @@ fn fail(json: bool, command: &str, err: &anyhow::Error) -> ! {
             eprintln!("hint: {hint}");
         }
     }
-    std::process::exit(error::exit_code(err));
+    std::process::ExitCode::from(error::exit_code(err) as u8)
 }
 
-fn main() {
+#[tokio::main]
+async fn main() -> std::process::ExitCode {
     // `unity ... | head` closes stdout early; exit quietly instead of printing a panic.
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let msg = info.to_string();
         if msg.contains("Broken pipe") {
+            // Leave through `exit` (the panic has to stop here) after flushing what the
+            // contract already wrote, so a `| head` run loses nothing.
+            let _ = std::io::stdout().flush();
+            let _ = std::io::stderr().flush();
             std::process::exit(0);
         }
         default_hook(info);
@@ -253,12 +269,13 @@ fn main() {
     if let Some(name) = cli.as_kind.as_deref() {
         match input::parse_kind(name) {
             Ok(kind) => input::force(kind),
-            Err(e) => fail(cli.json, "unity", &e),
+            Err(e) => return report_error(cli.json, "unity", &e),
         }
     }
     let json = cli.json;
     let command = command_name(&cli.cmd);
-    if let Err(e) = run(cli.cmd, json) {
-        fail(json, &command, &e);
+    match run(cli.cmd, json).await {
+        Ok(code) => code,
+        Err(e) => report_error(json, &command, &e),
     }
 }

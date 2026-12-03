@@ -4,13 +4,13 @@ use crate::output::print_json;
 use anyhow::Result;
 use std::path::Path;
 use unity_retarget::check::CheckSummary;
-use unity_retarget::retarget;
+use unity_retarget::check_path_async;
 use unity_retarget::version::Version;
 
 /// Run `unity retarget check`.
-pub fn run(bundle: &Path, at: &str, json: bool) -> Result<()> {
+pub async fn run(bundle: &Path, at: &str, json: bool) -> Result<()> {
     let at = Version::parse(at)?;
-    let summary = retarget::check_path(bundle, at)?;
+    let summary = check_path_async(bundle, at).await?;
     if json {
         print_json(&summary.to_json())?;
     } else {

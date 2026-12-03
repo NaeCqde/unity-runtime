@@ -54,16 +54,16 @@ fn one(resolver: &Resolver<'_>, o: &Object<'_>, out: &Path, usage: &Usage, scene
 }
 
 /// Run `unity textures`.
-pub fn run(path: &Path, out: &Path, json: bool) -> Result<()> {
+pub async fn run(path: &Path, out: &Path, json: bool) -> Result<()> {
     crate::output::directory_out(out)?;
-    let input = Input::open(path)?;
+    let input = Input::open_async(path).await?;
     let bundle = input.bundle()?;
     let resolver = Resolver::new(bundle);
     let scene = Scene::build(&resolver)?;
     let usage = Usage::build(&resolver, &scene)?;
     std::fs::create_dir_all(out).with_context(|| format!("creating {}", out.display()))?;
     let objects = resolver.of_class(ids::TEXTURE_2D);
-    let entries = super::par_map(&objects, |o| one(&resolver, o, out, &usage, &scene));
+    let entries = super::par_map(&objects, |o| one(&resolver, o, out, &usage, &scene)).await;
     let written = entries.iter().filter(|e| e["file"].is_string()).count();
     let doc = json!({
         "textureCount": entries.len(),

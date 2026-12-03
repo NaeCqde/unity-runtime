@@ -9,8 +9,8 @@ use std::path::Path;
 use unity_io::Val;
 
 /// Run `unity ls`.
-pub fn run(path: &Path, class: Option<&str>, limit: Option<usize>, json: bool) -> Result<()> {
-    let input = Input::open(path)?;
+pub async fn run(path: &Path, class: Option<&str>, limit: Option<usize>, json: bool) -> Result<()> {
+    let input = Input::open_async(path).await?;
     let wanted = class.map(|c| classes::resolve(&input, c)).transpose()?;
     let mut rows: Vec<Value> = Vec::new();
     match &input {

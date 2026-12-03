@@ -10,7 +10,7 @@ use unity_io::json::{to_json_depth, JsonOpts};
 use unity_io::Val;
 
 /// Run `unity peek`.
-pub fn run(
+pub async fn run(
     path: &Path,
     class: &str,
     path_id: Option<i64>,
@@ -18,7 +18,7 @@ pub fn run(
     json: bool,
     strict: bool,
 ) -> Result<()> {
-    let input = Input::open(path)?;
+    let input = Input::open_async(path).await?;
     let id = classes::resolve(&input, class)?;
     let opts = JsonOpts {
         max_array: 64,

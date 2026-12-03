@@ -11,14 +11,14 @@ use std::path::Path;
 use unity_asset::{lookup, FieldPath, Kind};
 
 /// Run `unity get`.
-pub fn run(
+pub async fn run(
     file: &Path,
     path_id: Option<i64>,
     class: Option<&str>,
     field: &str,
     json: bool,
 ) -> Result<()> {
-    let input = Input::open(file)?;
+    let input = Input::open_async(file).await?;
     let asset = input.asset()?;
     let class = class
         .map(|name| classes::resolve(&input, name))

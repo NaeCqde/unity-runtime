@@ -66,8 +66,8 @@ fn clip_json(
 }
 
 /// Run `unity anims`.
-pub fn run(path: &Path, json: bool) -> Result<()> {
-    let input = Input::open(path)?;
+pub async fn run(path: &Path, json: bool) -> Result<()> {
+    let input = Input::open_async(path).await?;
     let bundle = input.bundle()?;
     let resolver = Resolver::new(bundle);
     let scene = Scene::build(&resolver)?;

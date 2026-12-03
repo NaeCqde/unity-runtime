@@ -23,8 +23,8 @@ use unity_model::Resolver;
 const MATERIAL: i32 = 21;
 
 /// Run `unity materials`.
-pub fn run(path: &Path, json: bool) -> Result<()> {
-    let input = Input::open(path)?;
+pub async fn run(path: &Path, json: bool) -> Result<()> {
+    let input = Input::open_async(path).await?;
     let entries = match &input {
         Input::Bundle { .. } => bundle_entries(&input)?,
         Input::Text { asset, .. } => asset

@@ -87,16 +87,16 @@ fn one(
 }
 
 /// Run `unity meshes`.
-pub fn run(path: &Path, out: &Path, obj: bool, json: bool) -> Result<()> {
+pub async fn run(path: &Path, out: &Path, obj: bool, json: bool) -> Result<()> {
     crate::output::directory_out(out)?;
-    let input = Input::open(path)?;
+    let input = Input::open_async(path).await?;
     let bundle = input.bundle()?;
     let resolver = Resolver::new(bundle);
     let scene = Scene::build(&resolver)?;
     let usage = Usage::build(&resolver, &scene)?;
     std::fs::create_dir_all(out).with_context(|| format!("creating {}", out.display()))?;
     let objects = resolver.of_class(ids::MESH);
-    let entries = super::par_map(&objects, |o| one(&resolver, o, out, obj, &usage, &scene));
+    let entries = super::par_map(&objects, |o| one(&resolver, o, out, obj, &usage, &scene)).await;
     let failed = entries.iter().filter(|e| e.get("error").is_some()).count();
     let doc = json!({
         "meshCount": entries.len(),

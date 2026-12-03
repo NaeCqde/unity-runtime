@@ -9,3 +9,11 @@ publish.workspace = true
 [dependencies]
 anyhow.workspace = true
 flate2.workspace = true
+tokio = { workspace = true, optional = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt"] }
+
+[features]
+default = ["async"]
+async = ["dep:tokio"]

@@ -8,10 +8,10 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// Run `unity info` over several bundles.
-pub fn run(paths: &[PathBuf], json: bool, strict: bool) -> Result<()> {
+pub async fn run(paths: &[PathBuf], json: bool, strict: bool) -> Result<()> {
     let mut docs = Vec::new();
     for p in paths {
-        let doc = describe(p, strict)?;
+        let doc = describe(p, strict).await?;
         if !json {
             print_human(&doc);
         }
@@ -30,8 +30,8 @@ pub fn run(paths: &[PathBuf], json: bool, strict: bool) -> Result<()> {
     Ok(())
 }
 
-fn describe(path: &Path, strict: bool) -> Result<Value> {
-    let input = Input::open(path)?;
+async fn describe(path: &Path, strict: bool) -> Result<Value> {
+    let input = Input::open_async(path).await?;
     match &input {
         Input::Bundle { .. } => bundle_doc(path, &input, strict),
         Input::Text { asset, .. } => Ok(text_doc(path, asset, input.size(), strict)),

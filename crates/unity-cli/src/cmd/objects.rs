@@ -56,9 +56,9 @@ struct ClassResult {
 }
 
 /// Run `unity objects`.
-pub fn run(args: &Args) -> Result<()> {
+pub async fn run(args: &Args) -> Result<()> {
     crate::output::directory_out(&args.out)?;
-    let input = Input::open(&args.bundle)?;
+    let input = Input::open_async(&args.bundle).await?;
     let wanted = args
         .class
         .as_deref()
@@ -81,7 +81,7 @@ pub fn run(args: &Args) -> Result<()> {
                 }
             }
             let groups: Vec<Group<'_>> = by_class.into_iter().rev().collect();
-            process_all(groups, &args.out, &opts)?
+            process_all(groups, &args.out, &opts).await?
         }
         Input::Text { asset, .. } => {
             let file = input.file_name();
@@ -132,26 +132,36 @@ pub fn run(args: &Args) -> Result<()> {
     Ok(())
 }
 
-fn process_all(groups: Vec<Group<'_>>, out: &Path, opts: &JsonOpts) -> Result<Vec<ClassResult>> {
-    let threads = std::thread::available_parallelism()
-        .map_or(1, |n| n.get())
-        .min(groups.len().max(1));
-    let queue = Mutex::new(groups);
-    let done: Mutex<Vec<(i32, Result<ClassResult>)>> = Mutex::new(Vec::new());
-    let worker = || loop {
-        let next = queue.lock().unwrap_or_else(|e| e.into_inner()).pop();
-        let Some((id, objs)) = next else { break };
-        let r = write_class(id, &objs, out, opts);
-        done.lock().unwrap_or_else(|e| e.into_inner()).push((id, r));
-    };
-    std::thread::scope(|s| {
-        for _ in 0..threads {
-            s.spawn(worker);
-        }
-    });
-    let mut all = done.into_inner().unwrap_or_else(|e| e.into_inner());
-    all.sort_by_key(|(id, _)| *id);
-    all.into_iter().map(|(_, r)| r).collect()
+/// Write each class directory, `f` letters apart, and return the results in class order.
+///
+/// The workers borrow `groups` and `opts`, so the scope stays on this thread and
+/// [`tokio::task::block_in_place`] marks the thread busy for the runtime.
+async fn process_all(
+    groups: Vec<Group<'_>>,
+    out: &Path,
+    opts: &JsonOpts,
+) -> Result<Vec<ClassResult>> {
+    tokio::task::block_in_place(|| {
+        let threads = std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .min(groups.len().max(1));
+        let queue = Mutex::new(groups);
+        let done: Mutex<Vec<(i32, Result<ClassResult>)>> = Mutex::new(Vec::new());
+        let worker = || loop {
+            let next = queue.lock().unwrap_or_else(|e| e.into_inner()).pop();
+            let Some((id, objs)) = next else { break };
+            let r = write_class(id, &objs, out, opts);
+            done.lock().unwrap_or_else(|e| e.into_inner()).push((id, r));
+        };
+        std::thread::scope(|s| {
+            for _ in 0..threads {
+                s.spawn(worker);
+            }
+        });
+        let mut all = done.into_inner().unwrap_or_else(|e| e.into_inner());
+        all.sort_by_key(|(id, _)| *id);
+        all.into_iter().map(|(_, r)| r).collect()
+    })
 }
 
 fn dir_name(id: i32, class: &str) -> String {

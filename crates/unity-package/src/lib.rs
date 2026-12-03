@@ -29,11 +29,17 @@
 //! let back = Package::from_bytes(&p.to_bytes().unwrap()).unwrap();
 //! assert_eq!(back.get(&guid), p.get(&guid));
 //! ```
+//!
+//! With the default `async` feature the file entry points have `_async` twins
+//! ([`Package::read_async`], [`Package::from_dir_async`], [`Package::write_async`],
+//! [`Package::unpack_async`]); the blocking ones are kept as they were.
 
 mod guid;
 mod merge;
 mod meta;
 mod package;
+#[cfg(feature = "async")]
+mod package_async;
 mod read;
 mod tar;
 mod validate;

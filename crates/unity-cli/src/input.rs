@@ -107,8 +107,23 @@ impl Input {
     /// The path is opened and read to EOF once, into memory: a named pipe, `/dev/fd/N`,
     /// `/dev/stdin` and `-` (standard input) are read the same way as a regular file, and
     /// nothing is ever stat-ed for a size, seek-ed or mmap-ed.
-    pub fn open(path: &Path) -> Result<Input> {
-        let bytes = read_all(path)?;
+    ///
+    /// The read runs on the runtime ([`tokio::fs::read`]) and the parse on the blocking pool;
+    /// standard input (`-`) stays a synchronous read — the program owns it, see [`read_all`].
+    pub async fn open_async(path: &Path) -> Result<Input> {
+        let bytes = read_all_async(path).await?;
+        let at = path.to_path_buf();
+        let parsed = tokio::task::spawn_blocking(move || Input::from_bytes(&at, bytes));
+        match parsed.await {
+            Ok(result) => result,
+            Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+            Err(e) => Err(anyhow::anyhow!("the parsing task was cancelled: {e}")),
+        }
+    }
+
+    /// Decide what `bytes` are (the reader `--as` forces, the extension, the content), parse
+    /// them, and remember `path` and the length that was read.
+    fn from_bytes(path: &Path, bytes: Vec<u8>) -> Result<Input> {
         let size = bytes.len() as u64;
         let kind = FORCED
             .get()
@@ -250,9 +265,22 @@ fn display(path: &Path) -> String {
     }
 }
 
-/// Read `path` to EOF (standard input for `-`), exactly as [`Input::open`] does.
-pub fn bytes(path: &Path) -> Result<Vec<u8>> {
-    read_all(path)
+/// Read `path` to EOF (standard input for `-`), exactly as [`Input::open_async`] does.
+pub async fn bytes_async(path: &Path) -> Result<Vec<u8>> {
+    read_all_async(path).await
+}
+
+/// Read `path` to EOF without blocking the runtime: standard input (`-`) is still read
+/// synchronously — the program owns it, and a pipe to it is not a file the runtime can await.
+async fn read_all_async(path: &Path) -> Result<Vec<u8>> {
+    if path.as_os_str() == "-" {
+        return read_all(path);
+    }
+    let read = tokio::fs::read(path).await.map_err(|e| {
+        CliError::input(format!("reading {}: {e}", display(path)))
+            .hint("the path must name a file, a FIFO, /dev/fd/N, /dev/stdin or `-`")
+    })?;
+    Ok(read)
 }
 
 /// Read `path` to EOF: standard input for `-`, the file otherwise, without any seek.

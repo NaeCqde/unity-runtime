@@ -17,9 +17,9 @@ fn safe_relative(node_path: &str) -> PathBuf {
 }
 
 /// Run `unity extract`.
-pub fn run(path: &Path, out: &Path, json: bool, strict: bool) -> Result<()> {
+pub async fn run(path: &Path, out: &Path, json: bool, strict: bool) -> Result<()> {
     crate::output::directory_out(out)?;
-    let input = Input::open(path)?;
+    let input = Input::open_async(path).await?;
     let bundle = input.bundle()?;
     std::fs::create_dir_all(out).with_context(|| format!("creating {}", out.display()))?;
     let mut entries = Vec::new();

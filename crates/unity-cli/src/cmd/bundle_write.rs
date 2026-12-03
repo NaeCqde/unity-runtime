@@ -28,6 +28,14 @@ fn compression_name(c: Compression) -> &'static str {
     }
 }
 
+/// Repack `bundle` on this thread, telling the runtime it is busy.
+///
+/// [`Bundle::to_bytes`] compresses blocks on its own threads, so it cannot move to
+/// `spawn_blocking`; [`tokio::task::block_in_place`] lets the other tasks keep running.
+fn repack(bundle: &Bundle, options: &WriteOptions) -> Result<Vec<u8>> {
+    tokio::task::block_in_place(|| bundle.to_bytes(options))
+}
+
 /// Fresh options: every block is recompressed with `compression`.
 fn options(compression: Compression) -> WriteOptions {
     WriteOptions {
@@ -66,14 +74,14 @@ fn block_summary(bundle: &Bundle) -> Value {
 }
 
 /// Run `unity bundle write`.
-pub fn run(input: &Path, output: &Path, compression: &str, json: bool) -> Result<()> {
+pub async fn run(input: &Path, output: &Path, compression: &str, json: bool) -> Result<()> {
     let compression = parse_compression(compression)?;
     let destination = write::destination(output, json)?;
     // Read once into memory: `-` (stdin) and pipes have no length to stat and no offset to
     // return to, and the input hash must cover exactly the bytes that were parsed.
-    let raw = crate::input::bytes(input)?;
+    let raw = crate::input::bytes_async(input).await?;
     let bundle = Bundle::from_vec(raw.clone())?;
-    let bytes = bundle.to_bytes(&options(compression))?;
+    let bytes = repack(&bundle, &options(compression))?;
     let report = write::write_bytes(&destination, &bytes, None)?;
     let in_len = raw.len() as u64;
     let (in_sha, out_sha) = (sha256_hex(&raw), sha256_hex(&bytes));
@@ -115,14 +123,14 @@ pub fn run(input: &Path, output: &Path, compression: &str, json: bool) -> Result
 }
 
 /// Run `unity bundle roundtrip`: read, write, read again, compare nodes and objects.
-pub fn roundtrip(input: &Path, compression: &str, json: bool) -> Result<()> {
+pub async fn roundtrip(input: &Path, compression: &str, json: bool) -> Result<()> {
     let compression = parse_compression(compression)?;
-    let raw = crate::input::bytes(input)?;
+    let raw = crate::input::bytes_async(input).await?;
     let bundle = Bundle::from_vec(raw.clone())?;
-    let identical_file = bundle.to_bytes(&WriteOptions::like(&bundle))? == raw;
-    let bytes = bundle.to_bytes(&options(compression))?;
+    let identical_file = repack(&bundle, &WriteOptions::like(&bundle))? == raw;
+    let bytes = repack(&bundle, &options(compression))?;
     let again = Bundle::from_bytes(&bytes)?;
-    let same_twice = again.to_bytes(&options(compression))? == bytes;
+    let same_twice = repack(&again, &options(compression))? == bytes;
     let mut nodes = Vec::new();
     for (a, b) in bundle.nodes().iter().zip(again.nodes()) {
         let (x, y) = (bundle.node_bytes(a), again.node_bytes(b));

@@ -9,8 +9,8 @@ use std::path::Path;
 use unity_io::TypeTree;
 
 /// Run `unity tree`.
-pub fn run(path: &Path, class: &str, index: usize, json: bool) -> Result<()> {
-    let input = Input::open(path)?;
+pub async fn run(path: &Path, class: &str, index: usize, json: bool) -> Result<()> {
+    let input = Input::open_async(path).await?;
     let bundle = input.bundle()?;
     let id = classes::resolve(&input, class)?;
     let variants: Vec<&TypeTree> = bundle
