@@ -150,8 +150,8 @@ bundle.write("out.bundle", &unity_io::WriteOptions::like(&bundle))?;
   comes out byte-identical).
 - LZMA blocks come from `lzma-rust2` (`src/lzma.rs`), not `lzma-rs`: preset 6 (0..9, `LzmaSettings`)
   and the dictionary inherited from the replaced block's property bytes, hence output within a
-  fraction of a percent of Unity's own encoder (see the sizes below). `the uploader` packs at
-  preset 2; `LzmaSettings::new(2, dict)` reproduces it.
+  fraction of a percent of Unity's own encoder (see the sizes below). Preset 2 is the faster
+  trade-off; `LzmaSettings::new(2, dict)` reproduces it.
 - `Bundle::rename_node(old, new)` / `rename_nodes(&[(old, new)])` rewrite directory paths (the
   uploader's CAB-name patch); node payloads and offsets stay as they were.
 - With `reuse_blocks` (default) a block whose boundaries, compression type and decoded content are
@@ -173,10 +173,11 @@ bundle.write("out.bundle", &unity_io::WriteOptions::like(&bundle))?;
 - A written bundle: LZ4 (default) or LZMA blocks of `block_size` bytes; a block that does not shrink
   under LZ4 is stored with type none; flags keep the `0x40` bit and the `0x200` padding rule.
 - **The block table is always written compressed.** Every bundle measured keeps the low bits `0x3`
-  whatever its blocks use, and `the bundle notes we measured` records the experiment
-  "`block_info` uncompressed (type 0) -> VRChat scan failed" next to "LZ4 -> passed". So the writer
-  keeps the source's table flavour (or `info_compression`, or LZ4HC-labelled LZ4) and copies the
-  compressed bytes when the table did not change; it never falls back to flag bits 0, and a table
+  whatever its blocks use, and passing a bundle made by VRChat's uploader through VRChat's own
+  scan records the experiment "`block_info` uncompressed (type 0) -> VRChat scan failed" next to
+  "LZ4 -> passed". So the writer keeps the source's table flavour (or `info_compression`, or
+  LZ4HC-labelled LZ4) and copies the compressed bytes when the table did not change; it never
+  falls back to flag bits 0, and a table
   that would *grow* under compression is an error rather than a stored one. `Compression::None` for
   the table is only reachable by asking for it explicitly (`info_compression: Some(None)`).
 
@@ -225,7 +226,7 @@ dictionary and property byte `0x16`; `lzma-rust2` 0.13 with preset 6 and the sou
 | `crates/unity-retarget/tests/data/uncompressed/2022.bundle` | 372,032 | 371,872 (stored) | 135,723 (0.36x) | 47,004 (0.13x) |
 | `crates/unity-retarget/tests/data/uncompressed/2019.bundle` | 369,127 | 368,976 (stored) | 132,842 (0.36x) | 47,269 (0.13x) |
 
-Preset 2 (what `the uploader` ships) gives 53,275 B for `lzma/2022.bundle` (1.15x Unity) in 6 ms
+Preset 2 (the fast trade-off) gives 53,275 B for `lzma/2022.bundle` (1.15x Unity) in 6 ms
 instead of 47,381 B in 75 ms; preset 9 measures the same as 6. The block table shrinks in every case
 (Unity's own tables: 173 -> 103 B, 153 -> 89 B, 153 -> 87 B, 153 -> 86 B, 219 -> 110..112 B for the
 avatar bundles; this writer reaches 153 -> 93 B with `lz4_flex`).

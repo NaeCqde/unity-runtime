@@ -177,7 +177,7 @@ impl Bundle {
     /// The 16-byte hash of the decompressed data stream that the block table carries.
     ///
     /// Unity 2022 writes zeros in the bundles measured here; [`crate::WriteOptions`] can
-    /// copy a source's value back (the uploader keeps it, `the uploader` does the same).
+    /// copy a source's value back (the uploader keeps it, and so does the writer here).
     pub fn stream_hash(&self) -> Option<[u8; 16]> {
         self.source.info_raw.get(..16)?.try_into().ok()
     }

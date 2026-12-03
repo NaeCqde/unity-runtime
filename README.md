@@ -126,7 +126,7 @@ bundle.write("out.bundle", &unity_io::WriteOptions::like(&bundle))?;
 - `TypeTree::write_root` はリーダの完全な逆写像: すべてのプリミティブ、アラインされた `string`、`vector`、バイトブロブ、`TypelessData`、PPtr、`OffsetPtr`、`kAlignBytes` パディング、構造体の配列。整数は範囲チェックされ、誤った `Val` の種別はエラーになる（パニックしない）。
 - 外科的な編集には `Object::read_val`、`ObjectMut::{read_val, set_val, replace_bytes}`（`Bundle::file_mut(i)`、`SerializedFile::object_mut(path_id)`）を使う。`Change::Bytes` は生ボディ用の逃げ道である。
 - `Bundle::to_bytes(&WriteOptions)`、`Bundle::write(path, &options)`、`Bundle::edit`、`Bundle::edit_path`（一時ファイル経由で書き込み、リネームする）、`Bundle::to_bytes_report`（同じバイト列に加えて、選択された内容を表す [`WriteReport`]。`WriteReport::to_json` で JSON 出力できる）。`WriteOptions { compression: None|Lz4|Lz4Hc|Lzma, block_size (デフォルト 128 KiB、0 = 1 ブロック), preserve_node_order, reuse_blocks, info_flag_bits, info_compression, lzma: LzmaSettings, inherit_lzma_dict, stream_hash }`。`WriteOptions::like(&bundle)` は圧縮、ブロックレイアウト、ブロックテーブルのストリームハッシュ、LZMA 辞書をソースからコピーする（したがって未変更のバンドルはバイト単位で同一に出力される）。
-- LZMA ブロックは `lzma-rs` ではなく `lzma-rust2`（`src/lzma.rs`）による: プリセット 6（0..9、`LzmaSettings`）と、置き換えたブロックのプロパティバイトから継承した辞書を使うため、出力は Unity 自身のエンコーダに対して 1 % の何分の一かの差に収まる（下記のサイズを参照）。`the uploader` はプリセット 2 でパックしており、`LzmaSettings::new(2, dict)` がそれを再現する。
+- LZMA ブロックは `lzma-rs` ではなく `lzma-rust2`（`src/lzma.rs`）による: プリセット 6（0..9、`LzmaSettings`）と、置き換えたブロックのプロパティバイトから継承した辞書を使うため、出力は Unity 自身のエンコーダに対して 1 % の何分の一かの差に収まる（下記のサイズを参照）。プリセット 2 は高速側の妥協点であり、`LzmaSettings::new(2, dict)` がそれを再現する。
 - `Bundle::rename_node(old, new)` / `rename_nodes(&[(old, new)])` はディレクトリパスを書き換える（アップローダの CAB 名パッチ）。ノードのペイロードとオフセットはそのままである。
 - `reuse_blocks`（デフォルト）では、境界・圧縮種別・デコード後の内容が変わっていないブロックは格納されたままコピーされ、未変更のブロックテーブルも同様である。`reuse_blocks: false` はすべてを再圧縮する。
 
@@ -136,7 +136,7 @@ bundle.write("out.bundle", &unity_io::WriteOptions::like(&bundle))?;
 - Unity は各サンプルを、ストリーム全体を保持する**1 個の LZMA ブロック**（ブロックフラグ `0x41`）として書いていた（sample_b 65,269,451 B -> 12,653,270 B、sample_a 314,620,204 B -> 98,406,199 B）。
 - SerializedFile（version 22）の内部では、オブジェクトは 8 の倍数から始まり（offset % 16 は 0 か 8）、オブジェクトの後のギャップは 0、1、4、5 バイトのゼロパディングである。各オブジェクトの `byte_size` は型ツリー上のサイズと厳密に一致する。
 - 書き出されたバンドル: `block_size` バイトの LZ4（デフォルト）または LZMA ブロック。LZ4 で縮まないブロックは type none で格納される。フラグは `0x40` ビットと `0x200` のパディング規則を保つ。
-- **ブロックテーブルは常に圧縮して書き出される。** 計測したすべてのバンドルは、ブロックが何を使っていても下位ビット `0x3` を保っており、`the bundle notes we measured` には実験「`block_info` 非圧縮（type 0）-> VRChat のスキャンに失敗」が「LZ4 -> 通過」の隣に記録されている。そのためライタはソースのテーブル種別（または `info_compression`、または LZ4HC ラベルの LZ4）を維持し、テーブルが変わっていなければ圧縮済みバイト列をコピーする。フラグビット 0 にフォールバックすることは決してなく、圧縮すると*大きくなる*テーブルは格納するのではなくエラーとする。テーブルに対する `Compression::None` は明示的に要求した場合（`info_compression: Some(None)`）にのみ到達できる。
+- **ブロックテーブルは常に圧縮して書き出される。** 計測したすべてのバンドルは、ブロックが何を使っていても下位ビット `0x3` を保っており、VRChat のアップローダが作ったバンドルを VRChat に通した結果（実測ノート）では、実験「`block_info` 非圧縮（type 0）-> VRChat のスキャンに失敗」が「LZ4 -> 通過」の隣に記録されている。そのためライタはソースのテーブル種別（または `info_compression`、または LZ4HC ラベルの LZ4）を維持し、テーブルが変わっていなければ圧縮済みバイト列をコピーする。フラグビット 0 にフォールバックすることは決してなく、圧縮すると*大きくなる*テーブルは格納するのではなくエラーとする。テーブルに対する `Compression::None` は明示的に要求した場合（`info_compression: Some(None)`）にのみ到達できる。
 
 ### 実サンプルでの結果（`cargo test --release`、`unity bundle roundtrip`）
 
@@ -170,7 +170,7 @@ bundle.write("out.bundle", &unity_io::WriteOptions::like(&bundle))?;
 | `crates/unity-retarget/tests/data/uncompressed/2022.bundle` | 372,032 | 371,872 (格納) | 135,723 (0.36x) | 47,004 (0.13x) |
 | `crates/unity-retarget/tests/data/uncompressed/2019.bundle` | 369,127 | 368,976 (格納) | 132,842 (0.36x) | 47,269 (0.13x) |
 
-プリセット 2（`the uploader` が採用しているもの）は `lzma/2022.bundle` に対して 47,381 B を 75 ms かける代わりに 53,275 B（Unity の 1.15x）を 6 ms で得る。プリセット 9 は 6 と同じ計測値になる。ブロックテーブルはどの場合も小さくなる（Unity 自身のテーブルはアバター用バンドルで 173 -> 103 B、153 -> 89 B、153 -> 87 B、153 -> 86 B、219 -> 110..112 B。このライタは `lz4_flex` で 153 -> 93 B に達する）。
+プリセット 2（高速側の妥協点）は `lzma/2022.bundle` に対して 47,381 B を 75 ms かける代わりに 53,275 B（Unity の 1.15x）を 6 ms で得る。プリセット 9 は 6 と同じ計測値になる。ブロックテーブルはどの場合も小さくなる（Unity 自身のテーブルはアバター用バンドルで 173 -> 103 B、153 -> 89 B、153 -> 87 B、153 -> 86 B、219 -> 110..112 B。このライタは `lz4_flex` で 153 -> 93 B に達する）。
 ## CLI: `unity`
 
 **入力はパスが指し示すものそのものである。** すべてのコマンドは1つのパス（`info` では複数）を取り、拡張子から判断する:

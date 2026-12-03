@@ -5,7 +5,7 @@ name: release
 # makes the release of that tag. A push to main updates the rolling release `latest` (its tag moves to the pushed commit).
 # `ci.yml` tests and builds the four platforms (the Linux arm64 one too); this workflow is the only one that publishes.
 #
-# The certificate is the one the CI signs with (`MACOS_SIGN_P12` / `MACOS_SIGN_P12_PASSWORD`, in the environment
+# The certificate is the owner's fixed self-signed one, the same one the sibling private repositories sign with (`MACOS_SIGN_P12` / `MACOS_SIGN_P12_PASSWORD`, in the environment
 # `signing`). Its identity is fixed, so macOS keeps the permissions it gave a program across updates: the identifier is
 # `quest.nae.<program>`. Windows and Linux are not signed.
 on:

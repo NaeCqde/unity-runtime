@@ -158,7 +158,7 @@ pub fn decompress_blocks(jobs: &[BlockJob<'_>]) -> Result<Vec<u8>> {
 /// Compress `src` into one storage block of the given type, with the default LZMA settings.
 ///
 /// LZ4 uses `lz4_flex`'s block encoder; the `Lz4Hc` label only changes the flag bits, not the
-/// bytes. LZMA uses `lzma-rust2` (the encoder `the uploader` proved against VRChat); its
+/// bytes. LZMA uses `lzma-rust2` (the encoder we verified against VRChat's uploader); its
 /// output is the five property bytes followed by the raw stream, without the `.lzma` size.
 pub fn compress(src: &[u8], mode: Compression) -> Result<Vec<u8>> {
     compress_with(src, mode, LzmaSettings::default())

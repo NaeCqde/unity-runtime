@@ -3,7 +3,7 @@
 //!
 //! The uncompressed size is not in the stream (it comes from the block table), and Unity's
 //! encoder writes no end marker, so neither do we. Both directions use `lzma-rust2`; the
-//! same encoder and property layout is what `the uploader` ships against VRChat.
+//! same encoder and property layout is what VRChat's uploader accepts.
 
 use anyhow::{anyhow, bail, Result};
 use lzma_rust2::{LzmaOptions, LzmaReader, LzmaWriter, DICT_SIZE_MIN};
@@ -16,13 +16,13 @@ pub const PROPS_LEN: usize = 5;
 ///
 /// `6` puts the output within a few percent of the size Unity's own encoder reaches on the
 /// fixture bundles (47381 B against Unity's 46168 B for `lzma/2022.bundle`), for ~75 ms per
-/// 372 KiB of stream. `the uploader` packs with `2` (11% larger, ~12x faster), which is
-/// what a caller reproducing it sets through [`LzmaSettings::new`].
+/// 372 KiB of stream. Preset `2` is 11% larger but ~12x faster (measured against VRChat's
+/// uploader), which a caller wanting that trade-off sets through [`LzmaSettings::new`].
 pub const DEFAULT_PRESET: u32 = 6;
 
 /// The dictionary size used when the source bundle cannot tell better. Unity's own encoder
-/// writes `0x80000` (512 KiB) for the avatar bundles measured here; the uploader's
-/// encoder defaults to 2 MiB.
+/// writes `0x80000` (512 KiB) for the avatar bundles measured here; the default used here is
+/// 2 MiB.
 pub const DEFAULT_DICT_SIZE: u32 = 2 << 20;
 
 /// How a block is encoded: the preset and the dictionary size.

@@ -12,9 +12,9 @@
 //! | `uncompressed/{2019,2022}.bundle` | 153 -> 87/86 B | 3 |
 //! | the 12-98 MB avatar bundles (`/tmp/sm4task`) | 219 -> 111/112 B | 3 |
 //!
-//! `the bundle notes we measured` records what VRChat's scan makes of that: "block_info
-//! uncompressed (type 0) -> failed", "LZ4 -> passed", so the writer keeps the source's
-//! table flavour and never falls back to flag bits 0 by itself.
+//! Passing a bundle made by VRChat's uploader through VRChat's own scan records what that
+//! means (measured notes): "block_info uncompressed (type 0) -> failed", "LZ4 -> passed", so
+//! the writer keeps the source's table flavour and never falls back to flag bits 0 by itself.
 
 use crate::bundle::{BlockInfo, Bundle, BundleNode};
 use crate::compression::{compress_with, Compression};
