@@ -141,7 +141,8 @@ jobs:
                     # the identifier is fixed per program, so the permissions stay with the program across builds
                     codesign --force --keychain "$keychain" --sign "$id" --identifier "quest.nae.${b%%-macOS*}" "signed/$b"
                     codesign -v "signed/$b"
-                    codesign -dv "signed/$b" 2>&1 | sed -n 's/^Authority=/Authority=/p'
+                    # the self-signed certificate prints its authority only at the third level of verbosity
+                    codesign -dvvv "signed/$b" 2>&1 | grep '^Authority='
                     (cd signed && shasum -a 256 "$b" > "$b.sha256")
                     n=$((n + 1))
                   done
