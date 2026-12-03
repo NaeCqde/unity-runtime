@@ -2,7 +2,8 @@
 
 use super::{External, ObjectEntry, SerializedFile};
 use crate::reader::Reader;
-use crate::stype::parse_type;
+use crate::stype::{parse_type, read_tree_blob, SharedSubtree};
+use crate::version;
 use anyhow::{bail, Context, Result};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -83,6 +84,17 @@ pub(super) fn parse_header(node_name: &str, bytes: &[u8]) -> Result<SerializedFi
             ref_types.push(parse_type(&mut r, version, enable_type_tree, true)?);
         }
     }
+    let mut shared_subtrees = Vec::new();
+    if version >= version::SHARED_SUBTREES {
+        // Unity 6: the shared-subtree table sits between the reference types and
+        // `userInformation`; each entry is `Hash128` + `u32` size + payload.
+        // Source: UnityPy `SerializedFile.__init__` (see `crate::version`).
+        let n = r.count()?;
+        for _ in 0..n {
+            let (hash, bytes) = read_tree_blob(&mut r)?;
+            shared_subtrees.push(SharedSubtree { hash, bytes });
+        }
+    }
     let user_information = r.cstr().unwrap_or_default();
     let extents = objects
         .iter()
@@ -108,6 +120,7 @@ pub(super) fn parse_header(node_name: &str, bytes: &[u8]) -> Result<SerializedFi
         objects,
         externals,
         ref_types,
+        shared_subtrees,
         scripts,
         user_information,
         data: Arc::new(Vec::new()),

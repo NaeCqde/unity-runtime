@@ -165,6 +165,11 @@ impl<'a> Reader<'a> {
         Ok(i64::from_be_bytes(self.array::<8>()?))
     }
 
+    /// A big-endian `u64`.
+    pub fn be_u64(&mut self) -> Result<u64> {
+        Ok(u64::from_be_bytes(self.array::<8>()?))
+    }
+
     /// A NUL-terminated string (lossy UTF-8), without alignment.
     pub fn cstr(&mut self) -> Result<String> {
         let rest = &self.d[self.p.min(self.d.len())..];

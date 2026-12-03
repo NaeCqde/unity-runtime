@@ -2,7 +2,7 @@
 
 use crate::class_ids;
 use crate::reader::Reader;
-use crate::stype::SerializedType;
+use crate::stype::{SerializedType, SharedSubtree};
 use crate::typetree::TypeTree;
 use crate::value::Val;
 use anyhow::{Context, Result};
@@ -89,6 +89,8 @@ pub struct SerializedFile {
     objects: Vec<ObjectEntry>,
     externals: Vec<External>,
     ref_types: Vec<SerializedType>,
+    /// The shared-subtree table of a version-26+ file (empty otherwise).
+    shared_subtrees: Vec<SharedSubtree>,
     scripts: Vec<(i32, i64)>,
     user_information: String,
     data: Arc<Vec<u8>>,
@@ -157,6 +159,11 @@ impl SerializedFile {
     /// The type table.
     pub fn types(&self) -> &[SerializedType] {
         &self.types
+    }
+
+    /// The shared-subtree table (SerializedFile version 26+; empty for older files).
+    pub fn shared_subtrees(&self) -> &[SharedSubtree] {
+        &self.shared_subtrees
     }
 
     /// The object table.

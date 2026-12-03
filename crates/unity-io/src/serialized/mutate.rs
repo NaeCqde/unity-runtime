@@ -5,10 +5,11 @@
 use super::SerializedFile;
 use crate::reader::Reader;
 use crate::typetree::TypeTree;
+use crate::version;
 use anyhow::{bail, Result};
 
 /// SerializedFile versions the writer lays out (header of 20 or 48 bytes, no blob magic).
-const WRITABLE_VERSIONS: std::ops::RangeInclusive<i32> = 17..=22;
+const WRITABLE_VERSIONS: std::ops::RangeInclusive<i32> = 17..=version::SHARED_SUBTREES;
 
 impl SerializedFile {
     /// Change the SerializedFile format version written into the header.
@@ -27,6 +28,23 @@ impl SerializedFile {
         // The declared metadata size trails the span it covers by eight bytes in every
         // format-7 file Unity 2019.4 wrote, and by nothing in format 8. A file whose
         // version changes takes the target version's convention.
+        // Unity 6: version 23+ stores each type tree inside an `"mhtt"` payload, so a file
+        // carrying bare blobs cannot become one (see `crate::version`).
+        if version >= version::TYPETREE_HASHED
+            && self.enable_type_tree
+            && self
+                .types
+                .iter()
+                .chain(self.ref_types.iter())
+                .any(|t| !t.tree_bytes.is_empty())
+        {
+            bail!(
+                "cannot change SerializedFile version {} to {version}: version {} wraps every \
+                 type tree in an \"mhtt\" payload and this file stores bare blobs",
+                self.version,
+                version::TYPETREE_HASHED
+            );
+        }
         self.metadata_skew = if version >= 22 { 0 } else { 8 };
         self.version = version;
         Ok(())
@@ -49,6 +67,17 @@ impl SerializedFile {
     ) -> Result<usize> {
         if !self.enable_type_tree {
             bail!("the file has no type trees to replace");
+        }
+        if self.version >= version::TYPETREE_HASHED {
+            // A version-23+ entry stores the tree inside an `"mhtt"` payload (hash + size +
+            // magic + blob version + blob + shared-subtree hashes), so a bare blob cannot be
+            // dropped in. No measured fixture exists for that stream yet.
+            bail!(
+                "replacing type trees in a version-{} file is not supported (version {} \
+                 wraps the blob in an \"mhtt\" payload)",
+                self.version,
+                version::TYPETREE_HASHED
+            );
         }
         let tree = TypeTree::parse_blob(&mut Reader::new(blob), self.version)?;
         let mut replaced = 0;

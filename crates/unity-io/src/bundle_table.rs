@@ -19,6 +19,7 @@
 use crate::bundle::{BlockInfo, Bundle, BundleNode};
 use crate::compression::{compress_with, Compression};
 use crate::lzma::LzmaSettings;
+use crate::version;
 use crate::writer::Writer;
 use anyhow::{bail, Context, Result};
 use std::borrow::Cow;
@@ -96,18 +97,26 @@ impl WriteReport {
 }
 
 /// The block table + directory: stream hash, blocks, nodes.
+///
+/// `offsets[i]` is where block `i` starts inside the data area; a bundle version 9 table
+/// stores it next to each block (see [`crate::version::BLOCK_OFFSETS`]).
 pub(crate) fn encode_info(
     blocks: &[BlockInfo],
     nodes: &[BundleNode],
     stream_hash: [u8; 16],
+    version: u32,
+    offsets: &[u64],
 ) -> Result<Vec<u8>> {
     let mut w = Writer::new();
     w.bytes(&stream_hash);
     w.be_i32(i32::try_from(blocks.len()).context("block count")?);
-    for b in blocks {
+    for (i, b) in blocks.iter().enumerate() {
         w.be_u32(b.uncompressed_size);
         w.be_u32(b.compressed_size);
         w.be_u16(b.flags);
+        if version >= version::BLOCK_OFFSETS {
+            w.be_u64(offsets.get(i).copied().unwrap_or(0));
+        }
     }
     w.be_i32(i32::try_from(nodes.len()).context("node count")?);
     for n in nodes {
@@ -190,6 +199,7 @@ impl Bundle {
 mod tests {
     use super::encode_info;
     use crate::bundle::{BlockInfo, BundleNode};
+    use crate::version;
 
     #[test]
     fn info_layout_is_hash_blocks_nodes() {
@@ -205,7 +215,7 @@ mod tests {
             size: 0x0A,
         }];
         let hash = [0xAB; 16];
-        let info = encode_info(&blocks, &nodes, hash).expect("info");
+        let info = encode_info(&blocks, &nodes, hash, 8, &[0]).expect("info");
         assert_eq!(&info[..16], &hash);
         assert_eq!(&info[16..20], &1i32.to_be_bytes());
         assert_eq!(&info[20..24], &0x1122_3344u32.to_be_bytes());
@@ -226,6 +236,36 @@ mod tests {
             offset: 0,
             size: 1,
         }];
-        assert!(encode_info(&[], &nodes, [0; 16]).is_err());
+        assert!(encode_info(&[], &nodes, [0; 16], 8, &[]).is_err());
+    }
+
+    #[test]
+    fn version_9_block_entries_carry_their_offset() {
+        let blocks = [
+            BlockInfo {
+                uncompressed_size: 0x10,
+                compressed_size: 0x0A,
+                flags: 0,
+            },
+            BlockInfo {
+                uncompressed_size: 0x20,
+                compressed_size: 0x12,
+                flags: 0,
+            },
+        ];
+        let info =
+            encode_info(&blocks, &[], [0; 16], version::BLOCK_OFFSETS, &[0, 0x10]).expect("info");
+        // hash, count, then per block: uncompressed, compressed, flags, `u64` offset.
+        assert_eq!(&info[16..20], &2i32.to_be_bytes());
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&0x10u32.to_be_bytes());
+        expected.extend_from_slice(&0x0Au32.to_be_bytes());
+        expected.extend_from_slice(&0u16.to_be_bytes());
+        expected.extend_from_slice(&0u64.to_be_bytes());
+        expected.extend_from_slice(&0x20u32.to_be_bytes());
+        expected.extend_from_slice(&0x12u32.to_be_bytes());
+        expected.extend_from_slice(&0u16.to_be_bytes());
+        expected.extend_from_slice(&0x10u64.to_be_bytes());
+        assert_eq!(&info[20..56], &expected[..]);
     }
 }

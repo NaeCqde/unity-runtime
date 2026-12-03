@@ -3,6 +3,7 @@
 use crate::compression::{decompress, decompress_blocks, BlockJob, Compression};
 use crate::reader::Reader;
 use crate::serialized::SerializedFile;
+use crate::version;
 use anyhow::{anyhow, bail, Context, Result};
 use std::ops::Range;
 use std::path::Path;
@@ -286,10 +287,26 @@ fn read_container(raw: &[u8]) -> Result<Container> {
     }
     let info = decompress(info_raw, uncomp, Compression::from_flags(flags)?)
         .context("decompressing the block table")?;
-    let (blocks, nodes) = read_block_table(&info)?;
+    let BlockTable {
+        blocks,
+        nodes,
+        offsets,
+    } = read_block_table(&info, version)?;
+    let data_base = r.pos();
     let mut jobs = Vec::with_capacity(blocks.len());
     let mut block_ranges = Vec::with_capacity(blocks.len());
-    for b in &blocks {
+    for (i, b) in blocks.iter().enumerate() {
+        if let Some(offset) = offsets[i] {
+            // Unity 6 (bundle version 9): every block records where it starts, so the gap
+            // between blocks (alignment padding) is skipped instead of read as a block.
+            // Source: UnityPy `BundleFile.decompress_block` (see `crate::version`).
+            let target = usize::try_from(offset).context("block offset")?;
+            let here = r.pos() - data_base;
+            if target < here {
+                bail!("block {i} starts at {target}, behind the previous block ({here})");
+            }
+            r.skip(target - here)?;
+        }
         block_ranges.push(r.pos()..r.pos() + b.compressed_size as usize);
         jobs.push(BlockJob {
             src: r
@@ -311,7 +328,16 @@ fn read_container(raw: &[u8]) -> Result<Container> {
     })
 }
 
-fn read_block_table(info: &[u8]) -> Result<(Vec<BlockInfo>, Vec<BundleNode>)> {
+/// A block table as read: the blocks, the directory, and each block's recorded offset
+/// (`Some` from bundle version 9 on, where every block says where it starts).
+struct BlockTable {
+    blocks: Vec<BlockInfo>,
+    nodes: Vec<BundleNode>,
+    offsets: Vec<Option<u64>>,
+}
+
+/// The block table + directory, plus each block's recorded offset (bundle version 9+).
+fn read_block_table(info: &[u8], version: u32) -> Result<BlockTable> {
     let mut r = Reader::new(info);
     r.skip(16)?; // hash of the uncompressed data stream
     let block_count = r.be_i32()?;
@@ -319,11 +345,18 @@ fn read_block_table(info: &[u8]) -> Result<(Vec<BlockInfo>, Vec<BundleNode>)> {
         bail!("implausible block count {block_count}");
     }
     let mut blocks = Vec::with_capacity(block_count as usize);
+    let mut offsets = Vec::with_capacity(block_count as usize);
     for _ in 0..block_count {
         blocks.push(BlockInfo {
             uncompressed_size: r.be_u32()?,
             compressed_size: r.be_u32()?,
             flags: r.be_u16()?,
+        });
+        // Unity 6 (bundle version 9): a `u64` absolute offset follows the flags.
+        offsets.push(if version >= version::BLOCK_OFFSETS {
+            Some(r.be_u64()?)
+        } else {
+            None
         });
     }
     let node_count = r.be_i32()?;
@@ -346,5 +379,9 @@ fn read_block_table(info: &[u8]) -> Result<(Vec<BlockInfo>, Vec<BundleNode>)> {
             size: size as u64,
         });
     }
-    Ok((blocks, nodes))
+    Ok(BlockTable {
+        blocks,
+        nodes,
+        offsets,
+    })
 }

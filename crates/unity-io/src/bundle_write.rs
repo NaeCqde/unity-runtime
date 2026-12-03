@@ -134,7 +134,15 @@ impl Bundle {
         let (blocks, blocks_stored_raw) = self.pack_blocks(&stream, options, lzma)?;
         let infos: Vec<BlockInfo> = blocks.iter().map(|b| b.info).collect();
         let stream_hash = options.stream_hash.unwrap_or([0; 16]);
-        let info_raw = encode_info(&infos, &nodes, stream_hash)?;
+        // Unity 6 (bundle version 9) stores each block's offset in the table; the writer lays
+        // the blocks out contiguously, so the offsets are the running sum of their sizes.
+        let mut offsets = Vec::with_capacity(blocks.len());
+        let mut cursor = 0u64;
+        for b in &blocks {
+            offsets.push(cursor);
+            cursor += b.bytes.len() as u64;
+        }
+        let info_raw = encode_info(&infos, &nodes, stream_hash, self.header.version, &offsets)?;
         let info = self.pack_info(&info_raw, options, lzma)?;
         let flags = (self.header.flags & !0x3F & !FLAG_INFO_AT_END) | info.bits;
         let data_len: usize = blocks.iter().map(|b| b.bytes.len()).sum();

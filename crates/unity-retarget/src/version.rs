@@ -22,7 +22,10 @@ impl Version {
         match text.trim() {
             "2019" | "2019.4" => Ok(Version::V2019),
             "2022" | "2022.3" => Ok(Version::V2022),
-            other => bail!("unsupported Unity version `{other}`: use 2019.4 or 2022.3"),
+            other => bail!(
+                "unsupported Unity version `{other}`: use 2019.4 or 2022.3 (Unity 6 / 6000.0 \
+                 bundles are read and written, but no retargeting rules have been measured for them)"
+            ),
         }
     }
 
@@ -118,6 +121,16 @@ pub fn identify(bundle: &Bundle) -> Result<Version> {
     match file.version() {
         21 => Ok(Version::V2019),
         22 => Ok(Version::V2022),
+        n if n >= unity_io::version::TYPETREE_HASHED
+            || unity_io::version::is_unity_6(file.unity_version()) =>
+        {
+            bail!(
+                "Unity 6 source: Unity `{}`, SerializedFile version {n}. Reading and writing it \
+                 is supported, but retargeting to or from 2019.4/2022.3 has no measured rules \
+                 yet, so nothing was converted",
+                file.unity_version()
+            )
+        }
         n => bail!(
             "unsupported source: Unity `{}`, SerializedFile version {n} (only 2019.4 and 2022.3)",
             file.unity_version()

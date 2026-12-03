@@ -34,6 +34,7 @@ pub mod typetree;
 pub mod typetree_read;
 pub mod typetree_write;
 pub mod value;
+pub mod version;
 pub mod writer;
 
 pub use bundle::{BlockInfo, Bundle, BundleHeader, BundleNode};

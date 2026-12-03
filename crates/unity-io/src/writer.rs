@@ -161,6 +161,11 @@ impl Writer {
         self.bytes(&v.to_be_bytes());
     }
 
+    /// A big-endian `u64`.
+    pub fn be_u64(&mut self, v: u64) {
+        self.bytes(&v.to_be_bytes());
+    }
+
     /// A NUL-terminated string.
     pub fn cstr(&mut self, s: &str) {
         self.bytes(s.as_bytes());

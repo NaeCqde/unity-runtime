@@ -6,8 +6,9 @@
 //! object starts on an 8-byte boundary.
 
 use super::SerializedFile;
-use crate::stype::write_type;
+use crate::stype::{write_tree_blob, write_type};
 use crate::value::Val;
+use crate::version;
 use crate::writer::Writer;
 use anyhow::{bail, Context, Result};
 use std::collections::HashMap;
@@ -213,6 +214,12 @@ impl SerializedFile {
             w.count(self.ref_types.len())?;
             for t in &self.ref_types {
                 write_type(w, t, self.version, self.enable_type_tree, true)?;
+            }
+        }
+        if self.version >= version::SHARED_SUBTREES {
+            w.count(self.shared_subtrees.len())?;
+            for s in &self.shared_subtrees {
+                write_tree_blob(w, &s.hash, &s.bytes)?;
             }
         }
         w.cstr(&self.user_information);
