@@ -111,6 +111,28 @@ pub enum Cmd {
         #[arg(long)]
         strict: bool,
     },
+    /// Restore a bundle as a `.unitypackage` (and, with `--assets-dir`, as a project tree).
+    ///
+    /// Shader and script names are resolved through the tables shipped with `unity-restore`;
+    /// `--shader-map` and `--script-map` layer more on top.
+    Package {
+        /// The bundle.
+        bundle: PathBuf,
+        /// The `.unitypackage` to write; default `<bundle name>.unitypackage`.
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Also write the project tree: `<dir>/Assets/...` with the `.meta` files.
+        #[arg(long)]
+        assets_dir: Option<PathBuf>,
+        /// Extra shader map (JSON: name → {guid, fileID}), merged into the shipped table
+        /// (a name both spell takes the GUID from this file).
+        #[arg(long)]
+        shader_map: Option<PathBuf>,
+        /// Extra script map (JSON: type name → {guid, fileID}), merged into the shipped
+        /// table (a name both spell takes the GUID from this file).
+        #[arg(long)]
+        script_map: Option<PathBuf>,
+    },
     /// Repack a bundle (`bundle write`) and check a repack (`bundle roundtrip`).
     #[command(name = "bundle")]
     Bundle {

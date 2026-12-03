@@ -11,6 +11,7 @@ pub mod ls;
 pub mod materials;
 pub mod meshes;
 pub mod objects;
+pub mod package;
 pub mod paths;
 pub mod peek;
 pub mod retarget;

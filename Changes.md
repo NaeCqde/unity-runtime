@@ -3,6 +3,9 @@
 最新リリースの変更点です。リリースのたびにこのファイルを書き直すので、過去の履歴は積みません。
 
 ## 追加
+- `unity-restore`(旧 `unity-export`)を `vrchat-rs` から移しました。バンドルを `.unitypackage` に戻すクレートで、API は feature `export` の後ろ(既定は無効)にあります。
+- `unity-rig` を `vrchat-rs` から移しました。
+- `unity package` を追加しました。`unity-restore` を `features = ["export"]` で読み、`--assets-dir` を付けるとプロジェクトツリー(`Assets/...` と `.meta`)も書きます。
 - テキストアセット(`.unity` `.prefab` `.asset` `.mat` `.anim` ほか)を第一級の入力として扱う `unity-asset` を追加しました。
 - `unity get` / `unity paths` / `unity set` を追加し、1 つの文書の 1 つのフィールドを読み書きできるようにしました。
 - `unity diff` を追加しました。2 つのアセットを文書ごと・値単位で比べ、違いがあれば終了コード 1 を返します。

@@ -485,6 +485,8 @@ dependencies = [
  "unity-asset",
  "unity-io",
  "unity-model",
+ "unity-package",
+ "unity-restore",
  "unity-retarget",
  "unity-yaml",
  "unity-yaml-bridge",
@@ -530,6 +532,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "unity-restore"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "png",
+ "serde_json",
+ "tokio",
+ "unity-io",
+ "unity-model",
+ "unity-package",
+ "unity-textures",
+ "unity-yaml",
+ "unity-yaml-bridge",
+]
+
+[[package]]
 name = "unity-retarget"
 version = "0.1.0"
 dependencies = [
@@ -537,6 +555,14 @@ dependencies = [
  "serde_json",
  "tokio",
  "unity-io",
+]
+
+[[package]]
+name = "unity-rig"
+version = "0.1.0"
+dependencies = [
+ "unity-io",
+ "unity-model",
 ]
 
 [[package]]

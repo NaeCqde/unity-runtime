@@ -10,6 +10,8 @@ members = [
     "crates/unity-codec",
     "crates/unity-textures",
     "crates/unity-retarget",
+    "crates/unity-rig",
+    "crates/unity-restore",
     "crates/unity-cli",
 ]
 

@@ -1,6 +1,6 @@
 [package]
 name = "unity-cli"
-description = "`unity` command line tool: inspect, dump and extract Unity asset bundles"
+description = "`unity` command line tool: inspect, dump, extract and restore Unity asset bundles"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -21,3 +21,5 @@ unity-model = { path = "../unity-model" }
 unity-yaml = { path = "../unity-yaml" }
 unity-yaml-bridge = { path = "../unity-yaml-bridge" }
 unity-retarget = { path = "../unity-retarget" }
+unity-package = { path = "../unity-package" }
+unity-restore = { path = "../unity-restore", features = ["export"] }

@@ -43,7 +43,11 @@ Unity のアセットバンドル(UnityFS)と Unity プロジェクトのテキ�
 | `unity-package` | `.unitypackage` の読み書き。tar も gzip も自前で扱います |
 | `unity-codec` | DXBC シェーダバイトコードとメッシュバッファの補助 |
 | `unity-retarget` | 2019.4 と 2022.3 の相互変換、および一致検査 |
+| `unity-rig` | humanoid のボーン名と `m_TOS` をシーングラフのノードに解決する |
+| `unity-restore` | バンドルを `.unitypackage` に書き出す(プレハブ、マテリアル、テクスチャ、クリップ、メッシュ、GUID の配線)。API は feature `export` の後ろにあり、既定では無効 |
 | `unity-cli` | `unity` バイナリ |
+
+`unity-rig` と `unity-restore` は `vrchat-rs` から移ってきたものです(旧 `unity-export` → `unity-extract`)。`unity-restore` の API は feature `export`(ほかに `json`、`trivial`、`tables`)の後ろにあり、既定では無効です。`unity` と `vrchat` は `features = ["export"]` 付きで読むので、どちらのバイナリでも `package` / `restore` が使えます。
 
 `unity-io` は純粋なパーサのままです。テクスチャのデコーダにも、特定の製品を知るコードにも依存しません。クラスの意味を知るのは `unity-model` から上です。
 
@@ -60,6 +64,7 @@ Unity のアセットバンドル(UnityFS)と Unity プロジェクトのテキ�
 | `unity formats <BUNDLE>` | `Texture2D` の幅・高さ・形式・ミップ数のヒストグラム(常に JSON) |
 | `unity objects <BUNDLE> --out <DIR>` | クラスごとに `objects.json` |
 | `unity extract <BUNDLE> --out <DIR>` | SerializedFile のノードとリソースノードを、マニフェストと一緒に書き出す |
+| `unity package <BUNDLE>` | バンドルを `.unitypackage` に戻す。`--out` で出力先、`--assets-dir` でプロジェクトツリーも書く。`--shader-map` / `--script-map` は同梱の表に合成する(同じ名前は指定した方が勝つ) |
 | `unity bundle write <IN> <OUT>` | 読み直して再シリアライズし、再圧縮する。ノード表とハッシュを表示 |
 | `unity bundle roundtrip <BUNDLE>` | 書いて読み直し、ノードとオブジェクトが一致するか報告 |
 | `unity retarget <IN> <OUT> --to <V>` | 別の Unity バージョンに変換する |

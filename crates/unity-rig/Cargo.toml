@@ -1,0 +1,11 @@
+[package]
+name = "unity-rig"
+description = "Humanoid and skeleton binding: an Avatar's bone names and m_TOS paths resolved to scene nodes"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+unity-model = { path = "../unity-model" }
+unity-io = { path = "../unity-io" }

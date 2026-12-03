@@ -75,6 +75,23 @@ async fn run(cmd: Cmd, json: bool) -> Result<ExitCode> {
             out,
             strict,
         } => cmd::extract::run(&bundle, &out, json, strict).await?,
+        Cmd::Package {
+            bundle,
+            out,
+            assets_dir,
+            shader_map,
+            script_map,
+        } => {
+            cmd::package::run(
+                &bundle,
+                out.as_deref(),
+                assets_dir.as_deref(),
+                shader_map.as_deref(),
+                script_map.as_deref(),
+                json,
+            )
+            .await?
+        }
         Cmd::Bundle { cmd } => match cmd {
             cli::BundleCmd::Write(args) => run_bundle_write(&args, json).await?,
             cli::BundleCmd::Roundtrip(args) => {
@@ -208,6 +225,7 @@ fn command_name(cmd: &Cmd) -> String {
         Cmd::Formats { .. } => "formats".to_owned(),
         Cmd::Objects { .. } => "objects".to_owned(),
         Cmd::Extract { .. } => "extract".to_owned(),
+        Cmd::Package { .. } => "package".to_owned(),
         Cmd::Bundle { cmd } => match cmd {
             cli::BundleCmd::Write(_) => "bundle write".to_owned(),
             cli::BundleCmd::Roundtrip(_) => "bundle roundtrip".to_owned(),
