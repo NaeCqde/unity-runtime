@@ -5,7 +5,7 @@
 //! value differently on purpose:
 //!
 //! * [`Kind::of_val`] is what the *reader* inferred (a mapping with a `fileID` is a `ref`, an
-//!   empty struct an `obj`), which is what `unity get` reports;
+//!   empty struct an `obj`), which is what `unity-asset get` reports;
 //! * [`Kind::of_node`] is what the *text* says (an integer literal stays an int, a flow
 //!   collection stays a map or a sequence), which is what an edit has to keep.
 //!
@@ -82,7 +82,7 @@ impl Kind {
         }
     }
 
-    /// The name printed by `unity get` and in `--json`.
+    /// The name printed by `unity-asset get` and in `--json`.
     pub fn name(self) -> &'static str {
         match self {
             Kind::Bool => "bool",

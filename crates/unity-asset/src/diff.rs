@@ -1,6 +1,6 @@
 //! Structural comparison of two sets of Unity objects.
 //!
-//! `unity diff` compares two text assets (or two bundles) at field-path granularity:
+//! `unity-asset diff` compares two text assets (or two bundles) at field-path granularity:
 //! documents are paired by `(path id, class)`, and what is inside a paired document is
 //! compared as values, not as text. Unity's text form spells one value in several ways —
 //! `{fileID: 5}` and `{m_FileID: 0, m_PathID: 5}` are one `PPtr`, a zero is `0`, `0.0` or
@@ -47,7 +47,7 @@ impl Doc {
 /// A field whose value differs between the two sides.
 #[derive(Clone, Debug)]
 pub struct Change {
-    /// The field path, in the `m_Children[0]/m_Father` form `unity paths` prints.
+    /// The field path, in the `m_Children[0]/m_Father` form `unity-asset paths` prints.
     pub field: String,
     /// The value on the left (old) side.
     pub old: Val,
@@ -58,7 +58,7 @@ pub struct Change {
 /// A field one side has and the other does not (the whole subtree, at the topmost path).
 #[derive(Clone, Debug)]
 pub struct Present {
-    /// The field path, in the `m_Children[0]/m_Father` form `unity paths` prints.
+    /// The field path, in the `m_Children[0]/m_Father` form `unity-asset paths` prints.
     pub field: String,
     /// The value there.
     pub value: Val,

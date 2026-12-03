@@ -1,4 +1,4 @@
-//! `unity paths`: every field path of a text document (what may be set, and where).
+//! `unity-asset paths`: every field path of a text document (what may be set, and where).
 
 use crate::classes;
 use crate::input::Input;
@@ -9,7 +9,7 @@ use serde_json::json;
 use std::path::Path;
 use unity_asset::paths_of;
 
-/// Run `unity paths`.
+/// Run `unity-asset paths`.
 pub async fn run(
     file: &Path,
     path_id: Option<i64>,

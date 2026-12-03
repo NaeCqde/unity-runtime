@@ -1,4 +1,4 @@
-//! `unity materials`: every Material with its shader, typed properties and textures.
+//! `unity-asset materials`: every Material with its shader, typed properties and textures.
 //!
 //! A bundle answers with resolved shader and texture names (`unity_model`'s typed readers);
 //! a text asset carries the same properties but only `PPtr` references to other files, so
@@ -22,7 +22,7 @@ use unity_model::Resolver;
 /// Unity class id of `Material`.
 const MATERIAL: i32 = 21;
 
-/// Run `unity materials`.
+/// Run `unity-asset materials`.
 pub async fn run(path: &Path, json: bool) -> Result<()> {
     let input = Input::open_async(path).await?;
     let entries = match &input {

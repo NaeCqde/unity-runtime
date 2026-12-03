@@ -1,6 +1,6 @@
 //! The input bundle is read only: these tests hold the retarget pipeline to that promise.
 //!
-//! `unity retarget` may only ever create a *new* file. The input must come out of a run
+//! `unity-asset retarget` may only ever create a *new* file. The input must come out of a run
 //! byte for byte identical with its modification time untouched, an output path equal to
 //! the input must be refused even with `--force`, an existing output is only replaced with
 //! `--force`, and `retarget-check` must not write at all.

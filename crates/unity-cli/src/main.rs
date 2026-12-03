@@ -1,4 +1,4 @@
-//! `unity`: inspect, dump and extract Unity project text assets and asset bundles from the
+//! `unity-asset`: inspect, dump and extract Unity project text assets and asset bundles from the
 //! command line.
 //!
 //! The input of a subcommand is whatever its path points at: a Unity project text asset
@@ -75,6 +75,21 @@ async fn run(cmd: Cmd, json: bool) -> Result<ExitCode> {
             out,
             strict,
         } => cmd::extract::run(&bundle, &out, json, strict).await?,
+        Cmd::Map {
+            inputs,
+            out,
+            shader_map,
+            script_map,
+        } => {
+            cmd::map::run(
+                &inputs,
+                out.as_deref(),
+                shader_map.as_deref(),
+                script_map.as_deref(),
+                json,
+            )
+            .await?
+        }
         Cmd::Package {
             bundle,
             out,
@@ -209,7 +224,7 @@ async fn run(cmd: Cmd, json: bool) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-/// Repack a bundle (`unity bundle write`).
+/// Repack a bundle (`unity-asset bundle write`).
 async fn run_bundle_write(args: &cli::BundleWriteArgs, json: bool) -> Result<()> {
     cmd::bundle_write::run(&args.input, &args.output, &args.compression, json).await
 }
@@ -226,6 +241,7 @@ fn command_name(cmd: &Cmd) -> String {
         Cmd::Objects { .. } => "objects".to_owned(),
         Cmd::Extract { .. } => "extract".to_owned(),
         Cmd::Package { .. } => "package".to_owned(),
+        Cmd::Map { .. } => "map".to_owned(),
         Cmd::Bundle { cmd } => match cmd {
             cli::BundleCmd::Write(_) => "bundle write".to_owned(),
             cli::BundleCmd::Roundtrip(_) => "bundle roundtrip".to_owned(),

@@ -1,4 +1,4 @@
-//! `unity ls`: list objects.
+//! `unity-asset ls`: list objects.
 
 use crate::classes;
 use crate::input::Input;
@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 use std::path::Path;
 use unity_io::Val;
 
-/// Run `unity ls`.
+/// Run `unity-asset ls`.
 pub async fn run(path: &Path, class: Option<&str>, limit: Option<usize>, json: bool) -> Result<()> {
     let input = Input::open_async(path).await?;
     let wanted = class.map(|c| classes::resolve(&input, c)).transpose()?;

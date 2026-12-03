@@ -1,4 +1,4 @@
-//! `unity meshes`: per-mesh neutral JSON, optional OBJ/MTL, and the channel report.
+//! `unity-asset meshes`: per-mesh neutral JSON, optional OBJ/MTL, and the channel report.
 
 use super::usage::{node_paths, Usage};
 use crate::input::Input;
@@ -86,7 +86,7 @@ fn one(
     run().unwrap_or_else(|e| json!({ "pathId": o.path_id(), "error": format!("{e:#}") }))
 }
 
-/// Run `unity meshes`.
+/// Run `unity-asset meshes`.
 pub async fn run(path: &Path, out: &Path, obj: bool, json: bool) -> Result<()> {
     crate::output::directory_out(out)?;
     let input = Input::open_async(path).await?;

@@ -1,4 +1,4 @@
-//! `unity set`: change one field of one text document and write the file back.
+//! `unity-asset set`: change one field of one text document and write the file back.
 //!
 //! The edit goes into the document's parsed nodes, not into its field tree, and the document
 //! is written by splicing: the parser recorded where the edited value's own text sits, so that
@@ -36,7 +36,7 @@ use std::path::Path;
 use unity_asset::{lookup, node_get, node_set, FieldPath, TextDocument};
 use unity_yaml::Node;
 
-/// The arguments of `unity set`.
+/// The arguments of `unity-asset set`.
 pub struct Args<'a> {
     /// The text asset to read.
     pub file: &'a Path,
@@ -60,7 +60,7 @@ pub struct Args<'a> {
     pub json: bool,
 }
 
-/// Run `unity set`.
+/// Run `unity-asset set`.
 pub async fn run(args: Args<'_>) -> Result<()> {
     let target = target(&args)?;
     let input = Input::open_async(args.file).await?;

@@ -1,4 +1,4 @@
-//! `unity yaml`: write every object of the input as a Unity YAML document.
+//! `unity-asset yaml`: write every object of the input as a Unity YAML document.
 
 use super::par_map;
 use crate::input::Input;
@@ -12,7 +12,7 @@ use unity_asset::TextDocument;
 use unity_io::{Bundle, ObjectEntry, SerializedFile, Val};
 use unity_yaml_bridge::{identical, object_document, read_asset_like, write_asset};
 
-/// Arguments of `unity yaml`.
+/// Arguments of `unity-asset yaml`.
 pub struct Args {
     /// The bundle or text asset.
     pub bundle: PathBuf,
@@ -107,7 +107,7 @@ fn bundle_jobs(bundle: &Bundle) -> (Vec<(&SerializedFile, &ObjectEntry)>, Vec<St
     (objects, names)
 }
 
-/// Run `unity yaml`.
+/// Run `unity-asset yaml`.
 pub async fn run(args: &Args) -> Result<()> {
     crate::output::directory_out(&args.out)?;
     let input = Input::open_async(&args.bundle).await?;

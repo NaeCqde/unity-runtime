@@ -70,16 +70,16 @@ jobs:
                 platform:
                     - os-name: Linux-x86_64
                       runs-on: ubuntu-latest
-                      executable: unity
+                      executable: unity-asset
                     - os-name: Linux-aarch64
                       runs-on: ubuntu-24.04-arm
-                      executable: unity
+                      executable: unity-asset
                     - os-name: Windows-x86_64
                       runs-on: windows-latest
-                      executable: unity.exe
+                      executable: unity-asset.exe
                     - os-name: macOS-aarch64
                       runs-on: macos-latest
-                      executable: unity
+                      executable: unity-asset
         runs-on: ${{ matrix.platform.runs-on }}
         steps:
             - uses: actions/checkout@v4
@@ -101,14 +101,14 @@ jobs:
               shell: bash
               run: |
                   mkdir out
-                  asset="unity-rs-${{ matrix.platform.os-name }}"
+                  asset="unity-asset-${{ matrix.platform.os-name }}"
                   exe="target/release/${{ matrix.platform.executable }}"
                   case "$exe" in *.exe) asset="$asset.exe" ;; esac
                   cp "$exe" "out/$asset"
                   (cd out && { sha256sum "$asset" 2>/dev/null || shasum -a 256 "$asset"; } > "$asset.sha256")
             - uses: actions/upload-artifact@v4
               with:
-                  name: unity-rs-${{ matrix.platform.os-name }}
+                  name: unity-asset-${{ matrix.platform.os-name }}
                   path: out/*
                   if-no-files-found: error
                   retention-days: 1

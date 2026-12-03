@@ -133,6 +133,23 @@ pub enum Cmd {
         #[arg(long)]
         script_map: Option<PathBuf>,
     },
+    /// Build `shader-map.json` and `script-map.json` from a project's `Assets` folder, a
+    /// `.unitypackage`, or a `.zip`.
+    Map {
+        /// Folders (a project's `Assets` as the editor sees it), `.unitypackage` or `.zip`.
+        #[arg(required = true)]
+        inputs: Vec<PathBuf>,
+        /// Where the maps are written (default: the working directory). `--out data`
+        /// regenerates the tables shipped with this repository.
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// An existing shader map merged over what was scanned (its GUIDs win).
+        #[arg(long)]
+        shader_map: Option<PathBuf>,
+        /// An existing script map merged over what was scanned (its GUIDs win).
+        #[arg(long)]
+        script_map: Option<PathBuf>,
+    },
     /// Repack a bundle (`bundle write`) and check a repack (`bundle roundtrip`).
     #[command(name = "bundle")]
     Bundle {
@@ -293,7 +310,7 @@ pub enum Cmd {
     },
 }
 
-/// `unity bundle <verb>`: the bundle writer and its check.
+/// `unity-asset bundle <verb>`: the bundle writer and its check.
 #[derive(Subcommand, Debug)]
 pub enum BundleCmd {
     /// Repack a bundle (read, re-serialize, recompress) and print the node table and hashes.
@@ -303,7 +320,7 @@ pub enum BundleCmd {
     Roundtrip(BundleRoundtripArgs),
 }
 
-/// The arguments of `unity bundle write`.
+/// The arguments of `unity-asset bundle write`.
 #[derive(Args, Debug)]
 pub struct BundleWriteArgs {
     /// The input bundle.
@@ -315,7 +332,7 @@ pub struct BundleWriteArgs {
     pub compression: String,
 }
 
-/// The arguments of `unity bundle roundtrip`.
+/// The arguments of `unity-asset bundle roundtrip`.
 #[derive(Args, Debug)]
 pub struct BundleRoundtripArgs {
     /// The bundle.
@@ -325,7 +342,7 @@ pub struct BundleRoundtripArgs {
     pub compression: String,
 }
 
-/// `unity retarget <verb>`.
+/// `unity-asset retarget <verb>`.
 #[derive(Subcommand, Debug)]
 pub enum RetargetAction {
     /// Report every object, serializedVersion and container header that does not match a
@@ -333,7 +350,7 @@ pub enum RetargetAction {
     Check(RetargetCheckArgs),
 }
 
-/// The arguments of `unity retarget check`.
+/// The arguments of `unity-asset retarget check`.
 #[derive(Args, Debug)]
 pub struct RetargetCheckArgs {
     /// The bundle to inspect.
@@ -343,9 +360,9 @@ pub struct RetargetCheckArgs {
     pub at: String,
 }
 
-/// The arguments of `unity retarget` (the conversion); all required, checked in `main`.
+/// The arguments of `unity-asset retarget` (the conversion); all required, checked in `main`.
 ///
-/// They are optional here only so that `unity retarget check` can take the same base command.
+/// They are optional here only so that `unity-asset retarget check` can take the same base command.
 #[derive(Args, Debug, Default)]
 pub struct RetargetConvertArgs {
     /// The source bundle (read only).
@@ -363,22 +380,22 @@ pub struct RetargetConvertArgs {
     pub report: Option<PathBuf>,
 }
 
-/// `unity yaml <verb>`.
+/// `unity-asset yaml <verb>`.
 #[derive(Subcommand, Debug)]
 pub enum YamlAction {
     /// Parse a Unity text asset (.asset/.prefab/.anim/...) and list or dump its documents.
     Parse(YamlParseArgs),
 }
 
-/// The arguments of `unity yaml parse`.
+/// The arguments of `unity-asset yaml parse`.
 #[derive(Args, Debug)]
 pub struct YamlParseArgs {
     /// The YAML asset.
     pub file: PathBuf,
 }
 
-/// The arguments of `unity yaml` (the document writer); `bundle` and `--out` are required and
-/// checked in `main`, so that `unity yaml parse` can share the base command.
+/// The arguments of `unity-asset yaml` (the document writer); `bundle` and `--out` are required and
+/// checked in `main`, so that `unity-asset yaml parse` can share the base command.
 #[derive(Args, Debug, Default)]
 pub struct YamlWriteArgs {
     /// The bundle or Unity project text asset (decided by extension).
@@ -399,7 +416,7 @@ impl RetargetConvertArgs {
                 Ok((input.clone(), output.clone(), to.clone()))
             }
             _ => Err(crate::error::missing_arguments(
-                "unity retarget <input> <output> --to 2019.4|2022.3",
+                "unity-asset retarget <input> <output> --to 2019.4|2022.3",
             )),
         }
     }
@@ -411,7 +428,7 @@ impl YamlWriteArgs {
         match (&self.bundle, &self.out) {
             (Some(bundle), Some(out)) => Ok((bundle.clone(), out.clone())),
             _ => Err(crate::error::missing_arguments(
-                "unity yaml <bundle> --out <dir>",
+                "unity-asset yaml <bundle> --out <dir>",
             )),
         }
     }

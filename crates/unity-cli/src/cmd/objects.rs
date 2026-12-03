@@ -1,4 +1,4 @@
-//! `unity objects`: one `objects.json` per class.
+//! `unity-asset objects`: one `objects.json` per class.
 
 use super::all_objects;
 use crate::classes;
@@ -29,7 +29,7 @@ const KEEP_FIELDS: &[&str] = &[
     "m_Shader",
 ];
 
-/// Arguments of `unity objects`.
+/// Arguments of `unity-asset objects`.
 pub struct Args {
     /// The bundle or text asset.
     pub bundle: PathBuf,
@@ -55,7 +55,7 @@ struct ClassResult {
     failures: usize,
 }
 
-/// Run `unity objects`.
+/// Run `unity-asset objects`.
 pub async fn run(args: &Args) -> Result<()> {
     crate::output::directory_out(&args.out)?;
     let input = Input::open_async(&args.bundle).await?;

@@ -1,4 +1,4 @@
-//! End-to-end tests of the `unity` binary against the sample bundles.
+//! End-to-end tests of the `unity-asset` binary against the sample bundles.
 
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -17,7 +17,7 @@ fn have_sample() -> bool {
 }
 
 fn unity(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_unity"))
+    Command::new(env!("CARGO_BIN_EXE_unity-asset"))
         .args(args)
         .output()
         .expect("run unity")
@@ -1820,7 +1820,7 @@ fn an_input_can_be_standard_input() {
     use std::io::Write;
     use std::process::Stdio;
     let text = std::fs::read(fixture("2022/scene_prefab_instance.unity")).expect("read fixture");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_unity"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_unity-asset"))
         .args(["yaml", "parse", "--json", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

@@ -1,4 +1,4 @@
-//! `unity formats`: a histogram of Texture2D dimensions, formats and mip counts.
+//! `unity-asset formats`: a histogram of Texture2D dimensions, formats and mip counts.
 
 use super::all_objects;
 use crate::input::Input;
@@ -12,7 +12,7 @@ use unity_io::Reader;
 
 const TEXTURE2D: i32 = 28;
 
-/// Run `unity formats` (JSON only).
+/// Run `unity-asset formats` (JSON only).
 pub async fn run(path: &Path) -> Result<()> {
     let input = Input::open_async(path).await?;
     let bundle = input.bundle()?;

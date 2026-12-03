@@ -1,11 +1,11 @@
-//! End-to-end tests of `unity diff`.
+//! End-to-end tests of `unity-asset diff`.
 
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 fn unity(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_unity"))
+    Command::new(env!("CARGO_BIN_EXE_unity-asset"))
         .args(args)
         .output()
         .expect("run unity")

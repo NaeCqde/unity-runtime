@@ -8,6 +8,7 @@ pub mod formats;
 pub mod get;
 pub mod info;
 pub mod ls;
+pub mod map;
 pub mod materials;
 pub mod meshes;
 pub mod objects;

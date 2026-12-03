@@ -1,4 +1,4 @@
-//! `unity set`: the `--value` text turned into the node to write (a literal).
+//! `unity-asset set`: the `--value` text turned into the node to write (a literal).
 //!
 //! The kind of the field decides the reading (`int`, `float`, `string`, `bool`, a reference, a
 //! whole struct or array from a flow literal); a value that cannot be read as that kind is a

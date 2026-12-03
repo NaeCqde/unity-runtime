@@ -1,4 +1,4 @@
-//! `unity diff`: what changed between two assets, document by document.
+//! `unity-asset diff`: what changed between two assets, document by document.
 
 use crate::classes;
 use crate::cmd::all_objects;
@@ -12,7 +12,7 @@ use unity_asset::diff::{Doc, Only, Report};
 use unity_asset::TextAsset;
 use unity_io::Bundle;
 
-/// Arguments of `unity diff`.
+/// Arguments of `unity-asset diff`.
 pub struct Args<'a> {
     /// The old asset.
     pub a: &'a Path,
@@ -30,7 +30,7 @@ pub struct Args<'a> {
     pub class: Option<&'a str>,
 }
 
-/// Run `unity diff`; the returned code is 0 when the two sides are equal, 1 when they differ.
+/// Run `unity-asset diff`; the returned code is 0 when the two sides are equal, 1 when they differ.
 pub async fn run(args: &Args<'_>) -> Result<i32> {
     // Two inputs, at most one of them standard input: `-` can only be read once.
     if args.a.as_os_str() == "-" && args.b.as_os_str() == "-" {

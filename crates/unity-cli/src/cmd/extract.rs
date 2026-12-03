@@ -1,4 +1,4 @@
-//! `unity extract`: write every node of the bundle plus a manifest.
+//! `unity-asset extract`: write every node of the bundle plus a manifest.
 
 use crate::input::Input;
 use crate::output::{human_size, print_json};
@@ -16,7 +16,7 @@ fn safe_relative(node_path: &str) -> PathBuf {
         .collect()
 }
 
-/// Run `unity extract`.
+/// Run `unity-asset extract`.
 pub async fn run(path: &Path, out: &Path, json: bool, strict: bool) -> Result<()> {
     crate::output::directory_out(out)?;
     let input = Input::open_async(path).await?;

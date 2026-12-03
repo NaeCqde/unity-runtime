@@ -1,4 +1,4 @@
-//! `unity scene`: the GameObject hierarchy with local TRS, world position and components.
+//! `unity-asset scene`: the GameObject hierarchy with local TRS, world position and components.
 
 use crate::input::Input;
 use crate::output::print_json;
@@ -69,7 +69,7 @@ fn scene_of(input: &Input) -> Result<Scene> {
     }
 }
 
-/// Run `unity scene`.
+/// Run `unity-asset scene`.
 pub async fn run(path: &Path, json: bool) -> Result<()> {
     let input = Input::open_async(path).await?;
     let scene = scene_of(&input)?;

@@ -1,4 +1,4 @@
-//! `unity info`: container facts and the class inventory.
+//! `unity-asset info`: container facts and the class inventory.
 
 use crate::input::Input;
 use crate::output::{human_size, print_json};
@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-/// Run `unity info` over several bundles.
+/// Run `unity-asset info` over several bundles.
 pub async fn run(paths: &[PathBuf], json: bool, strict: bool) -> Result<()> {
     let mut docs = Vec::new();
     for p in paths {

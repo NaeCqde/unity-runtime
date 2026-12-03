@@ -1,4 +1,4 @@
-//! `unity package`: restore a bundle as a `.unitypackage`, and optionally as a project tree.
+//! `unity-asset package`: restore a bundle as a `.unitypackage`, and optionally as a project tree.
 
 use crate::input::Input;
 use crate::output::{human_size, print_json};
@@ -56,7 +56,7 @@ fn write_assets_dir(pkg: &Package, dir: &Path) -> Result<ProjectStats> {
     Ok(stats)
 }
 
-/// Run `unity package`.
+/// Run `unity-asset package`.
 pub async fn run(
     bundle: &Path,
     out: Option<&Path>,

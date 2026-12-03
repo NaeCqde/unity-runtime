@@ -1,4 +1,4 @@
-//! `unity yaml parse`: inspect a Unity text asset.
+//! `unity-asset yaml parse`: inspect a Unity text asset.
 
 use crate::output::print_json;
 use anyhow::Result;
@@ -71,7 +71,7 @@ fn to_json(path: &Path, asset: &TextAsset) -> Value {
     })
 }
 
-/// Run `unity yaml parse`.
+/// Run `unity-asset yaml parse`.
 pub async fn run(path: &Path, json: bool) -> Result<()> {
     let input = crate::input::Input::open_async(path).await?;
     let asset = input.asset()?;

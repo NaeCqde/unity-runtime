@@ -1,4 +1,4 @@
-//! `unity retarget check`: report everything that does not match a Unity version, read only.
+//! `unity-asset retarget check`: report everything that does not match a Unity version, read only.
 
 use crate::output::print_json;
 use anyhow::Result;
@@ -7,7 +7,7 @@ use unity_retarget::check::CheckSummary;
 use unity_retarget::check_path_async;
 use unity_retarget::version::Version;
 
-/// Run `unity retarget check`.
+/// Run `unity-asset retarget check`.
 pub async fn run(bundle: &Path, at: &str, json: bool) -> Result<()> {
     let at = Version::parse(at)?;
     let summary = check_path_async(bundle, at).await?;

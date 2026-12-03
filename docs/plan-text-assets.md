@@ -2,13 +2,13 @@
 
 Recorded 2026-12-03 from the user's instructions:
 
-> unity-rs の基本の入力は .unity などにしてほしい。vrchat 関連はライブラリを分けてください。
+> unity-asset の基本の入力は .unity などにしてほしい。vrchat 関連はライブラリを分けてください。
 
 Decisions taken with the user:
 
 * The core workspace keeps generic Unity handling: project text assets, `.unitypackage`, and bundle reading.
 * `unity-export` (bundle → `.unitypackage`) and the avatar rig resolution (`unity-model/src/rig.rs`,
-  the `unity avatar` CLI command) move to a **separate repository** `/Volumes/D/work/vrchat-rs`.
+  the `unity avatar` CLI command) move to a **separate repository** `/Volumes/D/work/vrchat-toolkit`.
 * `unity-model/src/classes/avatar.rs` is Unity's own `Avatar` class and stays in core.
 * `unity-package` stays in core: it is a generic archive format with no VRChat knowledge.
 
@@ -40,17 +40,17 @@ Decisions taken with the user:
   values intact, and Unity's own rewrite of the imported scene is byte-identical to the
   crate's file (the prefab's rewrite differs in two lines only: Unity renames the root
   GameObject to the asset file name, as it does for its own prefabs).
-* No `unity prefab` command was added: `unity scene` already accepts a `.prefab` (the same
+* No `unity prefab` command was added: `unity-asset scene` already accepts a `.prefab` (the same
   hierarchy view a bundle gets), so a new verb would only duplicate it.
 
-Original sketch. Today every CLI command takes a bundle (`unity scene <bundle>`). After this change the input is
+Original sketch. Today every CLI command takes a bundle (`unity-asset scene <bundle>`). After this change the input is
 whichever the path points at:
 
 ```
-unity scene   Assets/World/MyWorld.unity
-unity scene   Assets/Avatar/Avatar.prefab      # a prefab is a hierarchy too
-unity yaml    Assets/Avatar/Avatar.mat --json
-unity scene   some/bundle.vrca          # still works
+unity-asset scene   Assets/World/MyWorld.unity
+unity-asset scene   Assets/Avatar/Avatar.prefab      # a prefab is a hierarchy too
+unity-asset yaml    Assets/Avatar/Avatar.mat --json
+unity-asset scene   some/bundle.vrca          # still works
 ```
 
 Extension → reader:
@@ -91,10 +91,10 @@ Every existing command keeps its flags and output format. Done for `info`, `ls`,
 
 ## Part 2 — split the avatar/VRChat pipeline out
 
-Move to `/Volumes/D/work/vrchat-rs` (own git repo, depends on `unity-rs` by path or by version):
+Move to `/Volumes/D/work/vrchat-toolkit` (own git repo, depends on `unity-asset` by path or by version):
 
-* `crates/unity-export` → `vrchat-rs/crates/unity-export`
-* `unity-model/src/rig.rs` (humanoid + skeleton resolution) → `vrchat-rs/crates/unity-rig`
+* `crates/unity-export` → `vrchat-toolkit/crates/unity-export`
+* `unity-model/src/rig.rs` (humanoid + skeleton resolution) → `vrchat-toolkit/crates/unity-rig`
 * `unity-cli/src/cmd/avatar.rs` → the vrchat CLI
 
 Core keeps `unity-model::classes::avatar::Avatar`, `unity-package`, `unity-io`, `unity-yaml*`,
@@ -104,18 +104,18 @@ Core keeps `unity-model::classes::avatar::Avatar`, `unity-package`, `unity-io`, 
 vrchat CLI.
 
 **Reconsidered 2026-12-05.** The export of a bundle into a `.unitypackage` is Unity's own format,
-not VRChat's, so it came back: `vrchat-rs/crates/unity-export` (renamed `unity-extract`, then
+not VRChat's, so it came back: `vrchat-toolkit/crates/unity-export` (renamed `unity-extract`, then
 `unity-restore`) now lives here as `crates/unity-restore`, and `unity-rig` followed it. Its API sits
 behind the feature `export`, which `unity-cli` and the `vrchat` CLI enable; `unity-cli` gained
-`unity package`. `vrchat-rs` keeps `vrchat-api` and the `vrchat` CLI, and depends on this
+`unity-asset package`. `vrchat-toolkit` keeps `vrchat-api` and the `vrchat` CLI, and depends on this
 repository by git (`branch = "main"`, pinned in its `Cargo.lock`).
 
 ## Order of work
 
 1. ~~Wait for the `unity-retarget` implementation to land~~ (done).
 2. ~~`unity-asset` + extension detection + scene-from-text (core)~~ (done, see Part 1).
-3. ~~Cut `unity-export`, `rig`, `avatar` CLI into `/Volumes/D/work/vrchat-rs`; keep core green.~~
-   (done: `vrchat-rs` has `crates/unity-rig`, `crates/unity-export`, `crates/vrchat-cli` with the
+3. ~~Cut `unity-export`, `rig`, `avatar` CLI into `/Volumes/D/work/vrchat-toolkit`; keep core green.~~
+   (done: `vrchat-toolkit` has `crates/unity-rig`, `crates/unity-export`, `crates/vrchat-cli` with the
    `vrchat` binary: `avatar`, `package`, `package-read`, `package-unpack`. Core no longer
    references `unity-export`; `unity-model::rig` is gone, `classes::avatar::Avatar` stays.)
 4. ~~Remove the product-specific modules from `unity-codec`~~ (done: only `dxbc/` and

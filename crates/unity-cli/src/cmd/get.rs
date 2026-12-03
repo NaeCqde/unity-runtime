@@ -1,4 +1,4 @@
-//! `unity get`: one field of one text document.
+//! `unity-asset get`: one field of one text document.
 
 use crate::classes;
 use crate::input::Input;
@@ -10,7 +10,7 @@ use serde_json::json;
 use std::path::Path;
 use unity_asset::{lookup, FieldPath, Kind};
 
-/// Run `unity get`.
+/// Run `unity-asset get`.
 pub async fn run(
     file: &Path,
     path_id: Option<i64>,

@@ -1,4 +1,4 @@
-//! `unity textures`: one PNG per Texture2D plus a manifest.
+//! `unity-asset textures`: one PNG per Texture2D plus a manifest.
 
 use super::usage::{node_paths, Usage};
 use crate::input::Input;
@@ -53,7 +53,7 @@ fn one(resolver: &Resolver<'_>, o: &Object<'_>, out: &Path, usage: &Usage, scene
     })
 }
 
-/// Run `unity textures`.
+/// Run `unity-asset textures`.
 pub async fn run(path: &Path, out: &Path, json: bool) -> Result<()> {
     crate::output::directory_out(out)?;
     let input = Input::open_async(path).await?;

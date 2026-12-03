@@ -1,4 +1,4 @@
-//! `unity retarget`: convert a bundle to the other Unity version and report what was lost.
+//! `unity-asset retarget`: convert a bundle to the other Unity version and report what was lost.
 
 use crate::output::{human_size, print_json};
 use anyhow::{bail, Context, Result};
@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use unity_retarget::retarget::{self, Options};
 use unity_retarget::version::Version;
 
-/// A `unity retarget` invocation.
+/// A `unity-asset retarget` invocation.
 pub struct Args<'a> {
     /// The source bundle (read only).
     pub input: &'a Path,
@@ -22,7 +22,7 @@ pub struct Args<'a> {
     pub report: Option<PathBuf>,
 }
 
-/// Run `unity retarget`.
+/// Run `unity-asset retarget`.
 pub async fn run(args: Args<'_>) -> Result<()> {
     let to = Version::parse(args.to)?;
     // The converter writes a file itself (`unity-retarget` owns the write), so there is no

@@ -1,4 +1,4 @@
-//! `unity bundle write` and `unity bundle roundtrip`: repack a bundle, check the repack.
+//! `unity-asset bundle write` and `unity-asset bundle roundtrip`: repack a bundle, check the repack.
 
 use crate::output::{human_size, print_json};
 use crate::write;
@@ -73,7 +73,7 @@ fn block_summary(bundle: &Bundle) -> Value {
     })
 }
 
-/// Run `unity bundle write`.
+/// Run `unity-asset bundle write`.
 pub async fn run(input: &Path, output: &Path, compression: &str, json: bool) -> Result<()> {
     let compression = parse_compression(compression)?;
     let destination = write::destination(output, json)?;
@@ -122,7 +122,7 @@ pub async fn run(input: &Path, output: &Path, compression: &str, json: bool) -> 
     Ok(())
 }
 
-/// Run `unity bundle roundtrip`: read, write, read again, compare nodes and objects.
+/// Run `unity-asset bundle roundtrip`: read, write, read again, compare nodes and objects.
 pub async fn roundtrip(input: &Path, compression: &str, json: bool) -> Result<()> {
     let compression = parse_compression(compression)?;
     let raw = crate::input::bytes_async(input).await?;

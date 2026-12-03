@@ -7,7 +7,11 @@ impl Report {
     /// The report as Markdown.
     pub fn to_markdown(&self) -> String {
         let mut out = String::new();
-        let _ = writeln!(out, "# unity retarget: {} -> {}\n", self.from, self.to);
+        let _ = writeln!(
+            out,
+            "# unity-asset retarget: {} -> {}\n",
+            self.from, self.to
+        );
         let _ = writeln!(out, "- input: `{}`", self.input);
         let _ = writeln!(
             out,

@@ -1,4 +1,4 @@
-//! `unity peek`: the field tree of one object.
+//! `unity-asset peek`: the field tree of one object.
 
 use crate::classes;
 use crate::input::Input;
@@ -9,7 +9,7 @@ use std::path::Path;
 use unity_io::json::{to_json_depth, JsonOpts};
 use unity_io::Val;
 
-/// Run `unity peek`.
+/// Run `unity-asset peek`.
 pub async fn run(
     path: &Path,
     class: &str,

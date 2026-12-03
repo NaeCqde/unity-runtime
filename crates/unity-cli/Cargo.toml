@@ -1,13 +1,13 @@
 [package]
 name = "unity-cli"
-description = "`unity` command line tool: inspect, dump, extract and restore Unity asset bundles"
+description = "`unity-asset` command line tool: inspect, dump, extract and restore Unity asset bundles"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
 [[bin]]
-name = "unity"
+name = "unity-asset"
 path = "src/main.rs"
 
 [dependencies]
@@ -23,3 +23,4 @@ unity-yaml-bridge = { path = "../unity-yaml-bridge" }
 unity-retarget = { path = "../unity-retarget" }
 unity-package = { path = "../unity-package" }
 unity-restore = { path = "../unity-restore", features = ["export"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }

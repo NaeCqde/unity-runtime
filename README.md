@@ -1,8 +1,8 @@
-# unity-rs
+# unity-asset
 
 [English](README.en.md) | 日本語
 
-Unity のアセットバンドル(UnityFS)と Unity プロジェクトのテキストアセットを読み書きする Rust ライブラリ群と、`unity` コマンドです。
+Unity のアセットバンドル(UnityFS)と Unity プロジェクトのテキストアセットを読み書きする Rust ライブラリ群と、`unity-asset` コマンドです。
 
 クラスごとの決め打ちはしていません。バンドルが自分で持っている型ツリーをたどって値を復元するので、型ツリーさえあれば未知のクラスも読めます。
 
@@ -24,7 +24,7 @@ Unity のアセットバンドル(UnityFS)と Unity プロジェクトのテキ�
 - **バンドルの再パック**: 読み込んだ `Bundle` を再シリアライズし、指定した圧縮(無圧縮、LZ4、LZMA)で書き戻します。変更した値だけを差し替える `Bundle::edit` もあります。
 - **SerializedFile と UnityFS の書き手**: `Bundle::to_bytes` / `Bundle::write` と `WriteOptions`。ノードのバイト列は元のバンドルと同じになります。
 - **テキストアセット**: 読んだファイルをそのまま書き戻します(`text → TextAsset → text` がバイト一致)。1 つのフィールドを書き換えて保存することもできます。
-- **バージョン変換の結果**: 2019.4 と 2022.3 の相互変換(`unity retarget`)。
+- **バージョン変換の結果**: 2019.4 と 2022.3 の相互変換(`unity-asset retarget`)。
 - **`.unitypackage`**: 内容だけから決まる決定的なバイト列を書き出します(GUID 順、固定の mtime、uid/gid 0)。
 - **画像とメッシュ**: テクスチャを PNG、メッシュを中立 JSON と OBJ/MTL にします。
 
@@ -45,48 +45,53 @@ Unity のアセットバンドル(UnityFS)と Unity プロジェクトのテキ�
 | `unity-retarget` | 2019.4 と 2022.3 の相互変換、および一致検査 |
 | `unity-rig` | humanoid のボーン名と `m_TOS` をシーングラフのノードに解決する |
 | `unity-restore` | バンドルを `.unitypackage` に書き出す(プレハブ、マテリアル、テクスチャ、クリップ、メッシュ、GUID の配線)。API は feature `export` の後ろにあり、既定では無効 |
-| `unity-cli` | `unity` バイナリ |
+| `unity-cli` | `unity-asset` バイナリ |
 
-`unity-rig` と `unity-restore` は `vrchat-rs` から移ってきたものです(旧 `unity-export` → `unity-extract`)。`unity-restore` の API は feature `export`(ほかに `json`、`trivial`、`tables`)の後ろにあり、既定では無効です。`unity` と `vrchat` は `features = ["export"]` 付きで読むので、どちらのバイナリでも `package` / `restore` が使えます。
+`unity-rig` と `unity-restore` は `vrchat-toolkit` から移ってきたものです(旧 `unity-export` → `unity-extract`)。`unity-restore` の API は feature `export`(ほかに `json`、`trivial`、`tables`)の後ろにあり、既定では無効です。`unity-asset` と `vrchat` は `features = ["export"]` 付きで読むので、どちらのバイナリでも `package` / `restore` が使えます。
 
-`unity-restore` が使う対応表はリポジトリ直下の `data/` にあります(`shader-map.json` 299 件、`script-map.json` 35 件)。VRChat 固有の行はここには置かず、`vrchat-rs` の `data/` にあります(`vrchat-restore` が重ねます)。
+`unity-restore` が使う対応表はリポジトリ直下の `data/` にあります(`shader-map.json` 299 件、`script-map.json` 35 件)。VRChat 固有の行はここには置かず、`vrchat-toolkit` の `data/` にあります(`vrchat-restore` が重ねます)。
 
 `unity-io` は純粋なパーサのままです。テクスチャのデコーダにも、特定の製品を知るコードにも依存しません。クラスの意味を知るのは `unity-model` から上です。
 
 ## CLI
 
-`unity` のサブコマンド名にハイフンは使いません。動詞が必要なものだけ入れ子にします。
+`unity-asset` のサブコマンド名にハイフンは使いません。動詞が必要なものだけ入れ子にします。
 
 | コマンド | すること |
 |---|---|
-| `unity info <BUNDLE>...` | ノード、SerializedFile の数、Unity バージョン、クラスの内訳 |
-| `unity ls <BUNDLE>` | オブジェクトの一覧(ファイル、パス ID、クラス、名前) |
-| `unity tree <BUNDLE> --class <C>` | クラスの型ツリー |
-| `unity peek <BUNDLE> --class <C>` | 1 つのオブジェクトのフィールド木 |
-| `unity formats <BUNDLE>` | `Texture2D` の幅・高さ・形式・ミップ数のヒストグラム(常に JSON) |
-| `unity objects <BUNDLE> --out <DIR>` | クラスごとに `objects.json` |
-| `unity extract <BUNDLE> --out <DIR>` | SerializedFile のノードとリソースノードを、マニフェストと一緒に書き出す |
-| `unity package <BUNDLE>` | バンドルを `.unitypackage` に戻す。`--out` で出力先、`--assets-dir` でプロジェクトツリーも書く。`--shader-map` / `--script-map` は同梱の表に合成する(同じ名前は指定した方が勝つ) |
-| `unity bundle write <IN> <OUT>` | 読み直して再シリアライズし、再圧縮する。ノード表とハッシュを表示 |
-| `unity bundle roundtrip <BUNDLE>` | 書いて読み直し、ノードとオブジェクトが一致するか報告 |
-| `unity retarget <IN> <OUT> --to <V>` | 別の Unity バージョンに変換する |
-| `unity retarget check <BUNDLE> --at <V>` | 変換せず、対象バージョンと合わない箇所を報告する |
-| `unity scene <BUNDLE>` | GameObject の階層。ローカル TRS、ワールド座標、コンポーネント、深さの分布 |
-| `unity textures <BUNDLE> --out <DIR>` | すべての `Texture2D` を PNG にし、マニフェストを書く |
-| `unity meshes <BUNDLE> --out <DIR>` | メッシュを中立 JSON に(`--obj` で OBJ/MTL も) |
-| `unity materials <BUNDLE>` | マテリアル。シェーダ、型付きプロパティ、解決したテクスチャ |
-| `unity anims <BUNDLE>` | `AnimationClip` のバインディング、クラス、カーブの格納先 |
-| `unity yaml <BUNDLE> --out <DIR>` | すべてのオブジェクトを `<ClassId>_<pathId>.asset` として書き出す |
-| `unity yaml parse <FILE>` | テキストアセットの文書を一覧またはダンプする |
-| `unity get <FILE> --field <P>` | 1 つのフィールドの値と種類 |
-| `unity paths <FILE>` | テキスト文書のフィールドパスの一覧(読める場所と書ける場所) |
-| `unity set <FILE> --field <P> --value <V>` | 1 つのフィールドを置き換えて書き戻す |
-| `unity diff <A> <B>` | 2 つのアセットを文書ごとに比べる |
+| `unity-asset info <BUNDLE>...` | ノード、SerializedFile の数、Unity バージョン、クラスの内訳 |
+| `unity-asset ls <BUNDLE>` | オブジェクトの一覧(ファイル、パス ID、クラス、名前) |
+| `unity-asset tree <BUNDLE> --class <C>` | クラスの型ツリー |
+| `unity-asset peek <BUNDLE> --class <C>` | 1 つのオブジェクトのフィールド木 |
+| `unity-asset formats <BUNDLE>` | `Texture2D` の幅・高さ・形式・ミップ数のヒストグラム(常に JSON) |
+| `unity-asset objects <BUNDLE> --out <DIR>` | クラスごとに `objects.json` |
+| `unity-asset extract <BUNDLE> --out <DIR>` | SerializedFile のノードとリソースノードを、マニフェストと一緒に書き出す |
+| `unity-asset package <BUNDLE>` | バンドルを `.unitypackage` に戻す。`--out` で出力先、`--assets-dir` でプロジェクトツリーも書く。`--shader-map` / `--script-map` は同梱の表に合成する(同じ名前は指定した方が勝つ) |
+| `unity-asset bundle write <IN> <OUT>` | 読み直して再シリアライズし、再圧縮する。ノード表とハッシュを表示 |
+| `unity-asset bundle roundtrip <BUNDLE>` | 書いて読み直し、ノードとオブジェクトが一致するか報告 |
+| `unity-asset retarget <IN> <OUT> --to <V>` | 別の Unity バージョンに変換する |
+| `unity-asset retarget check <BUNDLE> --at <V>` | 変換せず、対象バージョンと合わない箇所を報告する |
+| `unity-asset scene <BUNDLE>` | GameObject の階層。ローカル TRS、ワールド座標、コンポーネント、深さの分布 |
+| `unity-asset textures <BUNDLE> --out <DIR>` | すべての `Texture2D` を PNG にし、マニフェストを書く |
+| `unity-asset meshes <BUNDLE> --out <DIR>` | メッシュを中立 JSON に(`--obj` で OBJ/MTL も) |
+| `unity-asset materials <BUNDLE>` | マテリアル。シェーダ、型付きプロパティ、解決したテクスチャ |
+| `unity-asset anims <BUNDLE>` | `AnimationClip` のバインディング、クラス、カーブの格納先 |
+| `unity-asset yaml <BUNDLE> --out <DIR>` | すべてのオブジェクトを `<ClassId>_<pathId>.asset` として書き出す |
+| `unity-asset yaml parse <FILE>` | テキストアセットの文書を一覧またはダンプする |
+| `unity-asset get <FILE> --field <P>` | 1 つのフィールドの値と種類 |
+| `unity-asset paths <FILE>` | テキスト文書のフィールドパスの一覧(読める場所と書ける場所) |
+| `unity-asset set <FILE> --field <P> --value <V>` | 1 つのフィールドを置き換えて書き戻す |
+| `unity-asset map <INPUTS>...` | フォルダ(エディタで開いている `Assets`)、`.unitypackage`、`.zip` から `shader-map.json` と `script-map.json` を作る。`--out` で出力先(既定はカレント)、`--shader-map` / `--script-map` で既存の表を重ねる。`--out data` で同梱の表を作り直せる |
+| `unity-asset diff <A> <B>` | 2 つのアセットを文書ごとに比べる |
 
 グローバルなフラグは 2 つです。
 
 - `--json`: 標準出力に JSON を 1 つだけ書きます。サブコマンドの前でも後ろでも構いません。
 - `--as-kind <bundle|text>`: すべての入力を、名前ではなく指定した種類として読みます。
+
+`.rar` は読めません(`unrar x` / `7z x` で展開してからフォルダを渡します)。シェーダの名前は `.shader` の
+`Shader "..."`、スクリプトの名前は `.cs` の `namespace` とクラスから取り、GUID は隣の `.meta` の
+`guid:` から取ります。同じ名前で GUID が違うものが出たら先に見た方を残し、件数を報告します。
 
 ## 出力の約束
 
@@ -99,7 +104,7 @@ Unity のアセットバンドル(UnityFS)と Unity プロジェクトのテキ�
 | コード | 意味 |
 |---|---|
 | 0 | 成功 |
-| 1 | `unity diff` で 2 つのアセットが違う |
+| 1 | `unity-asset diff` で 2 つのアセットが違う |
 | 2 | 使い方の誤り(フラグの値、引数の組み合わせ) |
 | 3 | 入力が読めない、またはそのコマンドに合わない |
 | 4 | 出力を書けなかった |
@@ -118,27 +123,27 @@ Unity のアセットバンドル(UnityFS)と Unity プロジェクトのテキ�
 
 ```bash
 # バンドルの中身を知る
-unity info avatar.vrca
-unity ls avatar.vrca --class 28 --limit 20
+unity-asset info avatar.vrca
+unity-asset ls avatar.vrca --class 28 --limit 20
 
 # テクスチャとメッシュを取り出す
-unity textures avatar.vrca --out out/tex
-unity meshes avatar.vrca --out out/mesh --obj
+unity-asset textures avatar.vrca --out out/tex
+unity-asset meshes avatar.vrca --out out/mesh --obj
 
 # テキストアセットの 1 フィールドを読んで書き換える
-unity paths Assets/Scenes/Main.unity --class GameObject
-unity get Assets/Scenes/Main.unity --field m_Name
-unity set Assets/Scenes/Main.unity --field m_Name --value Cube2 --out /tmp/Main.unity
+unity-asset paths Assets/Scenes/Main.unity --class GameObject
+unity-asset get Assets/Scenes/Main.unity --field m_Name
+unity-asset set Assets/Scenes/Main.unity --field m_Name --value Cube2 --out /tmp/Main.unity
 
 # 2 つの版の違いを見る(違えば終了コード 1)
-unity diff old/Main.unity new/Main.unity --only-changed
+unity-asset diff old/Main.unity new/Main.unity --only-changed
 
 # バンドルを書き直し、往復を確かめる
-unity bundle write in.bundle out.bundle --compression lz4
-unity bundle roundtrip out.bundle
+unity-asset bundle write in.bundle out.bundle --compression lz4
+unity-asset bundle roundtrip out.bundle
 
 # 2022.3 のバンドルを 2019.4 に変換し、捨てた項目を Markdown で残す
-unity retarget in2022.bundle out2019.bundle --to 2019.4 --report drops.md
+unity-asset retarget in2022.bundle out2019.bundle --to 2019.4 --report drops.md
 ```
 
 ## ライブラリとして使う
@@ -180,21 +185,21 @@ assert!(asset.fidelity().byte_identical);   // text -> TextAsset -> text
 
 **往復がそのまま合格条件です。** Unity が書いたファイルは `text → TextAsset → text` でバイト一致します。各文書は元のチャンクを覚えていて、そのまま返すので、字面の違う書き方(シーンは長い `m_Children` を要素ごとに折り返し、プレハブは最初の要素だけで折り返す)も再現できます。エディタが違う字面を選ぶ場合は `TextAsset::emitter_fidelity()` が報告します。文書を編集すると、以後はフィールド木から書きます。
 
-テキストで表せない情報は、推測せずに報告します(`TextAsset::losses()`、`unity yaml parse --json`)。たとえば `1` が `bool` か `int` か、`1.0` が `f32` か `f64` か、`{fileID: 5}` が `PPtr` か単なる構造体かは、テキストだけでは決まりません。`stripped` の文書(プレハブインスタンスのプレースホルダ)はそのまま保持します。未知のクラス ID の文書も、フィールドもクラス名も捨てません。
+テキストで表せない情報は、推測せずに報告します(`TextAsset::losses()`、`unity-asset yaml parse --json`)。たとえば `1` が `bool` か `int` か、`1.0` が `f32` か `f64` か、`{fileID: 5}` が `PPtr` か単なる構造体かは、テキストだけでは決まりません。`stripped` の文書(プレハブインスタンスのプレースホルダ)はそのまま保持します。未知のクラス ID の文書も、フィールドもクラス名も捨てません。
 
-`unity get`、`unity paths`、`unity set` は、1 つの文書の 1 つのフィールドを読み書きします。
+`unity-asset get`、`unity-asset paths`、`unity-asset set` は、1 つの文書の 1 つのフィールドを読み書きします。
 
 ```bash
-unity get Main.unity --field m_Name --path-id 1234 --json
-unity paths Main.unity --class GameObject --max-depth 3
-unity set Main.unity --field m_Name --value Cube2 --in-place
+unity-asset get Main.unity --field m_Name --path-id 1234 --json
+unity-asset paths Main.unity --class GameObject --max-depth 3
+unity-asset set Main.unity --field m_Name --value Cube2 --in-place
 ```
 
-`--path-id` は、条件に合う文書が 1 つだけのときは省略できます。`unity set` は編集した文書だけを書き直し、ほかの文書は読んだバイト列のまま書き戻します。`--kind auto|int|float|string|bool` で値の読み方を決められます。
+`--path-id` は、条件に合う文書が 1 つだけのときは省略できます。`unity-asset set` は編集した文書だけを書き直し、ほかの文書は読んだバイト列のまま書き戻します。`--kind auto|int|float|string|bool` で値の読み方を決められます。
 
 ## diff
 
-`unity diff` は 2 つのアセットを、`(パス ID, クラス)` で対応づけた文書ごとに比べます。比べるのはテキストではなく値なので、同じ値を別の書き方でしたもの(`{fileID: 1}` と `{m_FileID: 0, m_PathID: 1}`、`0` と `-0`、`1` と `true`)は同じとみなします。両側ともテキストアセットか、両側ともバンドルである必要があります。違いがあれば終了コード 1 です。
+`unity-asset diff` は 2 つのアセットを、`(パス ID, クラス)` で対応づけた文書ごとに比べます。比べるのはテキストではなく値なので、同じ値を別の書き方でしたもの(`{fileID: 1}` と `{m_FileID: 0, m_PathID: 1}`、`0` と `-0`、`1` と `true`)は同じとみなします。両側ともテキストアセットか、両側ともバンドルである必要があります。違いがあれば終了コード 1 です。
 
 `--only-added`、`--only-removed`、`--only-changed`、`--path-id`、`--max-items` で絞り込めます。
 
@@ -206,7 +211,7 @@ unity set Main.unity --field m_Name --value Cube2 --in-place
 - 素材のキーワード、アニメーションのストリーム数、`RenderTexture` の深度形式など、1 フィールドの操作では済まない変換は専用の処理で行います。
 - ルール表が「変換できない」としているクラス(Shader)は、対象の型ツリーの形で、残せたフィールドだけを書き直します。
 - 捨てた項目は `--report <PATH>` で Markdown として残せます。JSON でも同じ内容が取れます。
-- `unity retarget check` は、変換せずに、バージョンと合わないオブジェクト、`serializedVersion`、コンテナのヘッダを列挙します。
+- `unity-asset retarget check` は、変換せずに、バージョンと合わないオブジェクト、`serializedVersion`、コンテナのヘッダを列挙します。
 
 ## テスト
 

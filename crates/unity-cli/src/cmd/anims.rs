@@ -1,4 +1,4 @@
-//! `unity anims`: AnimationClips with their bindings and curve stores.
+//! `unity-asset anims`: AnimationClips with their bindings and curve stores.
 
 use crate::input::Input;
 use crate::output::print_json;
@@ -65,7 +65,7 @@ fn clip_json(
     })
 }
 
-/// Run `unity anims`.
+/// Run `unity-asset anims`.
 pub async fn run(path: &Path, json: bool) -> Result<()> {
     let input = Input::open_async(path).await?;
     let bundle = input.bundle()?;

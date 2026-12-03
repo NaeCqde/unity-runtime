@@ -56,7 +56,7 @@ impl Report {
             .map(|(id, name, n)| json!({"classId": id, "class": name, "objects": n}))
             .collect();
         json!({
-            "tool": "unity retarget",
+            "tool": "unity-asset retarget",
             "from": self.from.label(),
             "to": self.to.label(),
             "input": self.input,

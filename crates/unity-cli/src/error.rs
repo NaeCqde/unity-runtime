@@ -142,8 +142,8 @@ pub fn exit_code(err: &anyhow::Error) -> i32 {
     kind_of(err).exit_code()
 }
 
-/// A required argument the parser could not enforce (`unity yaml parse` shares the base
-/// command of `unity yaml`), with the usage line as the hint.
+/// A required argument the parser could not enforce (`unity-asset yaml parse` shares the base
+/// command of `unity-asset yaml`), with the usage line as the hint.
 pub fn missing_arguments(usage: &str) -> anyhow::Error {
     anyhow::Error::new(CliError::usage(format!("missing arguments: {usage}")).hint(usage))
 }

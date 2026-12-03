@@ -83,7 +83,7 @@ fn sample_b_decomposition_values_and_idempotence_for_every_compression() {
     }
 }
 
-/// SHA-256 of the sample_b nodes as extracted by `unity extract` from the original bundle.
+/// SHA-256 of the sample_b nodes as extracted by `unity-asset extract` from the original bundle.
 const SAMPLE_B_NODES: [(&str, &str); 2] = [
     (
         "CAB-7235b637e8c8b024c84a8c53ab4665cc.resS",

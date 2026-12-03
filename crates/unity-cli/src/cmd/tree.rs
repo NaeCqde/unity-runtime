@@ -1,4 +1,4 @@
-//! `unity tree`: print the type tree of one class.
+//! `unity-asset tree`: print the type tree of one class.
 
 use crate::classes;
 use crate::input::Input;
@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 use std::path::Path;
 use unity_io::TypeTree;
 
-/// Run `unity tree`.
+/// Run `unity-asset tree`.
 pub async fn run(path: &Path, class: &str, index: usize, json: bool) -> Result<()> {
     let input = Input::open_async(path).await?;
     let bundle = input.bundle()?;
