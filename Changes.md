@@ -5,7 +5,7 @@
 - `unity-asset map` を追加した。フォルダ(エディタで開いている `Assets`)、`.unitypackage`、`.zip` から `shader-map.json` と `script-map.json` を作る。`--out data` で同梱の表を作り直せる(表の書式は今の `data/` と同じ 1 行 1 件)
 - 実行ファイル名をリポジトリ名に合わせ、`unity` から `unity-asset` にした。CI とリリースのアセット名も `unity-asset-<platform>` になった
 - 対応表を `crates/unity-asset-restore/data/` からリポジトリ直下の `data/` へ移した(`shader-map.json` 316→299 件、`script-map.json` 72→35 件)
-- VRChat 固有の行(`VRChat/*` のシェーダ 17 件、VRChat SDK のスクリプト 37 件)は `vrchat-toolkit` の `data/` へ移し、`unity-asset-restore` からは外した。`vrchat-toolkit` の CLI は `vrchat-restore` が重ねて読む
+- VRChat 固有の行(`VRChat/*` のシェーダ 17 件、VRChat SDK のスクリプト 37 件)は `vrchat-toolkit` の `data/` へ移し、`unity-asset-restore` からは外した。`vrchat-toolkit` の CLI は `vrchat-toolkit-restore` が重ねて読む
 - リポジトリ名の変更(`unity-rs` → `unity-asset`)を文書と CI に反映した。CI の成果物の名前をリリースのアセット名に揃えた
 
 

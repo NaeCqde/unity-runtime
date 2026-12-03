@@ -6,7 +6,7 @@
 - `shader-map.json` — シェーダ名 → `{guid, fileID}`(299 件、Unity 一般)
 
 **VRChat 固有の行はここに置きません。** VRChat SDK のスクリプト(37 件)と `VRChat/*` のシェーダ(17 件)は
-`vrchat-toolkit` の `data/` にあり、`vrchat-restore` がこの表に重ねます(同じ名前は後から重ねた方が勝つ)。
+`vrchat-toolkit` の `data/` にあり、`vrchat-toolkit-restore` がこの表に重ねます(同じ名前は後から重ねた方が勝つ)。
 出典・実測手順も `vrchat-toolkit/data/README.md` にあります。`unity-asset-cli` はこのディレクトリの 2 つだけを
 見るので、`.vrca` を `unity-asset package` で戻すと VRChat の `m_Script` と `VRChat/*` のシェーダは
 未解決として報告されます。

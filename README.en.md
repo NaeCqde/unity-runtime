@@ -65,7 +65,7 @@ re-serialized with only the edited values replaced.
 
 The tables `unity-asset-restore` reads live in `data/` at the root of this repository: `shader-map.json`
 (299 entries) and `script-map.json` (35 entries). VRChat's own rows are not here; they live in
-`vrchat-toolkit`'s `data/`, and its `vrchat-restore` layers them on top.
+`vrchat-toolkit`'s `data/`, and its `vrchat-toolkit-restore` layers them on top.
 
 `unity-asset-io` stays a pure parser. It depends neither on the texture decoder nor on code that knows a
 particular product. Knowing what a class means starts at `unity-asset-model`.
