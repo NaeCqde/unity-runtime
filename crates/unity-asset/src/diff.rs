@@ -8,7 +8,7 @@
 //! A document's fields compare as a map by name (declaration order is not a value) and an
 //! array by index; a path only one side has is reported whole, at its topmost field.
 
-use unity_io::Val;
+use unity_asset_io::Val;
 
 /// How deep a comparison descends before it reports the rest of a subtree as one change
 /// (a guard against a pathological tree, never reached by Unity's own layout).

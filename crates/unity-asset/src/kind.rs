@@ -14,8 +14,8 @@
 //! blob has no value the command line could give it, so an edit refuses that instead of
 //! silently changing it.
 
-use unity_io::Val;
-use unity_yaml::Node;
+use unity_asset_io::Val;
+use unity_asset_yaml::Node;
 
 /// The kind of one field value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -121,8 +121,8 @@ impl Kind {
 #[cfg(test)]
 mod tests {
     use super::Kind;
-    use unity_io::Val;
-    use unity_yaml::Node;
+    use unity_asset_io::Val;
+    use unity_asset_yaml::Node;
 
     #[test]
     fn reads_the_inferred_kind_of_values() {

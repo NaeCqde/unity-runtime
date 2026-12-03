@@ -5,7 +5,7 @@
 //! over the field names of the container that was searched.
 
 use super::{FieldPath, LookupError, Step};
-use unity_io::Val;
+use unity_asset_io::Val;
 
 /// Describe the failure of `step` at `at` (the value the prefix `done` names).
 pub(super) fn failure(path: &FieldPath, done: &[Step], at: &Val, step: &Step) -> LookupError {

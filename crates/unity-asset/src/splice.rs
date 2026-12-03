@@ -3,7 +3,7 @@
 //! A whole-document re-emit cannot be trusted to leave an untouched byte alone: the same
 //! document holds flow maps our emitter would wrap (a 92-column `- target: {fileID: …, guid:
 //! …, type: 3}` Unity kept on one line) and scalars it would re-quote. So an edit replaces the
-//! byte range the parser recorded for the value ([`unity_yaml::Span`]) and nothing else.
+//! byte range the parser recorded for the value ([`unity_asset_yaml::Span`]) and nothing else.
 //!
 //! When the new value cannot be written inside the old range — a block collection where a
 //! scalar or a flow collection was, or a flow collection long enough for the emitter to wrap
@@ -11,7 +11,7 @@
 //! mapping entry (`key: value`) or sequence item (`- value`). [`Spliced`] reports that.
 
 use crate::path::{FieldPath, Step};
-use unity_yaml::{Node, Span};
+use unity_asset_yaml::{Node, Span};
 
 /// How an edited document was written back.
 #[derive(Clone, Debug)]
@@ -202,7 +202,7 @@ fn emit_entry(source: &str, step: &Step, node: &Node, start: usize) -> Option<St
         Step::Field(key) => Node::Map(vec![(key.clone(), node.clone())]),
         Step::Index(_) => Node::Seq(vec![node.clone()]),
     };
-    let text = unity_yaml::node_to_string(&entry, indent);
+    let text = unity_asset_yaml::node_to_string(&entry, indent);
     let pad = " ".repeat(indent);
     let text = text.strip_prefix(pad.as_str()).unwrap_or(&text);
     Some(text.trim_end_matches('\n').to_owned())
@@ -225,7 +225,7 @@ fn inline_text(node: &Node) -> Option<String> {
     if block {
         return None;
     }
-    let text = unity_yaml::node_to_string(node, 0);
+    let text = unity_asset_yaml::node_to_string(node, 0);
     let text = text.trim_end_matches('\n');
     (!text.contains('\n')).then(|| text.to_owned())
 }

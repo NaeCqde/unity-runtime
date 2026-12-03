@@ -8,9 +8,9 @@ publish.workspace = true
 
 [dependencies]
 anyhow.workspace = true
-unity-io = { path = "../unity-io" }
-unity-yaml = { path = "../unity-yaml" }
-unity-yaml-bridge = { path = "../unity-yaml-bridge" }
+unity-asset-io = { path = "../unity-asset-io" }
+unity-asset-yaml = { path = "../unity-asset-yaml" }
+unity-asset-yaml-bridge = { path = "../unity-asset-yaml-bridge" }
 tokio = { workspace = true, optional = true }
 
 [dev-dependencies]

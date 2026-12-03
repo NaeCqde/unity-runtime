@@ -1,21 +1,21 @@
 # 対応表のデータ
 
-このディレクトリはリポジトリ直下の `data/` で、`unity-restore` が `include_str!` で読み込みます。
+このディレクトリはリポジトリ直下の `data/` で、`unity-asset-restore` が `include_str!` で読み込みます。
 
 - `script-map.json` — スクリプト型名 → `{guid, fileID}`(35 件、Unity 一般)
 - `shader-map.json` — シェーダ名 → `{guid, fileID}`(299 件、Unity 一般)
 
 **VRChat 固有の行はここに置きません。** VRChat SDK のスクリプト(37 件)と `VRChat/*` のシェーダ(17 件)は
 `vrchat-toolkit` の `data/` にあり、`vrchat-restore` がこの表に重ねます(同じ名前は後から重ねた方が勝つ)。
-出典・実測手順も `vrchat-toolkit/data/README.md` にあります。`unity-cli` はこのディレクトリの 2 つだけを
+出典・実測手順も `vrchat-toolkit/data/README.md` にあります。`unity-asset-cli` はこのディレクトリの 2 つだけを
 見るので、`.vrca` を `unity-asset package` で戻すと VRChat の `m_Script` と `VRChat/*` のシェーダは
 未解決として報告されます。
 
 形式は `{"<名前>": {"guid": "<32 桁>", "fileID": <int>}}`(`RefMap::from_json`、
-`crates/unity-restore/src/maps.rs`)。省略時の `fileID` はシェーダが 4800000、スクリプトが 11500000。
+`crates/unity-asset-restore/src/maps.rs`)。省略時の `fileID` はシェーダが 4800000、スクリプトが 11500000。
 
 リンカは `<assembly>:<namespace>.<class>`、`<assembly 名 - ".dll">:<namespace>.<class>`、
-`<namespace>.<class>`、`<class>` の順に引きます(`crates/unity-restore/src/link.rs`)。
+`<namespace>.<class>`、`<class>` の順に引きます(`crates/unity-asset-restore/src/link.rs`)。
 
 ---
 
@@ -24,7 +24,7 @@
 `unity-asset package <BUNDLE>` と `vrchat package <BUNDLE>` が既定で読む、シェーダ名 → `{guid, fileID}` の対応表(リポジトリ直下 `data/shader-map.json`)。上書きしたいときは `--shader-map` で渡す。
 
 `shader-map.json` は**トップレベルが「シェーダ名 → オブジェクト」だけ**の JSON。`RefMap::from_json`
-（`crates/unity-restore/src/maps.rs`）はトップレベルの全キーを名前として読むので、コメント用の
+（`crates/unity-asset-restore/src/maps.rs`）はトップレベルの全キーを名前として読むので、コメント用の
 `_meta` 等を足すと読めなくなる。出典はこのファイルに書く。
 
 形式（読み取り側の綴りに合わせる）:

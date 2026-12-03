@@ -13,8 +13,8 @@
 
 use anyhow::{bail, Result};
 use std::fmt;
-use unity_io::Val;
-use unity_yaml::Node;
+use unity_asset_io::Val;
+use unity_asset_yaml::Node;
 
 mod suggest;
 
@@ -316,8 +316,8 @@ fn set_at(node: &mut Node, steps: &[Step], value: Node) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{lookup, lookup_mut, node_get, node_set, paths_of, FieldPath, Step};
-    use unity_io::Val;
-    use unity_yaml::Node;
+    use unity_asset_io::Val;
+    use unity_asset_yaml::Node;
 
     fn obj(fields: &[(&str, Val)]) -> Val {
         Val::Obj(

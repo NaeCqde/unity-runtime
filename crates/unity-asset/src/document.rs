@@ -1,8 +1,8 @@
 //! One Unity object of a text asset: its framing, its original text and its field tree.
 
-use unity_io::Val;
-use unity_yaml::{Node, Span, UnityDocument};
-use unity_yaml_bridge::node_to_val;
+use unity_asset_io::Val;
+use unity_asset_yaml::{Node, Span, UnityDocument};
+use unity_asset_yaml_bridge::node_to_val;
 
 use crate::{spelling, splice};
 
@@ -176,7 +176,7 @@ impl TextDocument {
 /// Write one document: its `--- !u!` marker and its fields, without the file header and
 /// ending with exactly one `\n` (the asset joins documents with the blank line Unity writes).
 pub fn write_document(doc: &UnityDocument) -> String {
-    let text = unity_yaml_bridge::write_asset(doc);
+    let text = unity_asset_yaml_bridge::write_asset(doc);
     let text = match text.find("--- ") {
         Some(start) => &text[start..],
         None => text.as_str(),

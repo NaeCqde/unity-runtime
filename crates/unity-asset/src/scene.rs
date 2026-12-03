@@ -1,10 +1,10 @@
 //! Text assets as scene objects.
 //!
-//! The hierarchy, world transforms and component lists are `unity-model`'s job; this module
+//! The hierarchy, world transforms and component lists are `unity-asset-model`'s job; this module
 //! only restores the few fields Unity's *text* form leaves out and the typed readers need.
 
 use crate::TextAsset;
-use unity_io::Val;
+use unity_asset_io::Val;
 
 /// `GameObject`, whose text form writes `m_TagString` instead of the runtime `m_Tag` index.
 const GAME_OBJECT: i32 = 1;
@@ -20,7 +20,7 @@ const TAGS: [&str; 7] = [
     "GameController",
 ];
 
-/// One object of a text scene in the shape `unity_model` reads.
+/// One object of a text scene in the shape `unity_asset_model` reads.
 #[derive(Clone, Debug)]
 pub struct SceneObject {
     /// Unity class id.

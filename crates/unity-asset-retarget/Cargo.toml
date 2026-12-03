@@ -1,0 +1,20 @@
+[package]
+name = "unity-asset-retarget"
+description = "Bidirectional Unity version retargeting (2019.4 <-> 2022.3) of asset bundles on top of unity-asset-io"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+serde_json.workspace = true
+unity-asset-io = { path = "../unity-asset-io" }
+tokio = { workspace = true, optional = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt"] }
+
+[features]
+default = ["async"]
+async = ["dep:tokio"]

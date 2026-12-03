@@ -1,18 +1,18 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/unity-io",
-    "crates/unity-model",
-    "crates/unity-yaml",
-    "crates/unity-yaml-bridge",
+    "crates/unity-asset-io",
+    "crates/unity-asset-model",
+    "crates/unity-asset-yaml",
+    "crates/unity-asset-yaml-bridge",
     "crates/unity-asset",
-    "crates/unity-package",
-    "crates/unity-codec",
-    "crates/unity-textures",
-    "crates/unity-retarget",
-    "crates/unity-rig",
-    "crates/unity-restore",
-    "crates/unity-cli",
+    "crates/unity-asset-package",
+    "crates/unity-asset-codec",
+    "crates/unity-asset-textures",
+    "crates/unity-asset-retarget",
+    "crates/unity-asset-rig",
+    "crates/unity-asset-restore",
+    "crates/unity-asset-cli",
 ]
 
 [workspace.package]

@@ -12,7 +12,7 @@ Unity のアセットバンドル(UnityFS)と Unity プロジェクトのテキ�
 - **SerializedFile**: ヘッダ、オブジェクト表、外部参照、型テーブル、型ツリー。
 - **任意のオブジェクト**: 型ツリーをたどって中立な値の木(`Val`)にします。
 - **テキストアセット**: `.unity` `.prefab` `.asset` `.mat` `.anim` `.controller` `.mask` `.overrideController` `.physicMaterial` `.renderTexture`。取り込み用の `.meta` は中身そのままに保持します。
-- **`.unitypackage`**: gzip された ustar アーカイブ。GUID ごとのディレクトリ(`asset`、`asset.meta`、`pathname`、任意の `preview.png`)を読み書きします。CLI にサブコマンドはなく、ライブラリ(`unity-package` クレート)から使います。
+- **`.unitypackage`**: gzip された ustar アーカイブ。GUID ごとのディレクトリ(`asset`、`asset.meta`、`pathname`、任意の `preview.png`)を読み書きします。CLI にサブコマンドはなく、ライブラリ(`unity-asset-package` クレート)から使います。
 - **テクスチャ**: `Texture2D` を RGBA8 にデコードします。扱う形式は RGBA32/ARGB32/BGRA32/RGB24/Alpha8/R8/R16/RG16/RGB565/RGBA4444 などの無圧縮系、BC1〜BC7、ASTC(4x4〜12x12)、ETC1/ETC2、EAC、PVRTC 2bpp/4bpp、ATC、Unity の Crunch 圧縮(DXT1/DXT5)、半精度と浮動小数点の形式です。ストリーミングされたテクスチャ(`.resS`)も解決します。
 - **シェーダ**: コンパイル済み `DXBC` コンテナと D3D10/SM4 命令列を、GPU も外部のディスアセンブラも使わずに読みます。
 - **メッシュ**: 頂点ストリームと索引バッファを `Mesh` オブジェクトから取り出します。
@@ -34,24 +34,24 @@ Unity のアセットバンドル(UnityFS)と Unity プロジェクトのテキ�
 
 | クレート | 役割 |
 |---|---|
-| `unity-io` | UnityFS コンテナと SerializedFile の読み書き。型ツリーをたどって `Val` を作り、`Val` をバイト列に戻す |
-| `unity-model` | `Val` の上に載る型付きクラス層。`Resolver` による参照解決、シーングラフ、メッシュ/テクスチャ/マテリアルの書き出し |
-| `unity-textures` | テクスチャ形式から RGBA8 へのデコード(行は Unity のメモリ順、つまり下から) |
-| `unity-yaml` | Unity のテキスト YAML の読み書き。文書順と字面を保ちます |
-| `unity-yaml-bridge` | `Val` と YAML ノードの相互変換 |
+| `unity-asset-io` | UnityFS コンテナと SerializedFile の読み書き。型ツリーをたどって `Val` を作り、`Val` をバイト列に戻す |
+| `unity-asset-model` | `Val` の上に載る型付きクラス層。`Resolver` による参照解決、シーングラフ、メッシュ/テクスチャ/マテリアルの書き出し |
+| `unity-asset-textures` | テクスチャ形式から RGBA8 へのデコード(行は Unity のメモリ順、つまり下から) |
+| `unity-asset-yaml` | Unity のテキスト YAML の読み書き。文書順と字面を保ちます |
+| `unity-asset-yaml-bridge` | `Val` と YAML ノードの相互変換 |
 | `unity-asset` | テキストアセットを文書の並びとして読み書き。フィールド編集と `diff` もここ |
-| `unity-package` | `.unitypackage` の読み書き。tar も gzip も自前で扱います |
-| `unity-codec` | DXBC シェーダバイトコードとメッシュバッファの補助 |
-| `unity-retarget` | 2019.4 と 2022.3 の相互変換、および一致検査 |
-| `unity-rig` | humanoid のボーン名と `m_TOS` をシーングラフのノードに解決する |
-| `unity-restore` | バンドルを `.unitypackage` に書き出す(プレハブ、マテリアル、テクスチャ、クリップ、メッシュ、GUID の配線)。API は feature `export` の後ろにあり、既定では無効 |
-| `unity-cli` | `unity-asset` バイナリ |
+| `unity-asset-package` | `.unitypackage` の読み書き。tar も gzip も自前で扱います |
+| `unity-asset-codec` | DXBC シェーダバイトコードとメッシュバッファの補助 |
+| `unity-asset-retarget` | 2019.4 と 2022.3 の相互変換、および一致検査 |
+| `unity-asset-rig` | humanoid のボーン名と `m_TOS` をシーングラフのノードに解決する |
+| `unity-asset-restore` | バンドルを `.unitypackage` に書き出す(プレハブ、マテリアル、テクスチャ、クリップ、メッシュ、GUID の配線)。API は feature `export` の後ろにあり、既定では無効 |
+| `unity-asset-cli` | `unity-asset` バイナリ |
 
-`unity-rig` と `unity-restore` は `vrchat-toolkit` から移ってきたものです(旧 `unity-export` → `unity-extract`)。`unity-restore` の API は feature `export`(ほかに `json`、`trivial`、`tables`)の後ろにあり、既定では無効です。`unity-asset` と `vrchat` は `features = ["export"]` 付きで読むので、どちらのバイナリでも `package` / `restore` が使えます。
+`unity-asset-rig` と `unity-asset-restore` は `vrchat-toolkit` から移ってきたものです(旧 `unity-export` → `unity-extract`)。`unity-asset-restore` の API は feature `export`(ほかに `json`、`trivial`、`tables`)の後ろにあり、既定では無効です。`unity-asset` と `vrchat` は `features = ["export"]` 付きで読むので、どちらのバイナリでも `package` / `restore` が使えます。
 
-`unity-restore` が使う対応表はリポジトリ直下の `data/` にあります(`shader-map.json` 299 件、`script-map.json` 35 件)。VRChat 固有の行はここには置かず、`vrchat-toolkit` の `data/` にあります(`vrchat-restore` が重ねます)。
+`unity-asset-restore` が使う対応表はリポジトリ直下の `data/` にあります(`shader-map.json` 299 件、`script-map.json` 35 件)。VRChat 固有の行はここには置かず、`vrchat-toolkit` の `data/` にあります(`vrchat-restore` が重ねます)。
 
-`unity-io` は純粋なパーサのままです。テクスチャのデコーダにも、特定の製品を知るコードにも依存しません。クラスの意味を知るのは `unity-model` から上です。
+`unity-asset-io` は純粋なパーサのままです。テクスチャのデコーダにも、特定の製品を知るコードにも依存しません。クラスの意味を知るのは `unity-asset-model` から上です。
 
 ## CLI
 
@@ -81,7 +81,7 @@ Unity のアセットバンドル(UnityFS)と Unity プロジェクトのテキ�
 | `unity-asset get <FILE> --field <P>` | 1 つのフィールドの値と種類 |
 | `unity-asset paths <FILE>` | テキスト文書のフィールドパスの一覧(読める場所と書ける場所) |
 | `unity-asset set <FILE> --field <P> --value <V>` | 1 つのフィールドを置き換えて書き戻す |
-| `unity-asset map <INPUTS>...` | フォルダ(エディタで開いている `Assets`)、`.unitypackage`、`.zip` から `shader-map.json` と `script-map.json` を作る。`--out` で出力先(既定はカレント)、`--shader-map` / `--script-map` で既存の表を重ねる。`--out data` で同梱の表を作り直せる |
+| `unity-asset map <INPUTS>...` | フォルダ(エディタで開いている `Assets`)、`.unitypackage`、`.zip`(`-` は標準入力の `.unitypackage`)から `shader-map.json` と `script-map.json` を作る。**同梱の表に重ねる**のが既定で、`--shader-map` / `--script-map` で代わりの土台を渡せる(同じ名前は新しく読んだ方が勝つ)。`--out` で出力先(既定はカレント) |
 | `unity-asset diff <A> <B>` | 2 つのアセットを文書ごとに比べる |
 
 グローバルなフラグは 2 つです。
@@ -149,7 +149,7 @@ unity-asset retarget in2022.bundle out2019.bundle --to 2019.4 --report drops.md
 ## ライブラリとして使う
 
 ```rust
-let bundle = unity_io::Bundle::open("avatar.vrca")?;      // UnityFS のみ
+let bundle = unity_asset_io::Bundle::open("avatar.vrca")?;      // UnityFS のみ
 for file in bundle.files() {
     for obj in file.objects() {
         let tree = file.type_tree(obj.class_id);          // Option<&TypeTree>
@@ -163,12 +163,12 @@ let blob = bundle.resource("CAB-xxxx.resS");               // Option<&[u8]>
 バンドルを書き換えるときは、値の木を作り直して差し替えます。
 
 ```rust
-let mut bundle = unity_io::Bundle::open("in.bundle")?;
+let mut bundle = unity_asset_io::Bundle::open("in.bundle")?;
 let file = &bundle.files()[0];
 let mut val = file.object(path_id).unwrap().read_val()?;
 // val を書き換える
-bundle.edit(&[unity_io::Edit::value(0, path_id, val)])?;   // (ファイル番号, パス ID, 新しい Val)
-bundle.write("out.bundle", &unity_io::WriteOptions::like(&bundle))?;
+bundle.edit(&[unity_asset_io::Edit::value(0, path_id, val)])?;   // (ファイル番号, パス ID, 新しい Val)
+bundle.write("out.bundle", &unity_asset_io::WriteOptions::like(&bundle))?;
 ```
 
 ## テキストアセットとフィールド操作
@@ -205,7 +205,7 @@ unity-asset set Main.unity --field m_Name --value Cube2 --in-place
 
 ## Unity バージョンの変換
 
-`unity-retarget` はバンドルを 2019.4 と 2022.3 の間で変換します。クラス ID ごとのルール表を 2019 → 2022 の向きに書き、どちらの向きにも適用します。変換では値、型ツリー、SerializedFile のヘッダ、UnityFS コンテナの順に作り直し、対象バージョンの型ツリーで符号化します。
+`unity-asset-retarget` はバンドルを 2019.4 と 2022.3 の間で変換します。クラス ID ごとのルール表を 2019 → 2022 の向きに書き、どちらの向きにも適用します。変換では値、型ツリー、SerializedFile のヘッダ、UnityFS コンテナの順に作り直し、対象バージョンの型ツリーで符号化します。
 
 - 入力は読み取り専用です。結果は必ず新しいパスに書きます。既にある出力を上書きするには `--force` が要ります。
 - 素材のキーワード、アニメーションのストリーム数、`RenderTexture` の深度形式など、1 フィールドの操作では済まない変換は専用の処理で行います。
@@ -222,8 +222,8 @@ cargo test --workspace
 313 個のテストがあります。内訳は、各クレートの単体テストと、実際のサンプルバンドルを使う統合テストです。
 
 - `crates/unity-asset/tests/data/{2019,2022}` のテキストアセット 20 ファイル(252 KB)が、往復でバイト一致することを確かめます。
-- `crates/unity-yaml/tests/fixtures` の 13 ファイルで、パーサと書き手の往復と壊れた入力の扱いを確かめます。
-- `crates/unity-retarget/tests/data/uncompressed/{2019,2022}.bundle` で変換の往復と、入力が書き換わらないことを確かめます。
+- `crates/unity-asset-yaml/tests/fixtures` の 13 ファイルで、パーサと書き手の往復と壊れた入力の扱いを確かめます。
+- `crates/unity-asset-retarget/tests/data/uncompressed/{2019,2022}.bundle` で変換の往復と、入力が書き換わらないことを確かめます。
 - 実サンプルは `/tmp/sm4task` に置いてある前提です(`sample_a.bundle`、`sample_b.bundle`、`reference_b.bundle`)。無い環境では、そのテストはメッセージを 1 行出して飛ばします。
 
 `sample_b.bundle` は 3330 オブジェクト、20 クラスという内訳まで固定して検査しています。
@@ -237,7 +237,7 @@ cargo clippy --all-targets -- -D warnings
 cargo fmt --check
 ```
 
-`unity-io` がテクスチャのデコーダに依存していないことは `cargo tree -p unity-io` で確かめられます。
+`unity-asset-io` がテクスチャのデコーダに依存していないことは `cargo tree -p unity-asset-io` で確かめられます。
 
 ## ライセンス
 

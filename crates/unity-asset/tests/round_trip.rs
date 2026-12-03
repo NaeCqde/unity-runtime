@@ -6,7 +6,7 @@
 
 use std::path::{Path, PathBuf};
 use unity_asset::TextAsset;
-use unity_io::Val;
+use unity_asset_io::Val;
 
 /// Every copied fixture, with the number of documents it holds.
 const FIXTURES: &[(&str, usize)] = &[

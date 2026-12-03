@@ -19,7 +19,7 @@ carries, so any class can be read as long as it has a type tree.
   `.overrideController` `.physicMaterial` `.renderTexture`. Import `.meta` files are kept byte for byte.
 - **`.unitypackage`**: a gzipped ustar archive. Per-GUID directories (`asset`, `asset.meta`,
   `pathname`, optional `preview.png`) can be read and written. There is no CLI subcommand; use the
-  `unity-package` crate.
+  `unity-asset-package` crate.
 - **Textures**: `Texture2D` decoded to RGBA8. Formats handled include the uncompressed ones such as
   RGBA32/ARGB32/BGRA32/RGB24/Alpha8/R8/R16/RG16/RGB565/RGBA4444, BC1 to BC7, ASTC (4x4 to 12x12),
   ETC1/ETC2, EAC, PVRTC 2bpp/4bpp, ATC, Unity's Crunch (DXT1/DXT5), and the half and float formats.
@@ -50,25 +50,25 @@ re-serialized with only the edited values replaced.
 
 | Crate | Role |
 |---|---|
-| `unity-io` | Reading and writing UnityFS containers and SerializedFiles. Walks the type tree into a `Val` and back to bytes |
-| `unity-model` | Typed class layer on top of `Val`. Reference resolution through `Resolver`, scene graph, mesh/texture/material export |
-| `unity-textures` | Decoding texture formats to RGBA8 (rows in Unity's memory order, that is, bottom up) |
-| `unity-yaml` | Reading and writing Unity's text YAML. Keeps document order and spelling |
-| `unity-yaml-bridge` | Converting between `Val` and YAML nodes |
+| `unity-asset-io` | Reading and writing UnityFS containers and SerializedFiles. Walks the type tree into a `Val` and back to bytes |
+| `unity-asset-model` | Typed class layer on top of `Val`. Reference resolution through `Resolver`, scene graph, mesh/texture/material export |
+| `unity-asset-textures` | Decoding texture formats to RGBA8 (rows in Unity's memory order, that is, bottom up) |
+| `unity-asset-yaml` | Reading and writing Unity's text YAML. Keeps document order and spelling |
+| `unity-asset-yaml-bridge` | Converting between `Val` and YAML nodes |
 | `unity-asset` | Reading and writing text assets as a sequence of documents. Field editing and `diff` live here |
-| `unity-package` | Reading and writing `.unitypackage`. Handles tar and gzip itself |
-| `unity-codec` | Helpers for DXBC shader bytecode and mesh buffers |
-| `unity-retarget` | Converting between 2019.4 and 2022.3, and checking the result |
-| `unity-rig` | resolves humanoid bone names and `m_TOS` to scene graph nodes |
-| `unity-restore` | exports a bundle as a `.unitypackage`: prefabs, materials, textures, clips, meshes, with GUID wiring |
-| `unity-cli` | the `unity-asset` binary |
+| `unity-asset-package` | Reading and writing `.unitypackage`. Handles tar and gzip itself |
+| `unity-asset-codec` | Helpers for DXBC shader bytecode and mesh buffers |
+| `unity-asset-retarget` | Converting between 2019.4 and 2022.3, and checking the result |
+| `unity-asset-rig` | resolves humanoid bone names and `m_TOS` to scene graph nodes |
+| `unity-asset-restore` | exports a bundle as a `.unitypackage`: prefabs, materials, textures, clips, meshes, with GUID wiring |
+| `unity-asset-cli` | the `unity-asset` binary |
 
-The tables `unity-restore` reads live in `data/` at the root of this repository: `shader-map.json`
+The tables `unity-asset-restore` reads live in `data/` at the root of this repository: `shader-map.json`
 (299 entries) and `script-map.json` (35 entries). VRChat's own rows are not here; they live in
 `vrchat-toolkit`'s `data/`, and its `vrchat-restore` layers them on top.
 
-`unity-io` stays a pure parser. It depends neither on the texture decoder nor on code that knows a
-particular product. Knowing what a class means starts at `unity-model`.
+`unity-asset-io` stays a pure parser. It depends neither on the texture decoder nor on code that knows a
+particular product. Knowing what a class means starts at `unity-asset-model`.
 
 ## CLI
 
@@ -97,7 +97,7 @@ Subcommand names in `unity-asset` use no hyphens. Only commands that need a verb
 | `unity-asset get <FILE> --field <P>` | Value and kind of one field |
 | `unity-asset paths <FILE>` | Field paths of a text document (where it can be read and written) |
 | `unity-asset set <FILE> --field <P> --value <V>` | Replaces one field and writes the file back |
-| `unity-asset map <INPUTS>...` | Builds `shader-map.json` and `script-map.json` from a folder (a project's `Assets` as the editor sees it), a `.unitypackage` or a `.zip`. `--out` picks where they go (default: the working directory); `--shader-map` / `--script-map` layer an existing table over what was scanned. `--out data` regenerates the tables shipped here |
+| `unity-asset map <INPUTS>...` | Builds `shader-map.json` and `script-map.json` from a folder (a project's `Assets` as the editor sees it), a `.unitypackage` or a `.zip` (`-` is a `.unitypackage` on stdin). The tables shipped here are the base, and `--shader-map` / `--script-map` give another one; a name read later wins. `--out` picks where they go (default: the working directory) |
 | `unity-asset diff <A> <B>` | Compares two assets document by document |
 
 There are two global flags.
@@ -170,7 +170,7 @@ unity-asset retarget in2022.bundle out2019.bundle --to 2019.4 --report drops.md
 ## As a library
 
 ```rust
-let bundle = unity_io::Bundle::open("avatar.vrca")?;      // UnityFS only
+let bundle = unity_asset_io::Bundle::open("avatar.vrca")?;      // UnityFS only
 for file in bundle.files() {
     for obj in file.objects() {
         let tree = file.type_tree(obj.class_id);          // Option<&TypeTree>
@@ -184,12 +184,12 @@ let blob = bundle.resource("CAB-xxxx.resS");               // Option<&[u8]>
 To change a bundle, build the value tree again and replace it.
 
 ```rust
-let mut bundle = unity_io::Bundle::open("in.bundle")?;
+let mut bundle = unity_asset_io::Bundle::open("in.bundle")?;
 let file = &bundle.files()[0];
 let mut val = file.object(path_id).unwrap().read_val()?;
 // edit val
-bundle.edit(&[unity_io::Edit::value(0, path_id, val)])?;   // (file index, path ID, new Val)
-bundle.write("out.bundle", &unity_io::WriteOptions::like(&bundle))?;
+bundle.edit(&[unity_asset_io::Edit::value(0, path_id, val)])?;   // (file index, path ID, new Val)
+bundle.write("out.bundle", &unity_asset_io::WriteOptions::like(&bundle))?;
 ```
 
 ## Text assets and field editing
@@ -240,7 +240,7 @@ anything differs, the exit code is 1.
 
 ## Converting Unity versions
 
-`unity-retarget` converts bundles between 2019.4 and 2022.3. A per-class-ID rule table is written in
+`unity-asset-retarget` converts bundles between 2019.4 and 2022.3. A per-class-ID rule table is written in
 the 2019 to 2022 direction and applied both ways. A conversion rebuilds values, type trees,
 SerializedFile headers and the UnityFS container in that order, and encodes with the target version's
 type tree.
@@ -265,9 +265,9 @@ There are 313 tests: unit tests per crate, plus integration tests that use real 
 
 - The 20 text assets (252 KB) in `crates/unity-asset/tests/data/{2019,2022}` must survive a byte
   identical round trip.
-- The 13 files in `crates/unity-yaml/tests/fixtures` check the parser and writer round trip and how
+- The 13 files in `crates/unity-asset-yaml/tests/fixtures` check the parser and writer round trip and how
   broken input is handled.
-- `crates/unity-retarget/tests/data/uncompressed/{2019,2022}.bundle` check the conversion round trip
+- `crates/unity-asset-retarget/tests/data/uncompressed/{2019,2022}.bundle` check the conversion round trip
   and that the input is not modified.
 - The real samples are expected in `/tmp/sm4task` (`sample_a.bundle`, `sample_b.bundle`,
   `reference_b.bundle`). Where they are missing, those tests print one line and are skipped.
@@ -283,7 +283,7 @@ cargo clippy --all-targets -- -D warnings
 cargo fmt --check
 ```
 
-`cargo tree -p unity-io` shows that `unity-io` does not depend on the texture decoder.
+`cargo tree -p unity-asset-io` shows that `unity-asset-io` does not depend on the texture decoder.
 
 ## License
 

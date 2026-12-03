@@ -3,7 +3,7 @@
 //! importer `.meta` files.
 //!
 //! A text asset is Unity's YAML serialization of the same objects a bundle holds, so this
-//! crate is the text counterpart of `unity-io`: it reads the file into an ordered list of
+//! crate is the text counterpart of `unity-asset-io`: it reads the file into an ordered list of
 //! [`TextDocument`]s (class id, file id, class name, typed [`Val`] field tree) and writes
 //! them back.
 //!

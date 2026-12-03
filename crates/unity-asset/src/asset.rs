@@ -5,7 +5,7 @@ use crate::fidelity::{Fidelity, Loss};
 use crate::split::{self, Split};
 use anyhow::{Context, Result};
 use std::path::Path;
-use unity_yaml::UnityDocument;
+use unity_asset_yaml::UnityDocument;
 
 /// One Unity project text asset, in document order.
 ///
@@ -178,7 +178,7 @@ impl TextAsset {
 impl TextDocument {
     /// Parse `text` and pair every document with the chunk it came from.
     fn order(text: &str, parts: &Split) -> Result<Vec<TextDocument>> {
-        let parsed = unity_yaml::parse(text)?;
+        let parsed = unity_asset_yaml::parse(text)?;
         if parsed.len() != parts.documents.len() {
             anyhow::bail!(
                 "{} document marker(s) but {} parsed document(s)",

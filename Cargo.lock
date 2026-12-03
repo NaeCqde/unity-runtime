@@ -529,13 +529,13 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "tokio",
- "unity-io",
- "unity-yaml",
- "unity-yaml-bridge",
+ "unity-asset-io",
+ "unity-asset-yaml",
+ "unity-asset-yaml-bridge",
 ]
 
 [[package]]
-name = "unity-cli"
+name = "unity-asset-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -543,26 +543,25 @@ dependencies = [
  "serde_json",
  "tokio",
  "unity-asset",
- "unity-io",
- "unity-model",
- "unity-package",
- "unity-restore",
- "unity-retarget",
- "unity-yaml",
- "unity-yaml-bridge",
- "zip",
+ "unity-asset-io",
+ "unity-asset-model",
+ "unity-asset-package",
+ "unity-asset-restore",
+ "unity-asset-retarget",
+ "unity-asset-yaml",
+ "unity-asset-yaml-bridge",
 ]
 
 [[package]]
-name = "unity-codec"
+name = "unity-asset-codec"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "unity-io",
+ "unity-asset-io",
 ]
 
 [[package]]
-name = "unity-io"
+name = "unity-asset-io"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -573,18 +572,18 @@ dependencies = [
 ]
 
 [[package]]
-name = "unity-model"
+name = "unity-asset-model"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "png",
  "serde_json",
- "unity-io",
- "unity-textures",
+ "unity-asset-io",
+ "unity-asset-textures",
 ]
 
 [[package]]
-name = "unity-package"
+name = "unity-asset-package"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -593,41 +592,42 @@ dependencies = [
 ]
 
 [[package]]
-name = "unity-restore"
+name = "unity-asset-restore"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "png",
  "serde_json",
  "tokio",
- "unity-io",
- "unity-model",
- "unity-package",
- "unity-textures",
- "unity-yaml",
- "unity-yaml-bridge",
+ "unity-asset-io",
+ "unity-asset-model",
+ "unity-asset-package",
+ "unity-asset-textures",
+ "unity-asset-yaml",
+ "unity-asset-yaml-bridge",
+ "zip",
 ]
 
 [[package]]
-name = "unity-retarget"
+name = "unity-asset-retarget"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "serde_json",
  "tokio",
- "unity-io",
+ "unity-asset-io",
 ]
 
 [[package]]
-name = "unity-rig"
+name = "unity-asset-rig"
 version = "0.1.0"
 dependencies = [
- "unity-io",
- "unity-model",
+ "unity-asset-io",
+ "unity-asset-model",
 ]
 
 [[package]]
-name = "unity-textures"
+name = "unity-asset-textures"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -635,19 +635,19 @@ dependencies = [
 ]
 
 [[package]]
-name = "unity-yaml"
+name = "unity-asset-yaml"
 version = "0.1.0"
 dependencies = [
  "anyhow",
 ]
 
 [[package]]
-name = "unity-yaml-bridge"
+name = "unity-asset-yaml-bridge"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "unity-io",
- "unity-yaml",
+ "unity-asset-io",
+ "unity-asset-yaml",
 ]
 
 [[package]]

@@ -1,0 +1,11 @@
+[package]
+name = "unity-asset-codec"
+description = "Generic DXBC bytecode decoding and Val<->Mesh buffer helpers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+unity-asset-io = { path = "../unity-asset-io" }

@@ -7,7 +7,7 @@
 
 use std::path::{Path, PathBuf};
 use unity_asset::{node_get, node_set, FieldPath, TextAsset};
-use unity_yaml::Node;
+use unity_asset_yaml::Node;
 
 /// The PrefabInstance of `2022/scene_prefab_instance.unity` whose `target` lines are long.
 const PREFAB_INSTANCE: i64 = 489967614;

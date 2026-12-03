@@ -1,0 +1,10 @@
+[package]
+name = "unity-asset-yaml"
+description = "Unity text-YAML reader/writer: order-preserving, byte-faithful round trip of .asset/.prefab/.anim files"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
