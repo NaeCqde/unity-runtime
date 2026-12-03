@@ -5,9 +5,9 @@ name: release
 # makes the release of that tag. A push to main updates the rolling release `latest` (its tag moves to the pushed commit).
 # `ci.yml` tests and builds the four platforms (the Linux arm64 one too); this workflow is the only one that publishes.
 #
-# The certificate is the owner's fixed self-signed one, the same one the sibling private repositories sign with (`MACOS_SIGN_P12` / `MACOS_SIGN_P12_PASSWORD`, in the environment
-# `signing`). Its identity is fixed, so macOS keeps the permissions it gave a program across updates: the identifier is
-# `quest.nae.<program>`. Windows and Linux are not signed.
+# The certificate (`MACOS_SIGN_P12` / `MACOS_SIGN_P12_PASSWORD`, in the environment `signing`) is self-signed. Its identity is
+# fixed, so macOS keeps the permissions it gave a program across updates: the identifier is `quest.nae.<program>`. Windows and
+# Linux are not signed.
 on:
     push:
         paths-ignore:
@@ -140,9 +140,7 @@ jobs:
                     cp "$f" "signed/$b"
                     # the identifier is fixed per program, so the permissions stay with the program across builds
                     codesign --force --keychain "$keychain" --sign "$id" --identifier "quest.nae.${b%%-macOS*}" "signed/$b"
-                    codesign -v "signed/$b"
-                    # the self-signed certificate prints its authority only at the third level of verbosity
-                    codesign -dvvv "signed/$b" 2>&1 | grep '^Authority='
+                    codesign --verify --strict "signed/$b" && echo "verified: $b"
                     (cd signed && shasum -a 256 "$b" > "$b.sha256")
                     n=$((n + 1))
                   done
