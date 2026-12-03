@@ -103,6 +103,13 @@ Core keeps `unity-model::classes::avatar::Avatar`, `unity-package`, `unity-io`, 
 `unity-cli` must not reference `unity-export` after the split; the export command moves to the
 vrchat CLI.
 
+**Reconsidered 2026-12-05.** The export of a bundle into a `.unitypackage` is Unity's own format,
+not VRChat's, so it came back: `vrchat-rs/crates/unity-export` (renamed `unity-extract`, then
+`unity-restore`) now lives here as `crates/unity-restore`, and `unity-rig` followed it. Its API sits
+behind the feature `export`, which `unity-cli` and the `vrchat` CLI enable; `unity-cli` gained
+`unity package`. `vrchat-rs` keeps `vrchat-api` and the `vrchat` CLI, and depends on this
+repository by git (`branch = "main"`, pinned in its `Cargo.lock`).
+
 ## Order of work
 
 1. ~~Wait for the `unity-retarget` implementation to land~~ (done).
