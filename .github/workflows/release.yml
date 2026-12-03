@@ -1,0 +1,217 @@
+name: release
+
+# The release: one executable per platform, the macOS one signed with the owner's self-signed certificate, and its SHA-256 next to
+# each file. A version tag (`git tag v0.1.0 && git push --tags`), or a run started by hand from the Actions tab with a tag name,
+# makes the release of that tag. A push to main updates the rolling release `latest` (its tag moves to the pushed commit).
+# `ci.yml` tests and builds the four platforms (the Linux arm64 one too); this workflow is the only one that publishes.
+#
+# The certificate is the one the CI signs with (`MACOS_SIGN_P12` / `MACOS_SIGN_P12_PASSWORD`, in the environment
+# `signing`). Its identity is fixed, so macOS keeps the permissions it gave a program across updates: the identifier is
+# `quest.nae.<program>`. Windows and Linux are not signed.
+on:
+    push:
+        paths-ignore:
+            - "**.md"
+            - "LICENSE*"
+            - "docs/**"
+            - ".gitignore"
+            - ".gitattributes"
+            - ".editorconfig"
+            - ".vscode/**"
+            - ".github/workflows/security.yml"
+            - ".github/workflows/ci.yml"
+            - "**/.DS_Store"
+        branches:
+            - main
+        tags:
+            - "v*"
+    workflow_dispatch:
+        inputs:
+            tag:
+                description: "Tag of the release to create (made from the selected branch if it does not exist)"
+                required: true
+
+permissions:
+    contents: read
+
+# A newer run on the same branch or tag cancels the one that is still going.
+concurrency:
+    group: release-${{ github.ref }}
+    cancel-in-progress: true
+
+env:
+    RUST_BACKTRACE: 1
+
+jobs:
+    build:
+        name: Build - ${{ matrix.platform.os-name }}
+        strategy:
+            fail-fast: false
+            matrix:
+                # https://github.com/actions/runner-images: `macos-latest` is the arm64 Mac and `ubuntu-latest` the x86_64 one, so no
+                # `--target` is passed.
+                platform:
+                    - os-name: macOS-aarch64
+                      runs-on: macos-latest
+                      executable: unity
+                    - os-name: Windows-x86_64
+                      runs-on: windows-latest
+                      executable: unity.exe
+                    - os-name: Linux-x86_64
+                      runs-on: ubuntu-latest
+                      executable: unity
+        runs-on: ${{ matrix.platform.runs-on }}
+        timeout-minutes: 60
+        steps:
+            - uses: actions/checkout@v4
+            - uses: dtolnay/rust-toolchain@stable
+            - uses: Swatinem/rust-cache@v2
+              with:
+                  key: ${{ matrix.platform.os-name }}
+            - name: Build
+              run: cargo build --locked --release
+
+            # Run the executable that was built: its help exits 0 when the binary is whole.
+            - name: Smoke test
+              shell: bash
+              run: ./target/release/${{ matrix.platform.executable }} --help > /dev/null
+
+            # One file per platform, as it is (no archive): <program>-<platform>[.exe], and its SHA-256 next to it.
+            - name: Package
+              shell: bash
+              run: |
+                  mkdir out
+                  asset="unity-${{ matrix.platform.os-name }}"
+                  exe="target/release/${{ matrix.platform.executable }}"
+                  case "$exe" in *.exe) asset="$asset.exe" ;; esac
+                  cp "$exe" "out/$asset"
+                  (cd out && { sha256sum "$asset" 2>/dev/null || shasum -a 256 "$asset"; } > "$asset.sha256")
+            - uses: actions/upload-artifact@v4
+              with:
+                  name: unity-${{ matrix.platform.os-name }}
+                  path: out/*
+                  if-no-files-found: error
+                  retention-days: 1
+
+    # The macOS file alone, in the environment that holds the certificate (a job of its own, so that the other platforms never see it).
+    # Signing the built file a second time would be a different binary, so the SHA-256 is made again here.
+    sign:
+        name: Sign the macOS file
+        needs: [build]
+        if: ${{ !cancelled() && needs.build.result == 'success' }}
+        runs-on: macos-latest
+        timeout-minutes: 30
+        environment: signing
+        permissions:
+            contents: read
+        steps:
+            - uses: actions/download-artifact@v4
+              with:
+                  path: in
+                  pattern: unity-macOS-*
+                  merge-multiple: true
+            - name: Sign
+              env:
+                  SIGN_P12: ${{ secrets.MACOS_SIGN_P12 }}
+                  SIGN_P12_PASSWORD: ${{ secrets.MACOS_SIGN_P12_PASSWORD }}
+              run: |
+                  set -euo pipefail
+                  [ -n "$SIGN_P12" ] || { echo "::error::MACOS_SIGN_P12 is empty: the certificate is not in the environment signing"; exit 1; }
+                  keychain="$RUNNER_TEMP/sign.keychain-db"
+                  pw=$(uuidgen)
+                  orig=$(security list-keychains -d user | tr -d '"' | tr -s ' \n' ' ')
+                  trap 'security list-keychains -d user -s $orig; security delete-keychain "$keychain" 2>/dev/null || true; rm -f "$RUNNER_TEMP/sign.p12"' EXIT
+                  echo "$SIGN_P12" | base64 --decode > "$RUNNER_TEMP/sign.p12"
+                  security create-keychain -p "$pw" "$keychain"
+                  security set-keychain-settings -lut 3600 "$keychain"
+                  security unlock-keychain -p "$pw" "$keychain"
+                  security import "$RUNNER_TEMP/sign.p12" -k "$keychain" -P "$SIGN_P12_PASSWORD" -T /usr/bin/codesign
+                  security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$pw" "$keychain" > /dev/null
+                  # codesign finds the identity only in a keychain of the search list
+                  security list-keychains -d user -s "$keychain" $orig
+                  id=$(security find-identity -p codesigning "$keychain" | awk '/\)/ {print $2; exit}')
+                  [ -n "$id" ] || { echo "::error::no signing identity in the certificate"; exit 1; }
+                  mkdir signed
+                  n=0
+                  for f in in/*macOS*; do
+                    case "$f" in *.sha256) continue ;; esac
+                    [ -f "$f" ] || continue
+                    b=$(basename "$f")
+                    cp "$f" "signed/$b"
+                    # the identifier is fixed per program, so the permissions stay with the program across builds
+                    codesign --force --keychain "$keychain" --sign "$id" --identifier "quest.nae.${b%%-macOS*}" "signed/$b"
+                    codesign -v "signed/$b"
+                    codesign -dv "signed/$b" 2>&1 | sed -n 's/^Authority=/Authority=/p'
+                    (cd signed && shasum -a 256 "$b" > "$b.sha256")
+                    n=$((n + 1))
+                  done
+                  [ "$n" -gt 0 ] || { echo "::error::no macOS file to sign"; exit 1; }
+            - uses: actions/upload-artifact@v4
+              with:
+                  name: signed-macos
+                  path: signed/*
+                  if-no-files-found: error
+                  retention-days: 1
+
+    release:
+        name: Release
+        needs: [build, sign]
+        # No unsigned macOS file is published: without the signature the job above fails and nothing is released.
+        if: ${{ !cancelled() && needs.build.result == 'success' && needs.sign.result == 'success' }}
+        runs-on: ubuntu-latest
+        timeout-minutes: 30
+        permissions:
+            contents: write
+        steps:
+            - uses: actions/checkout@v4
+            - uses: actions/download-artifact@v4
+              with:
+                  path: dist
+                  pattern: unity-*
+                  merge-multiple: true
+            - uses: actions/download-artifact@v4
+              with:
+                  name: signed-macos
+                  path: signed
+            - name: Use the signed macOS file
+              run: cp signed/* dist/
+            - name: List the files
+              run: |
+                  ls -l dist
+                  ls dist/unity-* > /dev/null || { echo "no platform has built an executable"; exit 1; }
+            # For a push that is not a version tag: the tag `latest` moves to this commit (created if it is not there).
+            # It does not start this workflow again: only `v*` tags and main do.
+            # Nothing is released until the commit is in the default branch (main): a version tag or a run started by hand on any other
+            # commit stops here.
+            - name: The commit must be in main
+              if: ${{ github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v') }}
+              env:
+                  GH_TOKEN: ${{ github.token }}
+              run: |
+                  status=$(gh api "repos/${{ github.repository }}/compare/main...${{ github.sha }}" --jq .status)
+                  case "$status" in identical|behind) ;; *) echo "::error::commit ${{ github.sha }} is not in main ($status): not released"; exit 1 ;; esac
+            - name: Move the latest tag
+              if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+              env:
+                  GH_TOKEN: ${{ github.token }}
+              run: |
+                  gh api -X PATCH "repos/${{ github.repository }}/git/refs/tags/latest" -f sha="${{ github.sha }}" -F force=true \
+                    || gh api -X POST "repos/${{ github.repository }}/git/refs" -f ref="refs/tags/latest" -f sha="${{ github.sha }}"
+            # The rolling release is made again by every push (the tag was moved just above): its date is the date of the push, and only the
+            # files of this run are in it.
+            - name: Remove the old rolling release
+              if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+              env:
+                  GH_TOKEN: ${{ github.token }}
+              run: gh release delete latest --repo "${{ github.repository }}" --yes || true
+            - name: Make the release
+              uses: softprops/action-gh-release@v2
+              with:
+                  tag_name: ${{ inputs.tag || (startsWith(github.ref, 'refs/tags/v') && github.ref_name) || 'latest' }}
+                  target_commitish: ${{ github.sha }}
+                  prerelease: false
+                  # the rolling `latest` is shown as the latest release; a version tag keeps GitHub's own rule (by date)
+                  make_latest: ${{ (inputs.tag || startsWith(github.ref, 'refs/tags/v')) && 'legacy' || 'true' }}
+                  files: dist/*
+                  generate_release_notes: ${{ inputs.tag != '' || startsWith(github.ref, 'refs/tags/v') }}
+                  fail_on_unmatched_files: true
