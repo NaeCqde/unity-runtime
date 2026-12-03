@@ -1,218 +1,165 @@
 # unity-rs
 
-A Rust reimplementation of a UnityPy-class library: fast, generic reading of Unity asset
-bundles for speed and research. Stage **M2c** (`.unitypackage` export on top of M2b; plus the **write path**: SerializedFile + UnityFS writer and `bundle write`): container + SerializedFile + type-tree reader,
-a typed model layer (`unity-model`: classes, scene graph, export) and an AI-friendly CLI. Nothing is hardcoded per class: values are decoded by walking the
-type tree the bundle carries.
+[English](README.en.md) | 日本語
 
-## Layout
+UnityPy 相当のライブラリを Rust で作り直したもの。速度と調査のために、Unity のアセットバンドルを高速かつ汎用的に読み込む。段階は **M2c**（M2b の上に `.unitypackage` エクスポート、さらに**書き込みパス**: SerializedFile と UnityFS のライタ、および `bundle write`）: コンテナ + SerializedFile + 型ツリーのリーダ、型付きモデル層（`unity-model`: クラス、シーングラフ、エクスポート）、そして AI が扱いやすい CLI。クラスごとにハードコードされたものは無く、値はバンドルが持つ型ツリーをたどってデコードする。
+
+## 構成
 
 ```
-Cargo.toml                    workspace (resolver 2, release: lto + codegen-units=1)
-crates/unity-io/              library (deps: anyhow, lz4_flex 0.14.2, lzma-rust2 0.13, serde_json)
-  src/bundle.rs               UnityFS container reader (header, blocks info, blocks, nodes)
-  src/compression.rs          block (de)compression: none / LZMA / LZ4 / LZ4HC, parallel over blocks
-  src/lzma.rs                 Unity's LZMA block format (5 property bytes + bare stream), `LzmaSettings`
-  src/serialized.rs           SerializedFile header, object table, externals, object reads
-  src/stype.rs                SerializedType (one type-table entry)
-  src/typetree.rs             TypeTree / Node, blob + legacy parsing
-  src/typetree_read.rs        generic value reader driven by a TypeTree
-  src/value.rs                `Val`, the neutral value tree and its accessors
-  src/json.rs                 Val -> serde_json with array/blob elision
-  src/reader.rs               byte cursor (endianness, alignment, bounded counts)
-  src/common_strings.rs       Unity's built-in type-tree string table
-  src/class_ids.rs            class id -> name table
-  src/sha256.rs               small SHA-256 (hashing node bytes without extra deps)
-  src/writer.rs               byte writer (endianness, alignment, counts), inverse of `reader.rs`
-  src/typetree_write.rs       `TypeTree::write_root`: `Val` -> bytes, inverse of `typetree_read.rs`
-  src/serialized/             `parse.rs` (header/metadata), `write.rs` (`to_bytes`, `write_with`), `object.rs` (`Object`, `ObjectMut`)
-  src/bundle_write.rs         `Bundle::to_bytes` / `write`, `WriteOptions` (UnityFS repack)
-  src/bundle_table.rs         block table + directory encode, its compression policy, `WriteReport`
-  src/bundle_edit.rs          `Edit`, `Change`, `Bundle::edit` / `edit_path`
-  tests/                      typetree_reader.rs (unit tests), samples.rs (real bundles),
-                              serialized_write.rs, bundle_write.rs (write path on the real samples),
-                              lzma_rewrite.rs (one-LZMA-block rewrite of the retarget fixtures)
-crates/unity-model/           typed layer over `Val` (deps: unity-io, unity-textures, png, serde_json, anyhow)
-  src/math.rs                 Vec3 / Quat / Mat4 (f32): TRS, mul, transform_point, inverse, column-major JSON
-  src/types.rs, fields.rs     PPtr, Aabb, Color, ...; the `Model` trait (`from_val` / `to_val`) and field helpers
-  src/object.rs               `Resolver`: PPtr (file id + path id) -> `Object`, `typed::<T>()`, `.resS` lookup
-  src/classes/                one module per class: game_object, transform, mesh (+ mesh_data, mesh_shapes),
-                              texture, material, shader, animation_clip (+ animation_curves), avatar,
-                              renderer (Mesh/SkinnedMeshRenderer, MeshFilter), animator (+ AnimatorController),
+Cargo.toml                    ワークスペース（resolver 2、release: lto + codegen-units=1）
+crates/unity-io/              ライブラリ（依存: anyhow, lz4_flex 0.14.2, lzma-rust2 0.13, serde_json）
+  src/bundle.rs               UnityFSコンテナのリーダ（ヘッダ、blocks info、ブロック、ノード）
+  src/compression.rs          ブロックの (展開) 圧縮: none / LZMA / LZ4 / LZ4HC、ブロック単位で並列
+  src/lzma.rs                 UnityのLZMAブロック形式（5バイトのプロパティ + 生ストリーム）、`LzmaSettings`
+  src/serialized.rs           SerializedFileのヘッダ、オブジェクトテーブル、externals、オブジェクトの読み取り
+  src/stype.rs                SerializedType（型テーブルの1エントリ）
+  src/typetree.rs             TypeTree / Node、blob + レガシーのパース
+  src/typetree_read.rs        TypeTreeに駆動される汎用の値リーダ
+  src/value.rs                `Val`、中立な値ツリーとそのアクセサ
+  src/json.rs                 配列とblobを省略したVal -> serde_json
+  src/reader.rs               バイトカーソル（エンディアン、アラインメント、上限付きのカウント）
+  src/common_strings.rs       Unity組み込みの型ツリー文字列テーブル
+  src/class_ids.rs            class id -> nameのテーブル
+  src/sha256.rs               小さなSHA-256（追加の依存なしでノードのバイト列をハッシュ）
+  src/writer.rs               バイトライタ（エンディアン、アラインメント、カウント）、`reader.rs`の逆
+  src/typetree_write.rs       `TypeTree::write_root`: `Val` -> bytes、`typetree_read.rs`の逆
+  src/serialized/             `parse.rs`（ヘッダ/メタデータ）、`write.rs`（`to_bytes`、`write_with`）、`object.rs`（`Object`、`ObjectMut`）
+  src/bundle_write.rs         `Bundle::to_bytes` / `write`、`WriteOptions`（UnityFSの再パック）
+  src/bundle_table.rs         ブロックテーブル + ディレクトリのエンコード、その圧縮ポリシー、`WriteReport`
+  src/bundle_edit.rs          `Edit`、`Change`、`Bundle::edit` / `edit_path`
+  tests/                      typetree_reader.rs（単体テスト）、samples.rs（実際のバンドル）、
+                              serialized_write.rs、bundle_write.rs（実際のサンプルに対する書き込み経路）、
+                              lzma_rewrite.rs（retargetのフィクスチャをLZMAブロック1個で書き換える）
+crates/unity-model/           `Val`の上の型付きレイヤ（依存: unity-io, unity-textures, png, serde_json, anyhow）
+  src/math.rs                 Vec3 / Quat / Mat4 (f32): TRS、mul、transform_point、inverse、カラムメジャーのJSON
+  src/types.rs, fields.rs     PPtr、Aabb、Color、...; `Model`トレイト（`from_val` / `to_val`）とフィールド用のヘルパ
+  src/object.rs               `Resolver`: PPtr（file id + path id）-> `Object`、`typed::<T>()`、`.resS`の参照
+  src/classes/                クラスごとに1モジュール: game_object、transform、mesh（+ mesh_data、mesh_shapes）、
+                              texture、material、shader、animation_clip（+ animation_curves）、avatar、
+                              renderer（Mesh/SkinnedMeshRenderer、MeshFilter）、animator（+ AnimatorController）、
                               mono_behaviour
-  src/scene/                  GameObject <-> Transform hierarchy: roots, local/world matrices, depth, paths, components
-  src/rig.rs                  avatar bone names / TOS paths -> scene nodes
-  src/export/                 mesh -> neutral JSON / OBJ+MTL, texture -> RGBA8 -> PNG, material -> JSON
-  tests/                      scene.rs, assets.rs, roundtrip.rs (real sample bundles)
-crates/unity-asset/          Unity project **text assets** as the primary input (deps: unity-yaml, unity-yaml-bridge, unity-io, anyhow)
-  src/asset.rs                `TextAsset::read` / `write` / `to_text`: the ordered documents of one file, byte-identical round trip
-  src/split.rs                header / `--- !u!<class> &<id>` markers / the newlines between them (`split().join() == input`)
-  src/document.rs             `TextDocument { class_id, file_id, type_name, val, source }`: the field tree plus the text it came from
-  src/fidelity.rs             `Fidelity` (round trip, line diffs) and `Loss` (what the field tree cannot spell back)
-  src/scene.rs                text documents -> `unity_model::scene::Scene` objects (`m_TagString` -> `m_Tag`)
-  src/diff.rs                 `unity diff`: two sides of documents paired by `(path id, class)`, compared by `Val`
-  tests/round_trip.rs         every fixture in `tests/data/{2019,2022}` is byte-identical, plus field values and losses
-crates/unity-yaml/            Unity text-YAML reader/writer (deps: anyhow only)
-  src/document.rs             `parse`, `UnityDocument { class_id, file_id, type, stripped, body }`, `%YAML`/`%TAG` header
-  src/node.rs                 `Node::{Null, Bool, Int, Float, Str, Flow, FlowSeq, Seq, Map}`, `Text` (quote style + raw spelling), `Number` (literal), builders, accessors
-  src/parser.rs, syntax.rs    block parser (mappings, sequences, scalars) and its line-level helpers
-  src/flow.rs                 `{...}` / `[...]` incl. flow collections wrapped over several lines
-  src/quoted.rs, scalar.rs    quoted/block scalars and escapes; scalar classification, Unity float spelling
-  src/emit.rs                 writer: indentation, `key: `, `- ` entries, flow wrapping after column 80
-  tests/                      fixtures.rs (round trip), api.rs, robust.rs (malformed input), fixtures/ (13 small assets)
-crates/unity-yaml-bridge/     `Val` <-> `Node` (deps: unity-io, unity-yaml)
-  src/to_node.rs, from_node.rs   Val -> Node; Node -> Val (inferred, or typed by a template Val)
-  tests/bundle.rs             every object of sample_b: Val -> Node -> text -> Node -> Val is the identity
-crates/unity-package/         `.unitypackage` container (deps: anyhow, flate2 with the pure-Rust backend)
-  src/tar.rs                  ustar writer/reader (no tar crate, no shelling out); reads GNU `L`, pax `path`, `prefix`
-  src/package.rs              `Package`, `AssetEntry`: add_asset/add_folder/write/read/from_dir/unpack/problems
-  src/meta.rs                 `Meta` builders (`prefab`, `native`, `texture`, `mono`, `folder`, `for_extension`) and readers
-  src/guid.rs                 `Guid` (32 lower-case hex digits), v4-shaped from a SHA-256 digest
-  tests/fixtures.rs           round trip of the real extracted package (skipped when absent)
-crates/unity-codec/           generic DXBC bytecode decoding and Val<->Mesh buffer helpers (deps: unity-io, anyhow)
-  src/dxbc/                   DXBC container, display/opcode/operand tables, program decoder
-  src/mesh.rs                 `Mesh` vertex streams and index buffers out of a `Val`, and back (`patch_val`)
-crates/unity-retarget/        Unity 2019.4 <-> 2022.3 conversion (deps: unity-io, anyhow, serde_json)
-  src/version.rs              `Version` (2019.4.31f1 / 2022.3.22f1), container and SerializedFile numbers
-  src/rule.rs, src/lit.rs     `Rule` (path, op, default literal, `lossy`, `verified`), `Op`, `Dir`; literal values
-  src/rules/                  the rule table, one file per class id (mesh, material, texture2d, animation_clip,
-                              transform, renderer, render_texture, sprite, shader, yaml_only, ...)
-  src/trees.rs, src/trees/    the type trees each editor wrote (embedded blobs) and their hashes
-  src/convert.rs              apply a class table to one `Val` tree (either direction)
-  src/custom.rs               conversions that are not one field operation (material keywords, streamed curve
-                              counts, RenderTexture depth formats, folded material ints)
-  src/rebuild.rs              best-effort re-encoding of the unconvertible classes (Shader)
-  src/retarget.rs             whole file: values -> type trees -> SerializedFile header -> container ->
-                              `write_output` (the only function that creates a file; the input is read only)
+  src/scene/                  GameObject <-> Transformの階層: ルート、ローカル/ワールド行列、深さ、パス、コンポーネント
+  src/export/                 メッシュ -> 中立JSON / OBJ+MTL、テクスチャ -> RGBA8 -> PNG、マテリアル -> JSON
+  tests/                      scene.rs、assets.rs、roundtrip.rs（実際のサンプルバンドル）
+crates/unity-asset/          Unityプロジェクトの**テキストアセット**を主要な入力とする（依存: unity-yaml, unity-yaml-bridge, unity-io, anyhow）
+  src/asset.rs                `TextAsset::read` / `write` / `to_text`: 1ファイルの順序付きドキュメント、バイト単位で同一のラウンドトリップ
+  src/split.rs                ヘッダ / `--- !u!<class> &<id>` マーカー / その間の改行（`split().join() == input`）
+  src/document.rs             `TextDocument { class_id, file_id, type_name, val, source }`: フィールドツリーと、その元になったテキスト
+  src/fidelity.rs             `Fidelity`（ラウンドトリップ、行単位の差分）と`Loss`（フィールドツリーが書き戻せないもの）
+  src/scene.rs                テキストドキュメント -> `unity_model::scene::Scene`のオブジェクト（`m_TagString` -> `m_Tag`）
+  src/diff.rs                 `unity diff`: `(path id, class)`で対応付けた両側のドキュメントを`Val`で比較する
+  tests/round_trip.rs         `tests/data/{2019,2022}`の全フィクスチャがバイト単位で同一、さらにフィールド値と損失
+crates/unity-textures/        テクスチャのデコード: BC、ASTC、PVRTC、Crunch、単純な形式（依存: anyhow, texture2ddecoder）
+crates/unity-yaml/            UnityテキストYAMLのリーダ/ライタ（依存: anyhowのみ）
+  src/document.rs             `parse`、`UnityDocument { class_id, file_id, type, stripped, body }`、`%YAML`/`%TAG`ヘッダ
+  src/node.rs                 `Node::{Null, Bool, Int, Float, Str, Flow, FlowSeq, Seq, Map}`、`Text`（クォートの種類 + 生の表記）、`Number`（リテラル）、ビルダ、アクセサ
+  src/parser.rs, syntax.rs    ブロックパーサ（マッピング、シーケンス、スカラー）とその行単位のヘルパ
+  src/flow.rs                 `{...}` / `[...]`、複数行に折り返したフローコレクションを含む
+  src/quoted.rs, scalar.rs    クォート/ブロックスカラーとエスケープ; スカラーの分類、Unityの浮動小数点の表記
+  src/emit.rs                 ライタ: インデント、`key: `、`- `のエントリ、column 80を超えるフローの折り返し
+  tests/                      fixtures.rs（ラウンドトリップ）、api.rs、robust.rs（不正な入力）、fixtures/（小さなアセット13個）
+crates/unity-yaml-bridge/     `Val` <-> `Node`（依存: unity-io, unity-yaml）
+  src/to_node.rs, from_node.rs   Val -> Node; Node -> Val（推論、またはテンプレートのValによる型付け）
+  tests/bundle.rs             sample_bの全オブジェクトで Val -> Node -> テキスト -> Node -> Val が恒等
+crates/unity-package/         `.unitypackage`コンテナ（依存: anyhow、pure-Rustバックエンドのflate2）
+  src/tar.rs                  ustarのライタ/リーダ（tar crateもシェル呼び出しも使わない）; GNU `L`、pax `path`、`prefix`を読む
+  src/package.rs              `Package`、`AssetEntry`: add_asset/add_folder/write/read/from_dir/unpack/problems
+  src/meta.rs                 `Meta`のビルダ（`prefab`、`native`、`texture`、`mono`、`folder`、`for_extension`）とリーダ
+  src/guid.rs                 `Guid`（小文字16進32桁）、SHA-256ダイジェストからv4の形で生成
+  tests/fixtures.rs           実際に展開したパッケージのラウンドトリップ（存在しない場合はスキップ）
+crates/unity-codec/           汎用のDXBCバイトコードのデコードとVal<->Meshバッファのヘルパ（依存: unity-io, anyhow）
+  src/dxbc/                   DXBCコンテナ、display/opcode/operandのテーブル、プログラムのデコーダ
+  src/mesh.rs                 `Val`から`Mesh`の頂点ストリームとインデックスバッファを取り出し、元に戻す（`patch_val`）
+crates/unity-retarget/        Unity 2019.4 <-> 2022.3の変換（依存: unity-io, anyhow, serde_json）
+  src/version.rs              `Version`（2019.4.31f1 / 2022.3.22f1）、コンテナとSerializedFileの数値
+  src/rule.rs, src/lit.rs     `Rule`（path、op、既定のリテラル、`lossy`、`verified`）、`Op`、`Dir`; リテラル値
+  src/rules/                  ルールテーブル、class idごとに1ファイル（mesh、material、texture2d、animation_clip、
+                              transform、renderer、render_texture、sprite、shader、yaml_only、...）
+  src/trees.rs, src/trees/    各エディタが書いた型ツリー（埋め込みblob）とそのハッシュ
+  src/convert.rs              クラステーブルを1つの`Val`ツリーに適用する（どちらの方向にも）
+  src/custom.rs               1フィールドの操作では済まない変換（マテリアルのキーワード、ストリーム化されたカーブの
+                              要素数、RenderTextureの深度フォーマット、折り畳まれたマテリアルのint）
+  src/rebuild.rs              変換できないクラス（Shader）のベストエフォートな再エンコード
+  src/retarget.rs             ファイル全体: 値 -> 型ツリー -> SerializedFileのヘッダ -> コンテナ ->
+                              `write_output`（ファイルを作る唯一の関数; 入力は読み取り専用）
   src/check.rs                `retarget check`
-  src/report.rs, report/      the drop report: types, `to_json`, `markdown`
-  tests/                      common/ (fixture pairing, leaf diffs), explain.rs (every difference), round_trip.rs,
-                              headers.rs, guards.rs (the input is never written)
-  examples/                   tree/field dumps used when the table was written
-crates/unity-cli/             binary `unity`
-  src/main.rs, cmd/*.rs       one module per subcommand (`cmd/package.rs`: package, package-read, package-unpack)
-  src/input.rs                `Input::open`: bundle or text asset, decided by extension, then by a `%YAML` sniff
-  tests/cli.rs, tests/diff.rs  end-to-end tests of the binary
+  src/report.rs, report/      ドロップレポート: 型、`to_json`、`markdown`
+  tests/                      common/（フィクスチャの対応付け、リーフの差分）、explain.rs（差分のすべて）、round_trip.rs、
+                              headers.rs、guards.rs（入力には決して書き込まない）
+  examples/                   テーブルを書いたときに使ったツリー/フィールドのダンプ
+crates/unity-cli/             バイナリ`unity`
+  src/main.rs, cmd/*.rs       サブコマンドごとに1モジュール（`cmd/bundle_write.rs`: `bundle write`、`cmd/yaml_parse.rs`: `yaml parse`）
+  src/input.rs                `Input::open`: バンドルかテキストアセットを、まず拡張子で、次に`%YAML`の探索で判定する
+  tests/cli.rs, tests/diff.rs  バイナリのエンドツーエンドテスト
 ```
 
-`unity-io` stays a pure parser: it has no dependency on `unity-codec` or on any texture decoder and
-knows no class beyond the id table. All typed meaning lives in `unity-model`, which links
-`unity-textures` (`crates/unity-textures`) for texture decoding.
+`unity-io`は純粋なパーサのままだ: `unity-codec`にもテクスチャのデコーダにも依存せず、idテーブルより先のクラスは何も知らない。型付きの意味はすべて`unity-model`にあり、`unity-model`はテクスチャのデコードのために`unity-textures`（`crates/unity-textures`）をリンクする。
 
-## Library API
+## ライブラリ API
 
 ```rust
-let bundle = unity_io::Bundle::open("avatar.vrca")?;       // UnityFS only
+let bundle = unity_io::Bundle::open("avatar.vrca")?;       // UnityFSのみ
 for file in bundle.files() {                                // &[SerializedFile]
     for obj in file.objects() {                             // &[ObjectEntry]
         let tree = file.type_tree(obj.class_id);            // Option<&TypeTree>
-        let val  = file.read_object(obj)?;                  // Val (generic field tree)
+        let val  = file.read_object(obj)?;                  // Val（汎用のフィールドツリー）
     }
 }
 let blob = bundle.resource("CAB-xxxx.resS");                // Option<&[u8]>
 ```
 
-Also: `Bundle::from_bytes`, `header()`, `blocks()`, `nodes()`, `node_bytes()`, `resources()`,
-`SerializedFile::{class_counts, class_name, object_name, read_object_checked, layout_issues}`.
-Malformed input returns `Err`, never panics. `UnityWeb`/`UnityRaw` bundles are rejected with a
-clear message.
+ほかにも: `Bundle::from_bytes`、`header()`、`blocks()`、`nodes()`、`node_bytes()`、`resources()`、`SerializedFile::{class_counts, class_name, object_name, read_object_checked, layout_issues}`。不正な入力は`Err`を返し、決してパニックしない。`UnityWeb`/`UnityRaw`のバンドルは明確なメッセージとともに拒否する。
 
-## Write path (`unity-io`)
+## 書き込みパス (`unity-io`)
 
 ```rust
 let mut bundle = unity_io::Bundle::open("in.bundle")?;
 let file = &bundle.files()[0];
 let mut val = file.object(path_id).unwrap().read_val()?;          // Object::read_val
-// ... change `val` ...
-bundle.edit(&[unity_io::Edit::value(0, path_id, val)])?;          // (file index, path id, new Val)
+// ... `val` を変更する ...
+bundle.edit(&[unity_io::Edit::value(0, path_id, val)])?;          // (ファイルインデックス、path id、新しい Val)
 bundle.write("out.bundle", &unity_io::WriteOptions::like(&bundle))?;
 ```
 
-- `SerializedFile::to_bytes()` and `write_with(&[ObjectEdit { path_id, value }])`: header (both the
-  version < 22 and the 48-byte version >= 22 layout), metadata, object table, scripts, externals,
-  ref types, user information, object data. Type trees are written back as their **original bytes**
-  (never regenerated); the gap between metadata and data, the padding between objects and any tail
-  after the last object are kept; object offsets are recomputed from the new layout (identical when nothing changed size). Edited objects start on 8-byte boundaries (what Unity does).
-- `TypeTree::write_root` is the exact inverse of the reader: every primitive, aligned `string`,
-  `vector`, byte blobs, `TypelessData`, PPtr, `OffsetPtr`, `kAlignBytes` padding, arrays of structs.
-  Integers are range-checked, a wrong `Val` kind is an error (no panic).
-- `Object::read_val`, `ObjectMut::{read_val, set_val, replace_bytes}` (`Bundle::file_mut(i)`,
-  `SerializedFile::object_mut(path_id)`) for surgical edits; `Change::Bytes` is the raw-body escape hatch.
-- `Bundle::to_bytes(&WriteOptions)`, `Bundle::write(path, &options)`, `Bundle::edit`, `Bundle::edit_path`
-  (writes through a temp file and renames), `Bundle::to_bytes_report` (the same bytes plus a
-  [`WriteReport`] of what was chosen, JSON-printable through `WriteReport::to_json`).
-  `WriteOptions { compression: None|Lz4|Lz4Hc|Lzma, block_size (default 128 KiB, 0 = one block),
-  preserve_node_order, reuse_blocks, info_flag_bits, info_compression, lzma: LzmaSettings,
-  inherit_lzma_dict, stream_hash }`; `WriteOptions::like(&bundle)` copies the compression, the block
-  layout, the block-table stream hash and the LZMA dictionary of the source (so an unchanged bundle
-  comes out byte-identical).
-- LZMA blocks come from `lzma-rust2` (`src/lzma.rs`), not `lzma-rs`: preset 6 (0..9, `LzmaSettings`)
-  and the dictionary inherited from the replaced block's property bytes, hence output within a
-  fraction of a percent of Unity's own encoder (see the sizes below). `the uploader` packs at
-  preset 2; `LzmaSettings::new(2, dict)` reproduces it.
-- `Bundle::rename_node(old, new)` / `rename_nodes(&[(old, new)])` rewrite directory paths (the
-  uploader's CAB-name patch); node payloads and offsets stay as they were.
-- With `reuse_blocks` (default) a block whose boundaries, compression type and decoded content are
-  unchanged is copied as stored, as is an unchanged block table; `reuse_blocks: false` recompresses everything.
+- `SerializedFile::to_bytes()` と `write_with(&[ObjectEdit { path_id, value }])`: ヘッダ（version < 22 と 48 バイトの version >= 22 の両レイアウト）、メタデータ、オブジェクトテーブル、スクリプト、externals、ref 型、ユーザー情報、オブジェクトデータ。型ツリーは**元のバイト列**のまま書き戻され（再生成は決してしない）、メタデータとデータの間のギャップ、オブジェクト間のパディング、最後のオブジェクトの後ろの末尾は保持され、オブジェクトのオフセットは新しいレイアウトから再計算される（サイズが変わらない限り同一）。編集されたオブジェクトは 8 バイト境界から始まる（Unity と同じ挙動）。
+- `TypeTree::write_root` はリーダの完全な逆写像: すべてのプリミティブ、アラインされた `string`、`vector`、バイトブロブ、`TypelessData`、PPtr、`OffsetPtr`、`kAlignBytes` パディング、構造体の配列。整数は範囲チェックされ、誤った `Val` の種別はエラーになる（パニックしない）。
+- 外科的な編集には `Object::read_val`、`ObjectMut::{read_val, set_val, replace_bytes}`（`Bundle::file_mut(i)`、`SerializedFile::object_mut(path_id)`）を使う。`Change::Bytes` は生ボディ用の逃げ道である。
+- `Bundle::to_bytes(&WriteOptions)`、`Bundle::write(path, &options)`、`Bundle::edit`、`Bundle::edit_path`（一時ファイル経由で書き込み、リネームする）、`Bundle::to_bytes_report`（同じバイト列に加えて、選択された内容を表す [`WriteReport`]。`WriteReport::to_json` で JSON 出力できる）。`WriteOptions { compression: None|Lz4|Lz4Hc|Lzma, block_size (デフォルト 128 KiB、0 = 1 ブロック), preserve_node_order, reuse_blocks, info_flag_bits, info_compression, lzma: LzmaSettings, inherit_lzma_dict, stream_hash }`。`WriteOptions::like(&bundle)` は圧縮、ブロックレイアウト、ブロックテーブルのストリームハッシュ、LZMA 辞書をソースからコピーする（したがって未変更のバンドルはバイト単位で同一に出力される）。
+- LZMA ブロックは `lzma-rs` ではなく `lzma-rust2`（`src/lzma.rs`）による: プリセット 6（0..9、`LzmaSettings`）と、置き換えたブロックのプロパティバイトから継承した辞書を使うため、出力は Unity 自身のエンコーダに対して 1 % の何分の一かの差に収まる（下記のサイズを参照）。`the uploader` はプリセット 2 でパックしており、`LzmaSettings::new(2, dict)` がそれを再現する。
+- `Bundle::rename_node(old, new)` / `rename_nodes(&[(old, new)])` はディレクトリパスを書き換える（アップローダの CAB 名パッチ）。ノードのペイロードとオフセットはそのままである。
+- `reuse_blocks`（デフォルト）では、境界・圧縮種別・デコード後の内容が変わっていないブロックは格納されたままコピーされ、未変更のブロックテーブルも同様である。`reuse_blocks: false` はすべてを再圧縮する。
 
-### Observed container layout (Unity 2022.3.22f1, sample_a and sample_b) and what is written
+### 観測したコンテナレイアウト（Unity 2022.3.22f1、sample_a と sample_b）と書き込まれる内容
 
-- Header: `UnityFS\0`, version 8, `5.x.x`, revision, total size, compressed/uncompressed table size,
-  flags `0x243` = table compressed as LZ4 *labelled* LZ4HC (low bits `0x3`) + `0x200` (data start
-  aligned to 16) + `0x40`; padded to 16 so the table starts at byte 64. Data blocks follow the table
-  padded to 16; blocks are stored back to back with **no padding between them**; directory nodes tile
-  the decompressed stream with no gaps. The table's 16-byte stream hash is all zeros in these files;
-  `WriteOptions::stream_hash` (and `WriteOptions::like`) writes the source's value back.
-- Unity wrote each sample as **one LZMA block** (block flags `0x41`) holding the whole stream
-  (sample_b 65,269,451 B -> 12,653,270 B; sample_a 314,620,204 B -> 98,406,199 B).
-- Inside a SerializedFile (version 22) objects start at multiples of 8 (offset % 16 is 0 or 8), the gap
-  after an object is 0, 1, 4 or 5 bytes of zero padding; every object's `byte_size` is its exact
-  type-tree size.
-- A written bundle: LZ4 (default) or LZMA blocks of `block_size` bytes; a block that does not shrink
-  under LZ4 is stored with type none; flags keep the `0x40` bit and the `0x200` padding rule.
-- **The block table is always written compressed.** Every bundle measured keeps the low bits `0x3`
-  whatever its blocks use, and `the bundle notes we measured` records the experiment
-  "`block_info` uncompressed (type 0) -> VRChat scan failed" next to "LZ4 -> passed". So the writer
-  keeps the source's table flavour (or `info_compression`, or LZ4HC-labelled LZ4) and copies the
-  compressed bytes when the table did not change; it never falls back to flag bits 0, and a table
-  that would *grow* under compression is an error rather than a stored one. `Compression::None` for
-  the table is only reachable by asking for it explicitly (`info_compression: Some(None)`).
+- ヘッダ: `UnityFS\0`、version 8、`5.x.x`、リビジョン、合計サイズ、圧縮/非圧縮のテーブルサイズ、フラグ `0x243` = テーブルを LZ4 として圧縮しつつ LZ4HC と*ラベル付け*（下位ビット `0x3`）+ `0x200`（データ開始を 16 にアライン）+ `0x40`。16 にパディングされるのでテーブルはバイト 64 から始まる。データブロックは 16 にパディングされたテーブルに続き、ブロック同士は**間にパディングなしで**隙間なく格納される。ディレクトリノードは伸長後のストリームを隙間なくタイル状に覆う。これらのファイルではテーブルの 16 バイトのストリームハッシュはすべてゼロであり、`WriteOptions::stream_hash`（および `WriteOptions::like`）はソースの値を書き戻す。
+- Unity は各サンプルを、ストリーム全体を保持する**1 個の LZMA ブロック**（ブロックフラグ `0x41`）として書いていた（sample_b 65,269,451 B -> 12,653,270 B、sample_a 314,620,204 B -> 98,406,199 B）。
+- SerializedFile（version 22）の内部では、オブジェクトは 8 の倍数から始まり（offset % 16 は 0 か 8）、オブジェクトの後のギャップは 0、1、4、5 バイトのゼロパディングである。各オブジェクトの `byte_size` は型ツリー上のサイズと厳密に一致する。
+- 書き出されたバンドル: `block_size` バイトの LZ4（デフォルト）または LZMA ブロック。LZ4 で縮まないブロックは type none で格納される。フラグは `0x40` ビットと `0x200` のパディング規則を保つ。
+- **ブロックテーブルは常に圧縮して書き出される。** 計測したすべてのバンドルは、ブロックが何を使っていても下位ビット `0x3` を保っており、`the bundle notes we measured` には実験「`block_info` 非圧縮（type 0）-> VRChat のスキャンに失敗」が「LZ4 -> 通過」の隣に記録されている。そのためライタはソースのテーブル種別（または `info_compression`、または LZ4HC ラベルの LZ4）を維持し、テーブルが変わっていなければ圧縮済みバイト列をコピーする。フラグビット 0 にフォールバックすることは決してなく、圧縮すると*大きくなる*テーブルは格納するのではなくエラーとする。テーブルに対する `Compression::None` は明示的に要求した場合（`info_compression: Some(None)`）にのみ到達できる。
 
-### Results on the real samples (`cargo test --release`, `unity bundle roundtrip`)
+### 実サンプルでの結果（`cargo test --release`、`unity bundle roundtrip`）
 
-| check | sample_b (3330 objects) | sample_a (4919 objects) |
+| チェック | sample_b（3330 オブジェクト） | sample_a（4919 オブジェクト） |
 |---|---|---|
-| every object: `Val -> bytes -> Val` strictly identical (f32 bits, NaN) | yes | yes |
-| every object: encoded bytes == original bytes (so length == `byte_size`) | yes, 0 differ | yes, 0 differ |
-| `SerializedFile::to_bytes` == original node bytes | byte-identical | byte-identical |
-| repack as LZ4 / None / LZMA: node list (names, flags, sizes) and decompressed payloads | identical | identical (LZ4) |
-| re-read repack: all `Val`s identical | 3330 / 3330 | 4919 / 4919 |
-| repacking the repack gives the same bytes (idempotence) | yes (LZ4, None, LZMA) | yes (CLI, LZ4) |
-| `.resS` sha256 after repack == original | yes (`735a6118...3d4a`) | yes (`ac3c86a4...d371`) |
-| whole-file byte-identical with `WriteOptions::like` | **yes** (12,653,446 B) | **yes** (98,406,375 B) |
+| 全オブジェクト: `Val -> bytes -> Val` が厳密に一致（f32 ビット、NaN） | はい | はい |
+| 全オブジェクト: エンコード後のバイト列 == 元のバイト列（したがって長さ == `byte_size`） | はい、0 件相違 | はい、0 件相違 |
+| `SerializedFile::to_bytes` == 元のノードのバイト列 | バイト単位で一致 | バイト単位で一致 |
+| LZ4 / None / LZMA で再パック: ノードリスト（名前、フラグ、サイズ）と伸長後のペイロード | 一致 | 一致（LZ4） |
+| 再パックを再読込: すべての `Val` が一致 | 3330 / 3330 | 4919 / 4919 |
+| 再パックをさらに再パックすると同じバイト列になる（冪等性） | はい（LZ4、None、LZMA） | はい（CLI、LZ4） |
+| 再パック後の `.resS` の sha256 == 元 | はい（`735a6118...3d4a`） | はい（`ac3c86a4...d371`） |
+| `WriteOptions::like` でファイル全体がバイト単位で一致 | **はい**（12,653,446 B） | **はい**（98,406,375 B） |
 
-Whole-file identity is reached because unchanged blocks and the unchanged block table are copied as
-stored. **Recompressed output differs from Unity's bytes by design**: LZ4 output (22.0 MB for
-sample_b, 148.8 MB for sample_a) is a different codec, and LZMA output is a different encoder's bytes.
-The first differing byte of a recompressed repack is at offset 34 (0-based; the total-size field of the header, for LZ4 and
-LZMA alike), then the table sizes and flags (`0x243` -> `0x242` for LZ4: the table is labelled LZ4
-instead of LZ4HC) and everything after the table, because the compressed bytes differ; the decompressed
-content, node table and every object are identical. After an edit the single block changes (it holds
-the whole stream), so it is recompressed; the table and header sizes are rebuilt. Edited objects may
-change size: the following objects move and their table offsets are rewritten; resources are never
-touched.
+ファイル全体の同一性が得られるのは、未変更のブロックと未変更のブロックテーブルが格納されたままコピーされるからである。**再圧縮した出力は設計上 Unity のバイト列とは異なる**: LZ4 出力（sample_b で 22.0 MB、sample_a で 148.8 MB）は別のコーデックであり、LZMA 出力は別のエンコーダのバイト列である。再圧縮した再パックで最初に異なるバイトはオフセット 34（0 始まり。LZ4 でも LZMA でもヘッダの合計サイズフィールド）にあり、続いてテーブルサイズとフラグ（LZ4 では `0x243` -> `0x242`: テーブルが LZ4HC ではなく LZ4 とラベル付けされる）と、圧縮バイト列が異なるためテーブル以降のすべてが異なる。伸長後の内容、ノードテーブル、すべてのオブジェクトは同一である。編集の後は（ストリーム全体を保持している）その 1 個のブロックが変わるので再圧縮され、テーブルとヘッダのサイズが再構築される。編集されたオブジェクトはサイズが変わりうる: 後続のオブジェクトは移動し、テーブル上のオフセットが書き換えられる。リソースには一切触れない。
 
-**Not preserved**: the compressed bytes when recompressing (see above). The block-table stream hash is
-written as zeros unless `stream_hash` (or `WriteOptions::like`) carries the source's value. A
-`UnityWeb`/`UnityRaw` or version < 17 file is rejected, never written.
+**保持されないもの**: 再圧縮時の圧縮バイト列（上記参照）。ブロックテーブルのストリームハッシュは、`stream_hash`（または `WriteOptions::like`）がソースの値を引き継がない限りゼロとして書き出される。`UnityWeb`/`UnityRaw` または version < 17 のファイルは拒否され、書き出されることはない。
 
-### LZMA size: old vs new encoder (one LZMA block, `block_size: 0`, `reuse_blocks: false`)
+### LZMA サイズ: 旧エンコーダと新エンコーダ（1 個の LZMA ブロック、`block_size: 0`、`reuse_blocks: false`）
 
-`lzma-rs` 0.3.0 (the previous writer) emits an almost literal-only stream with a hard-coded 8 MiB
-dictionary and property byte `0x16`; `lzma-rust2` 0.13 with preset 6 and the source's dictionary
-(`inherit_lzma_dict`) is what the writer uses now. Block bytes; the new numbers are whole files.
+`lzma-rs` 0.3.0（以前のライタ）はハードコードされた 8 MiB 辞書とプロパティバイト `0x16` でほぼリテラルのみのストリームを出力していた。現在ライタが使っているのは、プリセット 6 とソースの辞書（`inherit_lzma_dict`）を用いる `lzma-rust2` 0.13 である。数値はブロックのバイト数であり、新しい数値はファイル全体である。
 
-| bundle | source | Unity's block | `lzma-rs` (old) | `lzma-rust2` preset 6 (new) |
+| バンドル | ソース | Unity のブロック | `lzma-rs`（旧） | `lzma-rust2` preset 6（新） |
 |---|---|---|---|---|
 | `/tmp/sm4task/sample_a.bundle` (98,406,375 B) | 98,406,375 | 98,406,199 | 163,792,946 (1.66x) | 98,484,161 (1.0003x) |
 | `/tmp/sm4task/sample_b.bundle` (12,653,446 B) | 12,653,446 | 12,653,270 | 26,033,415 (2.06x) | 12,674,755 (1.0017x) |
@@ -220,85 +167,56 @@ dictionary and property byte `0x16`; `lzma-rust2` 0.13 with preset 6 and the sou
 | `crates/unity-retarget/tests/data/lzma/2019.bundle` | 47,375 | 47,222 | 132,842 (2.80x) | 47,269 (1.00x) |
 | `crates/unity-retarget/tests/data/lz4/2022.bundle` | 123,253 | 123,077 (LZ4) | 135,723 (1.10x) | 47,004 (0.38x) |
 | `crates/unity-retarget/tests/data/lz4/2019.bundle` | 114,629 | 114,462 (LZ4) | 132,842 (1.16x) | 47,269 (0.41x) |
-| `crates/unity-retarget/tests/data/uncompressed/2022.bundle` | 372,032 | 371,872 (stored) | 135,723 (0.36x) | 47,004 (0.13x) |
-| `crates/unity-retarget/tests/data/uncompressed/2019.bundle` | 369,127 | 368,976 (stored) | 132,842 (0.36x) | 47,269 (0.13x) |
+| `crates/unity-retarget/tests/data/uncompressed/2022.bundle` | 372,032 | 371,872 (格納) | 135,723 (0.36x) | 47,004 (0.13x) |
+| `crates/unity-retarget/tests/data/uncompressed/2019.bundle` | 369,127 | 368,976 (格納) | 132,842 (0.36x) | 47,269 (0.13x) |
 
-Preset 2 (what `the uploader` ships) gives 53,275 B for `lzma/2022.bundle` (1.15x Unity) in 6 ms
-instead of 47,381 B in 75 ms; preset 9 measures the same as 6. The block table shrinks in every case
-(Unity's own tables: 173 -> 103 B, 153 -> 89 B, 153 -> 87 B, 153 -> 86 B, 219 -> 110..112 B for the
-avatar bundles; this writer reaches 153 -> 93 B with `lz4_flex`).
-
+プリセット 2（`the uploader` が採用しているもの）は `lzma/2022.bundle` に対して 47,381 B を 75 ms かける代わりに 53,275 B（Unity の 1.15x）を 6 ms で得る。プリセット 9 は 6 と同じ計測値になる。ブロックテーブルはどの場合も小さくなる（Unity 自身のテーブルはアバター用バンドルで 173 -> 103 B、153 -> 89 B、153 -> 87 B、153 -> 86 B、219 -> 110..112 B。このライタは `lz4_flex` で 153 -> 93 B に達する）。
 ## CLI: `unity`
 
-**The input is whatever the path points at.** Every command takes one path (or several, for
-`info`) and decides from the extension:
+**入力はパスが指し示すものそのものである。** すべてのコマンドは1つのパス（`info` では複数）を取り、拡張子から判断する:
 
-| extension | input |
+| 拡張子 | 入力 |
 |---|---|
-| `.unity .prefab .asset .mat .anim .controller .mask .overrideController .physicMaterial .renderTexture .meta` | text asset (`unity-asset`) |
-| `.unity3d .bundle .vrca .bytes .ab` | bundle (`unity-io`) |
-| anything else | text asset when the file starts with `%YAML`, otherwise a bundle |
+| `.unity .prefab .asset .mat .anim .controller .mask .overrideController .physicMaterial .renderTexture .meta` | テキストアセット（`unity-asset`） |
+| `.unity3d .bundle .vrca .bytes .ab` | バンドル（`unity-io`） |
+| それ以外 | ファイルが `%YAML` で始まればテキストアセット、そうでなければバンドル |
 
-Text assets were Unity's original input format and are now the primary one: the same
-`unity ls / peek / objects / tree / yaml / yaml parse / materials / anims / info / scene /
-usage` commands answer for a `.unity`, `.prefab`, `.asset`, `.mat`, `.anim`, `.controller`,
-`.mask`, `.meta` or bundle node, with the same flags and the same JSON shapes (only names
-that a bundle resolves through a `PPtr` stay `null` in text, because a text asset refers to
-other *files*, not to objects inside the same file). Naming a `.prefab` is what `unity scene`
-does for a bundle's prefab hierarchy too, so a prefab needs no separate command.
-`bundle write`, `bundle roundtrip`, `extract`, `retarget`, `retarget check`, `package*`,
-`avatar`, `meshes`, `textures` and `formats` need a bundle; they refuse a text asset with an
-error that says so.
+テキストアセットは Unity の元々の入力形式であり、現在は主要な形式でもある。同じ `unity ls / peek / objects / tree / yaml / yaml parse / materials / anims / info / scene` コマンドが、`.unity`、`.prefab`、`.asset`、`.mat`、`.anim`、`.controller`、`.mask`、`.meta` またはバンドルのノードに対して、同じフラグと同じ JSON 形状で答える（バンドルが `PPtr` を通じて解決する名前だけはテキストでは `null` のままである。テキストアセットは同じファイル内のオブジェクトではなく、他の*ファイル*を参照するからだ）。`.prefab` を名指しすることは、`unity scene` がバンドルの prefab 階層に対して行うことと同じなので、prefab に別のコマンドは要らない。`bundle write`、`bundle roundtrip`、`extract`、`retarget`、`retarget check`、`package*`、`avatar`、`meshes`、`textures`、`formats` はバンドルを必要とし、テキストアセットはそう述べるエラーで拒否する。
 
-Every command takes `--json` and otherwise prints a compact human form; see **Output
-contract** below for which stream carries what, and for the exit codes. `--strict` also turns
-trailing bytes (type tree consumed less than the object's size) and layout problems into
-errors.
+すべてのコマンドは `--json` を受け取り、そうでなければコンパクトな人間向け形式を出力する。どのストリームが何を運ぶか、および終了コードについては下の **出力契約** を参照。`--strict` は末尾のバイト列（型ツリーがオブジェクトのサイズより少なくしか消費しなかった場合）とレイアウトの問題もエラーにする。
 
-### Subcommands never use a hyphen
+### サブコマンドにハイフンは使わない
 
-A command is a noun plus, when it has one, a verb, separated by a space:
-`unity bundle write`, `unity bundle roundtrip`, `unity retarget check`, `unity yaml parse`.
-The single-word commands (`info`, `ls`, `tree`, `peek`, `formats`, `objects`, `extract`,
-`retarget`, `scene`, `textures`, `meshes`, `materials`, `anims`, `yaml`, `get`, `paths`,
-`set`, `diff`, `usage`) keep their spelling. There are no hyphenated spellings and no hidden
-aliases for them: `unity bundle-write` is an unknown subcommand. The error envelope carries
-the spaced name (`"command":"bundle write"`). A noun group is a plain `clap` subcommand
-enum, so new groups (`unity package list`, `unity package unpack`, …) are added the same way.
+コマンドは名詞と、動詞を持つ場合はスペースで区切ったその動詞である: `unity bundle write`、`unity bundle roundtrip`、`unity retarget check`、`unity yaml parse`。1語のコマンド（`info`、`ls`、`tree`、`peek`、`formats`、`objects`、`extract`、`retarget`、`scene`、`textures`、`meshes`、`materials`、`anims`、`yaml`、`get`、`paths`、`set`、`diff`、`usage`）は綴りを変えない。ハイフン付きの綴りも隠しエイリアスも存在しない: `unity bundle-write` は未知のサブコマンドである。エラーエンベロープはスペース区切りの名前（`"command":"bundle write"`）を運ぶ。名詞グループは素の `clap` サブコマンド enum なので、新しいグループ（`unity package list`、`unity package unpack`、…）も同じように追加される。
 
-`unity retarget` (the conversion) and `unity yaml` (the document dump) share their group with
-their verb: a first argument that is not `check` or `parse` is the positional input.
+`unity retarget`（変換）と `unity yaml`（ドキュメントダンプ）は動詞とグループを共有する: 最初の引数が `check` でも `parse` でもなければ、それが位置引数の入力である。
 
-## Output contract
+## 出力契約
 
-Every subcommand follows one rule, and scripts and AI agents can rely on it:
+すべてのサブコマンドは1つの規則に従い、スクリプトと AI エージェントはそれを前提にしてよい:
 
-**stdout is data only.** It carries either
+**標準出力はデータのみである。** 運ぶのは次のいずれかである:
 
-1. exactly one JSON document, when `--json` is given, or
-2. the produced **file bytes**, when `--out -` is given without `--json`.
+1. `--json` が与えられたときは、ちょうど1つの JSON ドキュメント
+2. `--json` なしで `--out -` が与えられたときは、生成された**ファイルのバイト列**
 
-Nothing else ever reaches stdout.
+それ以外は決して標準出力に届かない。
 
-**Everything human-readable goes to stderr**, in both modes: the human result text, tables,
-summaries, progress, warnings, log output. So without `--json`, a reporting command (`info`,
-`ls`, `paths`, `tree`, …) prints its text on stderr and leaves stdout empty.
+**人間が読めるものはすべて標準エラー出力へ**、両モードとも: 人間向けの結果テキスト、表、要約、進捗、警告、ログ出力。したがって `--json` なしでは、報告系コマンド（`info`、`ls`、`paths`、`tree`、…）はテキストを標準エラー出力に書き、標準出力は空のままにする。
 
 ```sh
-unity info a.bundle --json   > doc.json     # one JSON document, keys sorted
-unity info a.bundle         2> report.txt   # stdout empty, report on stderr
-unity set a.prefab --field m_Name --value Bot --out - > a.prefab   # bytes on stdout
+unity info a.bundle --json   > doc.json     # JSON ドキュメント1つ、キーはソート済み
+unity info a.bundle         2> report.txt   # 標準出力は空、レポートは標準エラー出力
+unity set a.prefab --field m_Name --value Bot --out - > a.prefab   # バイト列が標準出力へ
 ```
 
-* `--json` is a **global flag**: `unity --json <sub> …` and `unity <sub> … --json` both work.
-* `--json` output is one document with sorted keys, numbers as numbers, paths verbatim, no
-  colour or progress decoration on either stream, and byte-for-byte identical between runs.
-* `formats` prints JSON without `--json` too; it is a histogram, and its JSON *is* its data.
+* `--json` は**グローバルフラグ**である: `unity --json <sub> …` と `unity <sub> … --json` のどちらも動く。
+* `--json` の出力はキーがソートされた1つのドキュメントで、数値は数値として、パスはそのまま、どちらのストリームにも色や進捗の装飾はなく、実行間でバイト単位で同一である。
+* `formats` は `--json` なしでも JSON を出力する。これはヒストグラムであり、その JSON が*そのまま*データである。
 
-### Errors
+### エラー
 
-With `--json`, stdout gets exactly `{"error":"please read stderr"}` (one line) and stderr gets
-exactly one object:
+`--json` では標準出力にちょうど `{"error":"please read stderr"}`（1行）が入り、標準エラー出力にはちょうど1つのオブジェクトが入る:
 
 ```json
 {"error":{"message":"no field m_Nam in the document body; nearest existing sibling: m_Name",
@@ -306,105 +224,69 @@ exactly one object:
           "hint":"no field m_Nam in the document body; nearest existing sibling: m_Name"}}
 ```
 
-`kind` is `usage`, `input`, `io` or `internal`; `command` names the subcommand; `hint` is
-omitted when there is no suggestion. Without `--json`, stdout stays empty and stderr gets
-`error: …` as before.
+`kind` は `usage`、`input`、`io`、`internal` のいずれかである。`command` はサブコマンド名を示す。`hint` は提案がないときは省略される。`--json` なしでは標準出力は空のままで、標準エラー出力に従来どおり `error: …` が入る。
 
-### Inputs
+### 入力
 
-Every command that takes an input path also accepts `-` for standard input, and any path at
-all: a named pipe (`mkfifo p`), `/dev/fd/N`, `/dev/stdin`, process substitution. The path is
-opened and read to EOF into memory; nothing is stat-ed for a size, seek-ed or mmap-ed, so a
-pipe works like a file. A command with two inputs (`diff`) may use `-` for at most one.
+入力パスを取るすべてのコマンドは、標準入力のための `-` と、任意のパスを受け付ける: 名前付きパイプ（`mkfifo p`）、`/dev/fd/N`、`/dev/stdin`、プロセス置換。パスは開かれて EOF までメモリに読み込まれる。サイズのための stat も seek も mmap も行われないので、パイプはファイルと同じように動く。2つの入力を持つコマンド（`diff`）では `-` は最大1回しか使えない。
 
-When the content type is ambiguous (no extension, stdin) the first bytes decide: `UnityFS\0`
-is a bundle, `%YAML` or `--- !u!` is text. `--as bundle|text` forces it; the error for content
-that is neither names that flag as the way out.
+内容の種類があいまいなとき（拡張子なし、標準入力）は先頭のバイト列が決める: `UnityFS\0` はバンドル、`%YAML` または `--- !u!` はテキストである。`--as-kind bundle|text` はそれを強制する。どちらでもない内容に対するエラーは、そのフラグを打開策として名指しする。
 
-### Outputs
+### 出力
 
-`--out` may be a regular file, a named pipe, `/dev/fd/N` or `-` (stdout, only without
-`--json`; with `--json` the command refuses with `hint:"pass --out <file> or drop --json"`).
-Non-regular targets are written in one pass: no seek, no temporary file and rename, no reading
-the path back, and no `--force` needed.
+`--out` は通常ファイル、名前付きパイプ、`/dev/fd/N`、または `-`（標準出力。`--json` なしのときのみ。`--json` とともに使うとコマンドは `hint:"pass --out <file> or drop --json"` で拒否する）でありうる。通常ファイルでないターゲットは1パスで書き込まれる: seek も、一時ファイルとリネームも、パスを読み戻すこともなく、`--force` も要らない。
 
-All byte-writing goes through one shared writer (`crates/unity-cli/src/write/`: `mod.rs` for the
-destination and the report, `partial.rs` for the ranges, `file.rs` for `pwrite`, `atomic.rs` for
-the whole-file replace). `retarget` is the one exception: `crates/unity-retarget` owns that write
-(`retarget::write_output`), keeps the input read only and refuses `--output -`; a non-regular
-`--output` is renamed over with a regular file, so `unity retarget` cannot stream to a pipe.
+バイト列を書く処理はすべて1つの共有ライタを通る（`crates/unity-cli/src/write/`: 出力先とレポートが `mod.rs`、範囲が `partial.rs`、`pwrite` が `file.rs`、ファイル全体の置換が `atomic.rs`）。例外は `retarget` だけである: `crates/unity-retarget` がその書き込み（`retarget::write_output`）を所有し、入力を読み取り専用のまま保ち、`--output -` を拒否する。通常ファイルでない `--output` は通常ファイルで上書きリネームされるので、`unity retarget` はパイプへストリームできない。
 
-* a **whole-file write** is atomic: a temporary file in the same directory, `sync_all`,
-  `rename` over the target, the original permissions kept;
-* when a command knows which byte ranges it changed, **every range keeps its length**, and the
-  target **is the very file those bytes came from** (`set --in-place` splices one range), only
-  those ranges are written — `FileExt::write_at` (`pwrite`) on unix, `FileExt::seek_write` on
-  Windows — and the file is `sync_all`-ed once: the inode does not change, no other byte is
-  touched, and the file is neither read nor written whole;
-* a length-changing edit, a command with no range information, or any *other* target (a new
-  `--out` path, or a file `--force` replaces) writes the whole file;
-* when the target already holds the new bytes nothing is written at all.
+* **ファイル全体の書き込み**はアトミックである: 同じディレクトリの一時ファイル、`sync_all`、ターゲットへの `rename`、元のパーミッションは保持される。
+* コマンドが変更したバイト範囲を知っている場合、**各範囲は長さを保ち**、ターゲットは**そのバイト列の出どころのファイルそのもの**であり（`set --in-place` は1つの範囲を差し替える）、その範囲だけが書き込まれる — unix では `FileExt::write_at`（`pwrite`）、Windows では `FileExt::seek_write` — そしてファイルは1回 `sync_all` される: inode は変わらず、他のバイトは触られず、ファイルは全体として読み書きもされない。
+* 長さが変わる編集、範囲情報を持たないコマンド、または*他の*ターゲット（新しい `--out` パス、`--force` が置き換えるファイル）はファイル全体を書き込む。
+* ターゲットがすでに新しいバイト列を持っているときは何も書き込まれない。
 
-A partial write is **not atomic**: a crash in the middle leaves the file half edited, with the
-new bytes in some ranges and the old ones elsewhere. That is why it happens only when `--out`
-is the file the bytes were read from (the caller already owns that risk with `--in-place`) and
-never for a file being created at another path.
+部分書き込みは**アトミックではない**: 途中でクラッシュするとファイルは半分だけ編集された状態で残り、いくつかの範囲には新しいバイト列、他の場所には古いバイト列が入る。だからこそ、これは `--out` がバイト列を読み出したファイルそのものであるとき（呼び出し側は `--in-place` で既にそのリスクを負っている）に限って行われ、別のパスに作成中のファイルに対しては決して行われない。
 
-No clone/reflink copy is used (`clonefile`, `FSCTL_DUPLICATE_EXTENTS_TO_FILE`): for a
-length-changing edit every byte after the change moves, so a clone would not save an I/O either,
-and the two platforms' clone APIs differ in ownership, alignment and failure modes. NTFS (where
-a coalesced write of the changed ranges matters most) gets the `seek_write` range write; APFS
-gets the same `pwrite` path when the file is edited in place.
+クローン/reflink コピー（`clonefile`、`FSCTL_DUPLICATE_EXTENTS_TO_FILE`）は使わない: 長さの変わる編集では変更後のすべてのバイトが移動するので、クローンは I/O を1つも節約せず、両プラットフォームのクローン API は所有権・アラインメント・失敗の仕方で異なるからである。NTFS（変更範囲のまとめた書き込みが最も重要になる場所）には `seek_write` の範囲書き込みを使い、APFS はその場で編集する場合に同じ `pwrite` の経路を使う。
 
-Commands that report a write put it in their JSON document as
+書き込みを報告するコマンドはそれを JSON ドキュメントに次のように入れる:
 
 ```json
 "write":{"bytesWritten":11,"partial":true,"ranges":[[3306,11]]}
 ```
 
-`bytesWritten` is the number of bytes actually written: the sum of the changed ranges on the
-partial path, the file size on the whole-file path, and 0 with `"unchanged":true` when nothing
-was needed. `partial` says which path was taken, `ranges` lists the written `[offset,length]`
-pairs. The same numbers go to stderr as `wrote 11 bytes (1 ranges, partial)`.
+`bytesWritten` は実際に書き込まれたバイト数である: 部分書き込みの経路では変更範囲の合計、ファイル全体の経路ではファイルサイズ、何も必要なかったときは `"unchanged":true` とともに 0。`partial` はどちらの経路を通ったかを示し、`ranges` は書き込んだ `[offset,length]` の組を並べる。同じ数値は標準エラー出力にも `wrote 11 bytes (1 ranges, partial)` として出る。
 
-### Exit codes
+### 終了コード
 
-| code | meaning |
+| コード | 意味 |
 |---|---|
-| 0 | success |
-| 1 | nothing to report, or no difference (`diff`, `bundle roundtrip`, `get` on a missing path) |
-| 2 | usage: the command line does not make sense |
-| 3 | input: the asset cannot be read or is not what the command needs |
-| 4 | I/O: writing the result failed |
-| 5 | internal: the program contradicted itself |
+| 0 | 成功 |
+| 1 | 報告することがない、または差分なし（`diff`、`bundle roundtrip`、存在しないパスへの `get`） |
+| 2 | 使用方法: コマンドラインが意味をなさない |
+| 3 | 入力: アセットが読めない、またはコマンドが必要とするものではない |
+| 4 | I/O: 結果の書き込みに失敗した |
+| 5 | 内部: プログラムが自己矛盾した |
 
-### For AI agents
+### AI エージェント向け
 
-stdout is data only (JSON with `--json`, file bytes with `--out -`); read **stderr** for
-everything a human reads. On failure stdout is `{"error":"please read stderr"}` and stderr
-holds the error object with `kind`, `command` and, when there is one, `hint`.
+標準出力はデータのみ（`--json` なら JSON、`--out -` ならファイルのバイト列）である。人間が読むものはすべて**標準エラー出力**から読むこと。失敗時は標準出力が `{"error":"please read stderr"}` で、標準エラー出力に `kind`、`command`、および存在すれば `hint` を持つエラーオブジェクトが入る。
 
-| command | what it does |
+| コマンド | 動作 |
 |---|---|
-| `unity info [--json] [--strict] <input...>` | nodes/documents, SerializedFile count for a bundle, Unity version (a text asset has none on disk), class inventory (class id, name, count); `--strict` parses every object |
-| `unity ls <input> [--class ID\|Name] [--limit N] [--json]` | path ids, class, size, name when cheaply reachable (reads only up to `m_Name`) |
-| `unity tree <input> --class ID\|Name [--index N] [--json]` | type tree of a class (bundle: from the type tree; text: the union of the parsed fields); `--index` picks a MonoBehaviour script variant |
-| `unity peek <input> --class ID\|Name [--path-id ID] [--depth N] [--strict] [--json]` | one object's field tree, nested values summarised below `--depth` |
-| `unity diff <a> <b> [--json] [--only-added\|--only-removed\|--only-changed] [--max-items N] [--path-id N] [--class C]` | what differs between two text assets or two bundles, document by document and field by field; exits 0 when they are equal, 1 when they differ, 2 on error |
-| `unity formats <bundle>` | Texture2D histogram over `m_Width`/`m_Height`/`m_TextureFormat`/`m_MipCount` (always JSON) |
-| `unity objects <bundle> --out DIR [--class C] [--max-bytes N] [--max-array N] [--strict] [--json]` | per-class `DIR/<id>_<Class>/objects.json` shaped `{"class","classId","count","objects":[...]}`; huge arrays and byte blobs become `{"elided":true,"len":N,...}`; identifying fields (names, ids, sizes, formats, PPtrs) are never elided |
-| `unity bundle write <in> <out> [--compression none\|lz4\|lzma] [--json]` | repack: re-serialize every SerializedFile, copy resources byte-for-byte, recompress every block (default lz4); prints the node table (offset, flags, size, sha256), block summary, sizes, and the sha256 of input and output file |
-| `unity bundle roundtrip <in> [--compression ...] [--json]` | read -> write -> read; reports per-node equality (name, flags, size, bytes), per-object `Val` equality, idempotence (second repack byte-identical) and whether a repack with the original settings reproduces the input file; exits 1 on any difference |
-| `unity extract <bundle> --out DIR [--strict] [--json]` | writes every SerializedFile node and loose resource node (`.resS`, `.resource`, ...) plus `manifest.json` with size and SHA-256 |
-| `unity retarget <in.bundle> <out.bundle> --to 2019.4\|2022.3 [--force] [--json] [--report PATH.md]` | converts a bundle to the other Unity version (values, type trees, SerializedFile header, UnityFS container) and always prints the drop report; the input file is never modified |
-| `unity retarget check <bundle> --at 2019.4\|2022.3 [--json]` | reports every object, `serializedVersion` and container header that does not match the target version, without converting (read only) |
+| `unity info [--json] [--strict] <input...>` | ノード/ドキュメント、バンドルの SerializedFile 数、Unity バージョン（テキストアセットはディスク上にそれを持たない）、クラス一覧（クラス id、名前、件数）。`--strict` はすべてのオブジェクトをパースする |
+| `unity ls <input> [--class ID\|Name] [--limit N] [--json]` | パス id、クラス、サイズ、安価に到達できる場合の名前（`m_Name` までしか読まない） |
+| `unity tree <input> --class ID\|Name [--index N] [--json]` | クラスの型ツリー（バンドル: 型ツリーから。テキスト: パースしたフィールドの和集合）。`--index` は MonoBehaviour スクリプトのバリアントを選ぶ |
+| `unity peek <input> --class ID\|Name [--path-id ID] [--depth N] [--strict] [--json]` | 1つのオブジェクトのフィールドツリー。`--depth` より下のネストした値は要約される |
+| `unity diff <a> <b> [--json] [--only-added\|--only-removed\|--only-changed] [--max-items N] [--path-id N] [--class C]` | 2つのテキストアセットまたは2つのバンドルの間で何が異なるか、ドキュメント単位・フィールド単位で。等しければ 0、異なれば 1、エラーなら 2 で終了する |
+| `unity formats <bundle>` | `m_Width`/`m_Height`/`m_TextureFormat`/`m_MipCount` に対する Texture2D ヒストグラム（常に JSON） |
+| `unity objects <bundle> --out DIR [--class C] [--max-bytes N] [--max-array N] [--strict] [--json]` | クラスごとの `DIR/<id>_<Class>/objects.json`、形状は `{"class","classId","count","objects":[...]}`。巨大な配列やバイト塊は `{"elided":true,"len":N,...}` になる。識別用フィールド（名前、id、サイズ、フォーマット、PPtr）は決して省略されない |
+| `unity bundle write <in> <out> [--compression none\|lz4\|lzma] [--json]` | 再パック: すべての SerializedFile を再シリアライズし、リソースをバイト単位でコピーし、すべてのブロックを再圧縮する（既定は lz4）。ノード表（オフセット、フラグ、サイズ、sha256）、ブロック要約、サイズ、入出力ファイルの sha256 を出力する |
+| `unity bundle roundtrip <in> [--compression ...] [--json]` | 読み取り -> 書き込み -> 読み取り。ノード単位の等価性（名前、フラグ、サイズ、バイト列）、オブジェクト単位の `Val` の等価性、冪等性（2回目の再パックがバイト単位で同一）、元の設定での再パックが入力ファイルを再現するかどうかを報告する。差分があれば 1 で終了する |
+| `unity extract <bundle> --out DIR [--strict] [--json]` | すべての SerializedFile ノードとルーズなリソースノード（`.resS`、`.resource`、…）に加え、サイズと SHA-256 を持つ `manifest.json` を書き出す |
+| `unity retarget <in.bundle> <out.bundle> --to 2019.4\|2022.3 [--force] [--json] [--report PATH.md]` | バンドルを別の Unity バージョンへ変換し（値、型ツリー、SerializedFile ヘッダ、UnityFS コンテナ）、常にドロップレポートを出力する。入力ファイルは決して変更されない |
+| `unity retarget check <bundle> --at 2019.4\|2022.3 [--json]` | 変換せずに、対象バージョンと一致しないすべてのオブジェクト、`serializedVersion`、コンテナヘッダを報告する（読み取り専用） |
+## バージョン retarget (`unity retarget`)
 
-## Version retargeting (`unity retarget`)
-
-`crates/unity-retarget` converts a bundle between Unity **2019.4.31f1** and **2022.3.22f1** in
-both directions from one rule table. Every rule was measured by saving the same 15 fixtures with
-both editors (`/Volumes/D/work/unity-version-diff`, read-only) and diffing the resulting `Val`
-trees and type trees; nothing in the table is a guess unless it says `unverified`.
+`crates/unity-retarget` は 1 つのルール表から、バンドルを Unity **2019.4.31f1** と **2022.3.22f1** の間で双方向に変換する。すべてのルールは、同じ 15 個のフィクスチャを両方のエディタで保存し(`/Volumes/D/work/unity-version-diff`、読み取り専用)、得られた `Val` ツリーと型ツリーを diff して計測したものである。表の中で `unverified` と書かれていない項目に推測は無い。
 
 ```sh
 unity retarget in.bundle out.bundle --to 2022.3
@@ -412,159 +294,106 @@ unity retarget in.bundle out.bundle --to 2019.4 --report drop.md --json
 unity retarget check bundle.bundle --at 2019.4 --json
 ```
 
-* **The input is read only.** The result always goes to a *new* path: an output equal to the
-  input is refused even with `--force`, an existing output is only replaced with `--force`, and
-  `retarget check` writes nothing. Every file this crate creates comes from
-  `retarget::write_output`; `tests/guards.rs` asserts the input's sha256 and mtime are unchanged
-  by a run and that no other module opens a file for writing.
-* **Losses warn and continue** (exit 0). The report lists what was dropped and what kept its
-  value but changed meaning; the JSON variant carries the same fields with `"kind"`,
-  `"lossy"`, `"verified"`, `"hits"`, `"lostHits"`.
-* **The container is retargeted too**: UnityFS format 7 <-> 8, flags `0x43` <-> `0x243`,
-  SerializedFile version 21 <-> 22, `unityVersion` `2019.4.31f1` <-> `2022.3.22f1`. A bundle
-  whose objects are rewritten but whose header still says 22 is not a 2019 bundle, so every
-  converted file is re-checked with `retarget check` against its target before it is written.
+* **入力は読み取り専用である。** 結果は常に*新しい*パスへ書き出される。出力が入力と同一なら `--force` があっても拒否する。既存の出力は `--force` があるときのみ置き換える。`retarget check` は何も書かない。この crate が作るファイルはすべて `retarget::write_output` を通る。`tests/guards.rs` は、1 回の実行で入力の sha256 と mtime が変わらないこと、および他のどのモジュールも書き込み用にファイルを開かないことを検証する。
+* **損失は警告して継続する**(終了コード 0)。レポートは破棄されたものと、値は保持したが意味が変わったものを列挙する。JSON 版は同じフィールドを `"kind"`、`"lossy"`、`"verified"`、`"hits"`、`"lostHits"` として持つ。
+* **コンテナも retarget される**: UnityFS フォーマット 7 <-> 8、flags `0x43` <-> `0x243`、SerializedFile バージョン 21 <-> 22、`unityVersion` `2019.4.31f1` <-> `2022.3.22f1`。オブジェクトは書き換えたのにヘッダがまだ 22 のままのバンドルは 2019 のバンドルではないので、変換した各ファイルは書き出す前に `retarget check` で対象バージョンに対して再検査する。
 
-Rule table (`crates/unity-retarget/src/rules/`, one file per class id). `2019 -> 2022` is the way
-the rows are written; the other direction is the inverse (`add` <-> `drop`, `rename` both ways):
+ルール表(`crates/unity-retarget/src/rules/`、クラス id ごとに 1 ファイル)。行は `2019 -> 2022` の向きで書かれており、逆方向はその逆写像である(`add` <-> `drop`、`rename` は両方向):
 
-| class | field | action (2019 -> 2022) | default / mapping | lossy | verified |
+| クラス | フィールド | 操作 (2019 -> 2022) | デフォルト / マッピング | lossy | verified |
 |---|---|---|---|---|---|
-| Transform (4) | `(node)` | 1 <-> 2 | - | no | yes |
-| Material (21) | `(node)` | 6 <-> 8 | - | no | yes |
-| Material (21) | `m_ShaderKeywords` | one space-joined string <-> m_ValidKeywords; m_InvalidKeywords has no 2019 slot | - | yes | yes |
-| Material (21) | `m_InvalidKeywords` | insert | [] | yes | yes |
-| Material (21) | `m_SavedProperties/m_Ints` | integer properties become float properties on a downgrade | - | yes | no |
-| Material (21) | `m_BuildTextureStacks` | insert | [] | yes | yes |
-| MeshRenderer (23) | `m_StaticShadowCaster` | insert | 0 | yes | yes |
-| MeshRenderer (23) | `m_RayTraceProcedural` | insert | 0 | yes | yes |
-| MeshRenderer (23) | `m_EnlightenVertexStream` | insert | <struct of 2> | yes | yes |
-| MeshRenderer (23) | `m_RayTracingMode` | value kept (changed meaning) | 0 / 3 | no | no |
-| Texture2D (28) | `m_IsAlphaChannelOptional` | insert | false | yes | no |
-| Texture2D (28) | `m_MipsStripped` | insert | 0 | yes | yes |
-| Texture2D (28) | `m_MipmapLimitGroupName` | insert | "" | yes | yes |
-| Texture2D (28) | `m_PlatformBlob` | insert | <0 bytes> | yes | yes |
-| Texture2D (28) | `m_IgnoreMasterTextureLimit` | `m_IgnoreMasterTextureLimit` <-> `m_IgnoreMipmapLimit` | - | no | no |
-| Texture2D (28) | `m_CompleteImageSize` | int <-> unsigned int | - | yes | yes |
-| Texture2D (28) | `m_StreamData` | 1 <-> 2 | - | no | yes |
-| Texture2D (28) | `m_StreamData/offset` | unsigned int <-> UInt64 | - | yes | yes |
-| Texture2D (28) | `m_ColorSpace` | value kept (changed meaning) | 0 / 1 | no | no |
-| Mesh (43) | `(node)` | 10 <-> 11 | - | no | yes |
-| Mesh (43) | `m_CookingOptions` | insert | 30 | yes | yes |
-| Mesh (43) | `m_StreamData` | 1 <-> 2 | - | no | yes |
-| Mesh (43) | `m_StreamData/offset` | unsigned int <-> UInt64 | - | yes | yes |
-| AnimationClip (74) | `(node)` | 6 <-> 7 | - | no | yes |
-| AnimationClip (74) | `m_FloatCurves/*` | 1 <-> 2 | - | no | yes |
-| AnimationClip (74) | `m_FloatCurves/*/flags` | insert | 0 | yes | yes |
-| AnimationClip (74) | `m_PPtrCurves/*` | 1 <-> 2 | - | no | yes |
-| AnimationClip (74) | `m_PPtrCurves/*/flags` | insert | 0 | yes | yes |
-| AnimationClip (74) | `m_ClipBindingConstant/genericBindings/*/isIntCurve` | insert | 0 | yes | yes |
-| AnimationClip (74) | `m_ClipBindingConstant/genericBindings/*/isSerializeReferenceCurve` | insert | 0 | yes | yes |
-| AnimationClip (74) | `m_MuscleClip/m_Clip/data/m_StreamedClip` | 1 <-> 2 | - | no | yes |
-| AnimationClip (74) | `m_MuscleClip/m_Clip/data/m_StreamedClip` | curveCount unsigned int -> UInt16 + new discreteCurveCount: from the type tree only, not verified by a round trip | - | yes | no |
-| RenderTexture (84) | `(node)` | 3 <-> 5 | - | no | yes |
-| RenderTexture (84) | `m_IsAlphaChannelOptional` | insert | false | yes | no |
-| RenderTexture (84) | `m_EnableRandomWrite` | insert | false | yes | yes |
-| RenderTexture (84) | `m_ShadowSamplingMode` | insert | 2 | yes | yes |
-| RenderTexture (84) | `m_DepthFormat` | enum 1 <-> GraphicsFormat 90 measured; other values are inferred | - | yes | no |
-| RenderTexture (84) | `m_TextureSettings/m_Aniso` | value kept (changed meaning) | 0 / 1 | no | no |
-| SkinnedMeshRenderer (137) | `m_StaticShadowCaster` | insert | 0 | yes | yes |
-| SkinnedMeshRenderer (137) | `m_RayTraceProcedural` | insert | 0 | yes | yes |
-| SkinnedMeshRenderer (137) | `m_RayTracingMode` | value kept (changed meaning) | 0 / 3 | no | no |
-| Sprite (213) | `m_Bones/*/guid` | insert | "" | yes | no |
-| Sprite (213) | `m_Bones/*/color` | insert | <struct of 1> | yes | no |
+| Transform (4) | `(node)` | 1 <-> 2 | - | いいえ | はい |
+| Material (21) | `(node)` | 6 <-> 8 | - | いいえ | はい |
+| Material (21) | `m_ShaderKeywords` | 空白で結合した 1 個の文字列 <-> m_ValidKeywords; m_InvalidKeywords には 2019 側のスロットが無い | - | はい | はい |
+| Material (21) | `m_InvalidKeywords` | insert | [] | はい | はい |
+| Material (21) | `m_SavedProperties/m_Ints` | ダウングレード時、整数プロパティは float プロパティになる | - | はい | いいえ |
+| Material (21) | `m_BuildTextureStacks` | insert | [] | はい | はい |
+| MeshRenderer (23) | `m_StaticShadowCaster` | insert | 0 | はい | はい |
+| MeshRenderer (23) | `m_RayTraceProcedural` | insert | 0 | はい | はい |
+| MeshRenderer (23) | `m_EnlightenVertexStream` | insert | <struct of 2> | はい | はい |
+| MeshRenderer (23) | `m_RayTracingMode` | 値は保持(意味が変わる) | 0 / 3 | いいえ | いいえ |
+| Texture2D (28) | `m_IsAlphaChannelOptional` | insert | false | はい | いいえ |
+| Texture2D (28) | `m_MipsStripped` | insert | 0 | はい | はい |
+| Texture2D (28) | `m_MipmapLimitGroupName` | insert | "" | はい | はい |
+| Texture2D (28) | `m_PlatformBlob` | insert | <0 bytes> | はい | はい |
+| Texture2D (28) | `m_IgnoreMasterTextureLimit` | `m_IgnoreMasterTextureLimit` <-> `m_IgnoreMipmapLimit` | - | いいえ | いいえ |
+| Texture2D (28) | `m_CompleteImageSize` | int <-> unsigned int | - | はい | はい |
+| Texture2D (28) | `m_StreamData` | 1 <-> 2 | - | いいえ | はい |
+| Texture2D (28) | `m_StreamData/offset` | unsigned int <-> UInt64 | - | はい | はい |
+| Texture2D (28) | `m_ColorSpace` | 値は保持(意味が変わる) | 0 / 1 | いいえ | いいえ |
+| Mesh (43) | `(node)` | 10 <-> 11 | - | いいえ | はい |
+| Mesh (43) | `m_CookingOptions` | insert | 30 | はい | はい |
+| Mesh (43) | `m_StreamData` | 1 <-> 2 | - | いいえ | はい |
+| Mesh (43) | `m_StreamData/offset` | unsigned int <-> UInt64 | - | はい | はい |
+| AnimationClip (74) | `(node)` | 6 <-> 7 | - | いいえ | はい |
+| AnimationClip (74) | `m_FloatCurves/*` | 1 <-> 2 | - | いいえ | はい |
+| AnimationClip (74) | `m_FloatCurves/*/flags` | insert | 0 | はい | はい |
+| AnimationClip (74) | `m_PPtrCurves/*` | 1 <-> 2 | - | いいえ | はい |
+| AnimationClip (74) | `m_PPtrCurves/*/flags` | insert | 0 | はい | はい |
+| AnimationClip (74) | `m_ClipBindingConstant/genericBindings/*/isIntCurve` | insert | 0 | はい | はい |
+| AnimationClip (74) | `m_ClipBindingConstant/genericBindings/*/isSerializeReferenceCurve` | insert | 0 | はい | はい |
+| AnimationClip (74) | `m_MuscleClip/m_Clip/data/m_StreamedClip` | 1 <-> 2 | - | いいえ | はい |
+| AnimationClip (74) | `m_MuscleClip/m_Clip/data/m_StreamedClip` | curveCount は unsigned int -> UInt16 + 新規 discreteCurveCount: 型ツリーのみからの判断で、ラウンドトリップでは未検証 | - | はい | いいえ |
+| RenderTexture (84) | `(node)` | 3 <-> 5 | - | いいえ | はい |
+| RenderTexture (84) | `m_IsAlphaChannelOptional` | insert | false | はい | いいえ |
+| RenderTexture (84) | `m_EnableRandomWrite` | insert | false | はい | はい |
+| RenderTexture (84) | `m_ShadowSamplingMode` | insert | 2 | はい | はい |
+| RenderTexture (84) | `m_DepthFormat` | enum 1 <-> GraphicsFormat 90 は実測、他の値は推定 | - | はい | いいえ |
+| RenderTexture (84) | `m_TextureSettings/m_Aniso` | 値は保持(意味が変わる) | 0 / 1 | いいえ | いいえ |
+| SkinnedMeshRenderer (137) | `m_StaticShadowCaster` | insert | 0 | はい | はい |
+| SkinnedMeshRenderer (137) | `m_RayTraceProcedural` | insert | 0 | はい | はい |
+| SkinnedMeshRenderer (137) | `m_RayTracingMode` | 値は保持(意味が変わる) | 0 / 3 | いいえ | いいえ |
+| Sprite (213) | `m_Bones/*/guid` | insert | "" | はい | いいえ |
+| Sprite (213) | `m_Bones/*/color` | insert | <struct of 1> | はい | いいえ |
 
-Nothing to convert (measured, no rule): `AssetBundle` (142) differs only in the path ids each build
-assigns; `AvatarMask` (319) is byte identical; `GameObject` (1), `Animator` (95) and
-`AnimatorController` (91) carry no changed field.
+変換不要(実測、ルール無し): `AssetBundle` (142) は各ビルドが割り当てるパス id だけが異なる。`AvatarMask` (319) はバイト単位で同一。`GameObject` (1)、`Animator` (95)、`AnimatorController` (91) は変化するフィールドを持たない。
 
-Unconvertible: `Shader` (48) — the type tree is restructured (1481 <-> 2324 nodes) and the
-compiled programs are version specific.  The object is re-encoded against the target tree: the
-bundle loads, the shader payload is meaningless, and the run warns.  Not lossy-optional: nothing
-in the file can restore it, a shader must be compiled by the target editor.
+変換不可: `Shader` (48) — 型ツリーが再構成され(1481 <-> 2324 ノード)、コンパイル済みプログラムはバージョン固有である。オブジェクトは対象の型ツリーに対して再エンコードされる。バンドルはロードでき、シェーダのペイロードは無意味なままで、実行時に警告を出す。lossy 扱いの任意項目ではない。ファイル内の何物でも復元できず、シェーダは対象エディタでコンパイルする必要がある。
 
-YAML-only differences (no bundle type tree, so no rule; listed in `rules/yaml_only.rs`):
-`Transform.m_RootOrder` (removed) / `m_ConstrainProportionsScale` (added) with `serializedVersion`
-2 in YAML, `Material.m_Parent` / `m_LockedProperties`, `AnimationClip.m_EditorCurves[].flags`,
-`MeshRenderer.m_AdditionalVertexStreams`, and the `TextureImporter` `.meta` version 11 -> 12 with
-11 new importer fields — no `.meta` file is written by this crate, so the last one is **not
-implemented** here.
+YAML のみの差分(バンドルの型ツリーには存在しないためルール無し。`rules/yaml_only.rs` に列挙): `Transform.m_RootOrder`(削除)/ `m_ConstrainProportionsScale`(追加)で、YAML 側の `serializedVersion` は 2、`Material.m_Parent` / `m_LockedProperties`、`AnimationClip.m_EditorCurves[].flags`、`MeshRenderer.m_AdditionalVertexStreams`、そして `TextureImporter` の `.meta` バージョン 11 -> 12 と 11 個の新規インポータフィールド — この crate は `.meta` ファイルを書かないため、最後のものはここでは**未実装**である。
 
-Round trip (`tests/round_trip.rs`): `2022.3 -> 2019.4 -> 2022.3` returns every value of every
-converted type except one leaf per texture, `Texture2D.m_IsAlphaChannelOptional`: 2022.3 wrote
-`true` on the three compressed (DXT1) textures, the 2019.4 default is `false`, and that default is
-one of the `unverified` ones. Every other difference the round trip produces sits on a `lossy`
-rule path; 8 of the 15 converted classes carry a `lossy` rule and the rest carry none.
+ラウンドトリップ(`tests/round_trip.rs`): `2022.3 -> 2019.4 -> 2022.3` は変換した各型のすべての値を返すが、例外はテクスチャあたり 1 個の葉 `Texture2D.m_IsAlphaChannelOptional` である。2022.3 は 3 個の圧縮(DXT1)テクスチャで `true` を書いており、2019.4 のデフォルトは `false` で、そのデフォルトは `unverified` のうちの 1 つである。ラウンドトリップが生む他のすべての差分は `lossy` ルールのパス上にある。変換した 15 クラスのうち 8 クラスが `lossy` ルールを持ち、残りは 1 つも持たない。
 
-**Acceptance (Windows editors, 2019.4.31f1 windowed and 2022.3.22f1 `-batchmode`).** The
-retargeted bundles load with the same assets and the same field values as the editor's own bundle:
+**受け入れ(Windows のエディタ、2019.4.31f1 はウィンドウ表示、2022.3.22f1 は `-batchmode`)。** retarget したバンドルは、エディタ自身が出力したバンドルと同じアセット、同じフィールド値でロードされる:
 
-| bundle | editor | assets | failures | meshes | materials | textures | clip | prefab |
+| バンドル | エディタ | アセット | 失敗 | メッシュ | マテリアル | テクスチャ | クリップ | prefab |
 |---|---|---|---|---|---|---|---|---|
-| editor's own (control) | 2022.3.22f1 | 16 | 0 | 1024 v, 5766 tri | Standard / 0 keywords | 64x64 mips 7, DXT1 | 1.0 s, 0 curves | 4 children, 6 transforms |
-| 2019 -> 2022 (retargeted) | 2022.3.22f1 | 16 | 0 | 1024 v, 5766 tri | Standard / 0 keywords | 64x64 mips 7, DXT1 | 1.0 s, 0 curves | 4 children, 6 transforms |
-| editor's own (control) | 2019.4.31f1 | 16 | 0 | 1024 v, 5766 tri | Standard / 0 keywords | 64x64 mips 7, DXT1 | 1.0 s, 0 curves | 4 children, 6 transforms |
-| 2022 -> 2019 (retargeted) | 2019.4.31f1 | 16 | 0 | 1024 v, 5766 tri | Standard / 0 keywords | 64x64 mips 7, DXT1 | 1.0 s, 0 curves | 4 children, 6 transforms |
+| エディタ自身の出力(対照) | 2022.3.22f1 | 16 | 0 | 1024 v、5766 tri | Standard / キーワード 0 | 64x64 mips 7、DXT1 | 1.0 s、カーブ 0 | 子 4、トランスフォーム 6 |
+| 2019 -> 2022 (retarget 後) | 2022.3.22f1 | 16 | 0 | 1024 v、5766 tri | Standard / キーワード 0 | 64x64 mips 7、DXT1 | 1.0 s、カーブ 0 | 子 4、トランスフォーム 6 |
+| エディタ自身の出力(対照) | 2019.4.31f1 | 16 | 0 | 1024 v、5766 tri | Standard / キーワード 0 | 64x64 mips 7、DXT1 | 1.0 s、カーブ 0 | 子 4、トランスフォーム 6 |
+| 2022 -> 2019 (retarget 後) | 2019.4.31f1 | 16 | 0 | 1024 v、5766 tri | Standard / キーワード 0 | 64x64 mips 7、DXT1 | 1.0 s、カーブ 0 | 子 4、トランスフォーム 6 |
 
-Offline gate: on the three fixtures of each version the rule table explains **72 of 72**
-(uncompressed, lz4) and **71 of 71** (lzma) differing leaves in both directions; no difference
-is left unexplained and the converted tree equals the target editor's tree leaf for leaf.
-
+オフラインゲート: 各バージョン 3 個のフィクスチャについて、ルール表は双方向で(非圧縮、lz4)**72 中 72**、(lzma)**71 中 71** の異なる葉を説明している。説明できない差分は残らず、変換後のツリーは対象エディタのツリーと葉単位で一致する。
 ## Unity YAML (`unity-yaml`, `unity-yaml-bridge`)
 
 ```rust
-let docs = unity_yaml::parse(&text)?;                   // Vec<UnityDocument>
+let docs = unity_yaml::parse(&text)?;                   // 順序付きの Vec<UnityDocument>
 let name = docs[0].body.get("m_Name").and_then(|n| n.as_str());
 docs[0].body.map_insert("m_Name", unity_yaml::Node::str("Cube"))?;
-let text = unity_yaml::to_string(&docs);                // header + `--- !u!<class> &<fileId>` framing
+let text = unity_yaml::to_string(&docs);                // ヘッダ + `--- !u!<class> &<fileId>` のフレーミング
 
-let doc = unity_yaml_bridge::object_document(class_id, path_id, &val);   // bundle object -> document
+let doc = unity_yaml_bridge::object_document(class_id, path_id, &val);   // バンドルのオブジェクト -> ドキュメント
 let yaml = unity_yaml_bridge::write_asset(&doc);
-let back = unity_yaml_bridge::read_asset_like(&yaml, &val)?;             // typed by the original Val
+let back = unity_yaml_bridge::read_asset_like(&yaml, &val)?;             // 元の Val による型付け
 ```
 
-`parse` then `to_string` of an untouched file is **byte-identical**: scalars keep their
-spelling (`Number` keeps its literal, `Text` its quote style and wrapped lines). All 16 Unity
-text assets of the real export (164 documents, an 11,050-line prefab included) round-trip;
-the prefab parses in about 5 ms. Flow collections are broken after a comma once the line is
-wider than 80 columns (libyaml's rule, continuation indent +2), which is what Unity does for
-long `{fileID, guid, type}` references. Empty values are `key: `, only LF is written (CRLF is
-accepted on input), comments are accepted and dropped. Unsupported, with a line/column error:
-anchors/aliases, tags other than the document `!u!`, complex keys, tab indentation.
-Malformed input returns `Err` (truncation and mutation tests, nesting is capped); no `panic`.
+手を加えていないファイルに対する `parse` と `to_string` は**バイト単位で同一**になる。スカラーは綴りを保つ（`Number` はリテラルを、`Text` はクォートのスタイルと折り返し行を保つ）。実際のエクスポートにあるUnityのテキストアセット16個（164ドキュメント、11,050行のprefabを含む）がすべてラウンドトリップし、prefabは約5 msでパースが終わる。フローコレクションは行幅が80カラムを超えるとカンマの後で折り返される（libyamlの規則で、継続行のインデントは+2）。Unityが長い `{fileID, guid, type}` 参照に対して行うのはこれと同じ挙動だ。空値は `key: ` になり、書き出す改行はLFのみ（入力のCRLFは受け付ける）。コメントは受け付けて捨てる。非対応で、行・カラム付きのエラーになるものは、アンカー/エイリアス、ドキュメントの `!u!` 以外のタグ、複合キー、タブインデントである。壊れた入力は `Err` を返す（切り詰めテストと改変テスト、ネストには上限がある）。`panic` はしない。
 
-Bridge spelling (details in the `unity_yaml_bridge` docs): `Bool` -> `0`/`1`, floats in the
-shortest round-trip form (`Infinity`/`NaN` like Unity), empty string -> `key: `, `Bytes` ->
-lower-case hex, `Arr` -> block sequence, `x/y/z/w` and `r/g/b/a` structs -> one-line flow, a
-`PPtr` -> `{fileID: <path id>}` (a non-zero file index adds `m_FileID: n`, as a bundle has no
-GUIDs). Nothing is added or renamed, so a `Val` that went through YAML and is read back with
-`read_asset_like` is *identical* (variants and float bits included); the text alone cannot say
-`bool` vs `int` or `f32` vs `f64`, which is why the original `Val` serves as the type template
-(`read_asset`, without a template, infers: ints, `f32` when the text is the shortest `f32`
-spelling, `PPtr` for `{fileID: n}`).
+ブリッジの綴り（詳細は `unity_yaml_bridge` のドキュメントにある）: `Bool` -> `0`/`1`、浮動小数は最短のラウンドトリップ形式（Unityと同じく `Infinity`/`NaN`）、空文字列 -> `key: `、`Bytes` -> 小文字の16進、`Arr` -> ブロックシーケンス、`x/y/z/w` および `r/g/b/a` の構造体 -> 1行のフロー、`PPtr` -> `{fileID: <path id>}`（0でないファイルインデックスは `m_FileID: n` を付ける。バンドルはGUIDを持たないため）。何も追加せず名前も変えないので、YAMLを通して `read_asset_like` で読み戻した `Val` は*同一*になる（バリアントと浮動小数のビットも含む）。テキストだけでは `bool` か `int` か、`f32` か `f64` かは言えないので、元の `Val` が型テンプレートとして働く（テンプレートなしの `read_asset` は、int、テキストが `f32` の最短綴りなら `f32`、`{fileID: n}` なら `PPtr` と推論する）。
 
-| command | what it does |
+| コマンド | 内容 |
 |---|---|
-| `unity yaml <bundle> --out DIR [--check] [--json]` | every object as `DIR/<ClassId>_<pathId>.asset` (one Unity YAML document) plus `manifest.json` (class, classId, fileId, size); `--check` re-parses each file and reports `byteIdentical` (re-emit equals the file) and `valIdentical` (read back equals the object); any failure exits non-zero |
-| `unity yaml parse <file> [--json]` | documents of a YAML asset (class id, file id, type, field count), `byteIdentical` re-emit status; `--json` includes every body (object keys sorted) |
+| `unity yaml <bundle> --out DIR [--check] [--json]` | 全オブジェクトを `DIR/<ClassId>_<pathId>.asset`（1つのUnity YAMLドキュメント）として書き出し、さらに `manifest.json`（class、classId、fileId、size）も出力する。`--check` は各ファイルを再パースし、`byteIdentical`（再出力がファイルと等しい）と `valIdentical`（読み戻しがオブジェクトと等しい）を報告する。失敗が1件でもあれば終了コードは非0になる |
+| `unity yaml parse <file> [--json]` | YAMLアセットのドキュメント（class id、file id、type、フィールド数）と、再出力の `byteIdentical` 状態。`--json` は全ボディを含める（オブジェクトのキーはソート済み） |
 
-Fixture origin: `crates/unity-yaml/tests/fixtures/` holds 13 small assets copied from the
-real Unity export of the "harusame Shabon Angel Set" `.unitypackage` extracted at
-`/Volumes/D/work/unity-yaml-fixtures/<guid>/asset` (read-only; `UNITY_YAML_FIXTURES` overrides
-the path for the full 16-file test). Copy name = guid: `New_Material.mat` 1d42c9a0…, `VRCExpressionParameters.asset` 7f3d8db2…,
-`VRCExpressionsMenu.asset` 46d49814…, `VRCExpressionsMenu_1.asset` 35ab9ba9…, `buibble_1.mat` 3166c3e1…,
-`habataki.anim` dd20a751…, `shabon_wing.controller` 74070e08…, `shape1..4.anim` 1045df9e… / 54ad08e5… / fbf87def… / 72ff9b9f…,
-`wing_growL.anim` a6269f3b…, `wing_growR.anim` 1ffeb803…. The three prefabs (about 240-270 KB each) are not copied.
+フィクスチャの出自: `crates/unity-yaml/tests/fixtures/` には、「harusame Shabon Angel Set」の実際のUnityエクスポートからコピーした小さなアセット13個が入っている。その `.unitypackage` は `/Volumes/D/work/unity-yaml-fixtures/<guid>/asset` に展開済みである（読み取り専用。16ファイル全体のテストでは `UNITY_YAML_FIXTURES` がパスを上書きする）。コピー名 = guid: `New_Material.mat` 1d42c9a0…, `VRCExpressionParameters.asset` 7f3d8db2…, `VRCExpressionsMenu.asset` 46d49814…, `VRCExpressionsMenu_1.asset` 35ab9ba9…, `buibble_1.mat` 3166c3e1…, `habataki.anim` dd20a751…, `shabon_wing.controller` 74070e08…, `shape1..4.anim` 1045df9e… / 54ad08e5… / fbf87def… / 72ff9b9f…, `wing_growL.anim` a6269f3b…, `wing_growR.anim` 1ffeb803…。3つのprefab（各約240-270 KB）はコピーしていない。
 
-## Text assets (`unity-asset`)
+## テキストアセット (`unity-asset`)
 
-A **text asset** is Unity's YAML serialization of the objects a bundle holds — `.unity`,
-`.prefab`, `.asset`, `.mat`, `.anim`, `.controller`, `.mask`, `.overrideController`,
-`.physicMaterial`, `.renderTexture`, and importer `.meta` files (kept verbatim: they carry no
-objects).
+**テキストアセット**とは、バンドルが持つオブジェクトをUnityがYAMLにシリアライズしたものである — `.unity`、`.prefab`、`.asset`、`.mat`、`.anim`、`.controller`、`.mask`、`.overrideController`、`.physicMaterial`、`.renderTexture`、そしてインポータの `.meta` ファイル（そのまま保持する。オブジェクトを持たない）。
 
 ```rust
-let scene = unity_asset::TextAsset::read(path)?;        // ordered Vec<TextDocument>
+let scene = unity_asset::TextAsset::read(path)?;        // 順序付きの Vec<TextDocument>
 for doc in scene.documents() {
     println!("{} {} {}", doc.class_id(), doc.file_id(), doc.type_name());
     let name = doc.val().get("m_Name").and_then(Val::as_str);
@@ -572,7 +401,7 @@ for doc in scene.documents() {
 assert!(scene.fidelity().byte_identical);                // text -> TextAsset -> text
 scene.write(other)?;
 
-// The hierarchy of a `.unity` scene or a `.prefab`, with the bundle path's assembly code.
+// `.unity` シーンや `.prefab` の階層を、バンドルパス側のアセンブリコード付きで得る。
 let objects = scene.scene_objects();
 let refs: Vec<unity_model::scene::TextObject> = objects
     .iter()
@@ -583,64 +412,32 @@ let refs: Vec<unity_model::scene::TextObject> = objects
         val: &o.val,
     })
     .collect();
-let scene = unity_model::scene::Scene::from_objects(&refs)?;   // hierarchy, world TRS, components
+let scene = unity_model::scene::Scene::from_objects(&refs)?;   // 階層、ワールドTRS、コンポーネント
 ```
 
-**The round trip is the gate**: `text -> TextAsset -> text` is byte-identical for every
-file Unity wrote. Each document keeps the chunk it came from and echoes it, so a file the
-emitter would spell differently (a scene wraps long `m_Children` lists on every element, a
-prefab on the first) still reproduces exactly; `TextAsset::emitter_fidelity()` reports those
-cases instead of hiding them. Editing a document (`TextDocument::val_mut`, `set_val`) makes
-it write from its field tree.
+**ラウンドトリップが関門である**: `text -> TextAsset -> text` はUnityが書いたどのファイルでもバイト単位で同一になる。各ドキュメントは自分が由来するチャンクを保持してそれをそのまま出力するので、エミッタなら別の綴りにするはずのファイル（シーンは長い `m_Children` リストを全要素で折り返し、prefabは最初の要素で折り返す）でも正確に再現される。そうしたケースは `TextAsset::emitter_fidelity()` が隠さず報告する。ドキュメントを編集すると（`TextDocument::val_mut`、`set_val`）、そのフィールドツリーから書き出されるようになる。
 
-What text cannot represent is **reported, not guessed** (`TextAsset::losses()`, `Loss` per
-document, `unity yaml parse --json`): `1` is `bool` or `int`, `1.0` is `f32` or `f64`, an
-all-zero string is a byte blob or a string, `{fileID: 5}` is a `PPtr` or a plain struct,
-`{x: 1, y: 2, z: 3}` is a Vector3 or a plain struct, and `m_TagString: Player` names a tag the
-text does not define (a bundle has the index, text has the name; `m_Tag = Manager::tag_index`
-converts for the built-in tags). Spelling follows the same rule: `{fileID: 1, guid: ..., type: 2}`
-and other short flow mappings come back as block mappings, and `00000000000000000000000000000000`
-as `0`. Unity's importer reads a block mapping as well as a flow one, so an edited asset still
-loads, but the text no longer looks exactly like Unity's (the acceptance run edited documents
-that hold no references, so this spelling difference was not exercised in Unity). `stripped` documents are placeholder objects of a
-prefab instance: they are kept, written back unchanged, and expose class/file id but no
-fields. An unknown class id keeps its document, its fields, and its class name as
-`"<name>"` when the list knows it (otherwise the id alone) — nothing is dropped.
+テキストで表現できないものは**推測せず報告する**（`TextAsset::losses()`、ドキュメントごとの `Loss`、`unity yaml parse --json`）: `1` は `bool` か `int`、`1.0` は `f32` か `f64`、全ゼロの文字列はバイトブロブか文字列、`{fileID: 5}` は `PPtr` か素の構造体、`{x: 1, y: 2, z: 3}` は Vector3 か素の構造体、そして `m_TagString: Player` はテキストが定義していないタグを名指す（バンドルはインデックスを持ち、テキストは名前を持つ。組み込みタグについては `m_Tag = Manager::tag_index` が変換する）。綴りも同じ規則に従う: `{fileID: 1, guid: ..., type: 2}` や他の短いフローマッピングはブロックマッピングとして戻り、`00000000000000000000000000000000` は `0` として戻る。Unityのインポータはフローマッピングと同様にブロックマッピングも読むので、編集したアセットも読み込めるが、テキストはUnityのそれと完全に同じ見た目ではなくなる（受け入れテストでは参照を持たないドキュメントだけを編集したので、この綴りの差はUnity上では試していない）。`stripped` ドキュメントはprefabインスタンスのプレースホルダオブジェクトであり、保持されて変更なく書き戻され、class/file id を公開するがフィールドは持たない。未知のclass idは、そのドキュメントとフィールド、そしてリストがその名前を知っていれば `"<name>"` としてのクラス名を保持し（そうでなければidだけ）、何も捨てない。
 
-### Field commands (`unity get`, `unity paths`, `unity set`)
+### フィールド操作 (`unity get`, `unity paths`, `unity set`)
 
-Reading and changing one field of one document, for a script or an agent.
+1つのドキュメントの1つのフィールドを、スクリプトやエージェントから読み書きするためのものである。
 
-| command | what it does |
+| コマンド | 内容 |
 |---|---|
-| `unity get <file> --field P [--path-id N] [--class C] [--json]` | one field, its value and its kind; exits 1 when the path does not exist, naming the nearest existing sibling |
-| `unity paths <file> [--path-id N] [--class C] [--max-depth D] [--json]` | every field path of a document (that document only with `--path-id`, every document otherwise), leaves and containers, arrays as `name[i]` |
-| `unity set <file> --field P --value V [--kind auto\|int\|float\|string\|bool] (--out F \| --in-place) [--force] [--json]` | replaces one field and writes the file back |
+| `unity get <file> --field P [--path-id N] [--class C] [--json]` | フィールド1つと、その値・kind。パスが存在しなければ終了コード1で終わり、最も近い既存の兄弟を名指す |
+| `unity paths <file> [--path-id N] [--class C] [--max-depth D] [--json]` | ドキュメントの全フィールドパス（`--path-id` を付けたときはそのドキュメントのみ、付けなければ全ドキュメント）、リーフとコンテナ、配列は `name[i]` 形式 |
+| `unity set <file> --field P --value V [--kind auto\|int\|float\|string\|bool] (--out F \| --in-place) [--force] [--json]` | フィールドを1つ置き換えてファイルを書き戻す |
 
-`--path-id` is optional when the file holds exactly one document that matches, or when only one
-of the matching documents has the field; otherwise the error lists the candidates. `--class` takes
-an id or a name. The three commands need a text
-asset (a bundle is refused: `is a UnityFS bundle: it has no text documents, fields or field
-paths (a bundle cannot answer this); pass the .prefab/.asset/.unity text asset instead`).
+`--path-id` は、ファイル内に一致するドキュメントがちょうど1つある場合、または一致するドキュメントのうちフィールドを持つものが1つだけの場合に省略できる。それ以外ではエラーが候補を列挙する。`--class` はidか名前を受け付ける。3つのコマンドはテキストアセットを必要とする（バンドルは拒否する: `is a UnityFS bundle: it has no text documents, fields or field paths (a bundle cannot answer this); pass the .prefab/.asset/.unity text asset instead`）。
 
-**Path grammar**: field names separated by `/` (or `.`), array elements as `[i]` or `.i`.
-`m_Name`, `m_SavedProperties/m_TexEnvs[0]/first`, `m_Children.2`, `m_Floats`,
-`m_CorrespondingSourceObject/m_FileID`. No leading or trailing separator, no empty segment.
+**パスの文法**: フィールド名は `/`（または `.`）で区切り、配列要素は `[i]` または `.i` で書く。`m_Name`、`m_SavedProperties/m_TexEnvs[0]/first`、`m_Children.2`、`m_Floats`、`m_CorrespondingSourceObject/m_FileID`。先頭・末尾の区切りは不可、空のセグメントも不可。
 
-**References** are values, not structs: `--value '{fileID: 2100000, guid: <32 hex>, type: 2}'`,
-`--value '{fileID: 2100000}'` (any member order, or the members one per line — still written as
-Unity's single-line flow map, `fileID` first). `get` returns them as `kind: "ref"` with
-`{"fileID","guid","type"}`. A guid must be 32 hex digits and a type an integer, or the command
-refuses and writes nothing.
+**参照**は構造体ではなく値である: `--value '{fileID: 2100000, guid: <32 hex>, type: 2}'`、`--value '{fileID: 2100000}'`（メンバの順序は任意、1行に1メンバでもよい — それでもUnityの1行フローマップとして、`fileID` を先頭にして書き出される）。`get` はこれらを `kind: "ref"` と `{"fileID","guid","type"}` で返す。guidは32桁の16進数、typeは整数でなければならず、そうでなければコマンドは拒否して何も書かない。
 
-Editing keeps Unity's own spelling: flow maps and sequences stay flow (`{x: 1, y: 2}`,
-`{fileID: …, guid: …, type: 2}`, `[]`), plain scalars stay plain, quoted ones keep their quotes, and
-ids keep their digits (`00000000000000000000000000000000` does not become `0`). Only the edited
-lines change — the other chunks of the file are written back verbatim. What the text dialect
-really cannot say is reported, not hidden: a set string that must be quoted, a `-0` set as `0`,
-and a wide flow item Unity left unwrapped while the writer wraps past column 80.
+編集はUnity自身の綴りを保つ: フローマップとシーケンスはフローのまま（`{x: 1, y: 2}`、`{fileID: …, guid: …, type: 2}`、`[]`）、素のスカラーは素のまま、クォートされたものはクォートを保ち、idは桁を保つ（`00000000000000000000000000000000` は `0` にならない）。変わるのは編集した行だけであり、ファイルの他のチャンクはそのまま書き戻される。テキスト方言が本当に表現できないものは隠さず報告する: クォートが必要になった設定済みの文字列、`0` として設定された `-0`、そしてUnityが折り返さずに残した幅の広いフロー項目に対してライタがカラム80を超えて折り返すこと。
 
-**`--json` shapes**:
+**`--json` の形**:
 
 ```
 get   {"pathId","class","field","kind","value"}
@@ -648,53 +445,30 @@ paths {"documents":[{"pathId","class","paths":[...]}]}
 set   {"pathId","class","field","old","new","changed":bool,"bytes":N,"documentsChanged":N}
 ```
 
-`kind` is `bool`, `int`, `uint`, `float`, `string`, `bytes`, `ref`, `object`, `array` or
-`empty`. The text form of `get` is `GameObject &564584836897337511 m_Name = "empty_a" (string)`;
-text `paths` labels each block with `# <class> &<pathId>` when more than one document is listed.
+`kind` は `bool`、`int`、`uint`、`float`、`string`、`bytes`、`ref`、`object`、`array`、`empty` のいずれかである。`get` のテキスト形式は `GameObject &564584836897337511 m_Name = "empty_a" (string)` になる。テキストの `paths` は、列挙されたドキュメントが複数あるとき、各ブロックを `# <class> &<pathId>` で見出し付けする。
 
-**`set` rules**
+**`set` の規則**
 
-- Exactly one of `--out` (a new file; an existing one needs `--force`) and `--in-place` (refused
-  when the file is not writable). Nothing is written when the value or the path is refused.
-- The edit goes into the document's parsed nodes, so the document is re-emitted with Unity's
-  own spelling and the edited line is the only line that changes. Every other document of the
-  file is echoed from the chunk it came from, so it cannot change at all.
-  `crates/unity-cli/tests/cli.rs` asserts this by chunk: editing one `m_Name` of
-  `2022/fixture_prefab.prefab` moves exactly one line of exactly one document.
-- `--kind auto` (the default) keeps the kind the field already has; an explicit `--kind`
-  converts. A struct or array is replaced as a whole from a flow literal
-  (`--field m_Materials --value '[]'`, `m_Materials --value '[{fileID: 2100000, guid: ..., type: 2}]'`).
-- `set` reports `changed: false` and `documentsChanged: 0` when the value was already there.
+- `--out`（新規ファイル。既存ファイルには `--force` が必要）と `--in-place`（ファイルが書き込み可能でなければ拒否する）は、どちらか一方だけを指定する。値またはパスが拒否されたときは何も書かない。
+- 編集はドキュメントのパース済みノードに入るので、ドキュメントはUnity自身の綴りで再出力され、変わる行は編集した行だけになる。ファイル内の他のドキュメントは由来するチャンクからそのまま出力されるため、一切変わりようがない。`crates/unity-cli/tests/cli.rs` はこれをチャンク単位で検証している: `2022/fixture_prefab.prefab` の `m_Name` を1つ編集すると、ちょうど1つのドキュメントのちょうど1行だけが動く。
+- `--kind auto`（既定）はフィールドが既に持つkindを維持し、明示的な `--kind` は変換する。構造体や配列はフローリテラルから丸ごと置き換える（`--field m_Materials --value '[]'`、`m_Materials --value '[{fileID: 2100000, guid: ..., type: 2}]'`）。
+- 値が既にそうなっていた場合、`set` は `changed: false` と `documentsChanged: 0` を報告する。
 
-**What cannot be set** (loud error, no silent kind change)
+**設定できないもの**（大きなエラーになり、kindは暗黙に変わらない）
 
-| case | error |
+| ケース | エラー |
 |---|---|
-| a reference struct as a whole | `it is the reference struct '{fileID: 0}'; the text spells a reference as '{fileID: ...}' or '{fileID, guid, type}', which the field tree reads as 'm_FileID'/'m_PathID', so a reference is read-only for 'set'` |
-| a member of a reference struct | `the text spells the enclosing reference as '{fileID: 0}' while the field tree names its members 'm_FileID'/'m_PathID'` |
-| a byte blob | `it is a byte blob, which the text dialect only spells as a hexadecimal string` |
-| `--kind int` with `true`/`false` | `the text dialect spells booleans 0 and 1, so a bool field is an int field here; pass 1 or 0` |
-| `--kind float` with an integral spelling (`3`) | `the text dialect would read it back as an int; write '3.0'` |
-| `--kind` nothing else (`vector`) | `unknown --kind "vector": use auto, int, float, string or bool` |
+| 参照構造体を丸ごと | `it is the reference struct '{fileID: 0}'; the text spells a reference as '{fileID: ...}' or '{fileID, guid, type}', which the field tree reads as 'm_FileID'/'m_PathID', so a reference is read-only for 'set'` |
+| 参照構造体のメンバ | `the text spells the enclosing reference as '{fileID: 0}' while the field tree names its members 'm_FileID'/'m_PathID'` |
+| バイトブロブ | `it is a byte blob, which the text dialect only spells as a hexadecimal string` |
+| `true`/`false` を伴う `--kind int` | `the text dialect spells booleans 0 and 1, so a bool field is an int field here; pass 1 or 0` |
+| 整数の綴り（`3`）を伴う `--kind float` | `the text dialect would read it back as an int; write '3.0'` |
+| それ以外の `--kind`（`vector`） | `unknown --kind "vector": use auto, int, float, string or bool` |
 
-Text scene acceptance (Unity 2022.3.22f1, batchmode, scratch `Assets/unity-rs-check/` in
-`urs-v2022`, deleted again afterwards): a crate-written `.prefab` (6 objects, 4 bones, a
-SkinnedMeshRenderer reading `grid_mesh_skinned`) and a crate-written `.unity` scene (3 roots,
-10 objects, 2 MeshRenderers, 1 light) import with **0 errors and 0 warnings**, load with every
-field value intact (world positions `1,2,3` / `1.5,2,3` / `1.5,2.25,3`, skybox
-`Default-Skybox`), and Unity's own rewrite of the imported scene is **byte-identical** to the
-file the crate wrote. The prefab's rewrite differs in exactly two lines — Unity renames the
-root GameObject to the asset file name (`m_Name: fixture_prefab` -> `crate_prefab`), which it
-does for the editor's own prefab too.
+テキストシーンの受け入れテスト（Unity 2022.3.22f1、batchmode、`urs-v2022` 内のscratch `Assets/unity-rs-check/`、その後削除済み）: crateが書き出した `.prefab`（6オブジェクト、4ボーン、`grid_mesh_skinned` を読むSkinnedMeshRenderer）と、crateが書き出した `.unity` シーン（3ルート、10オブジェクト、MeshRenderer 2つ、ライト1つ）は**エラー0件・警告0件**でインポートされ、すべてのフィールド値が無傷で読み込まれ（ワールド座標 `1,2,3` / `1.5,2,3` / `1.5,2.25,3`、スカイボックス `Default-Skybox`）、インポートされたシーンをUnity自身が書き直した結果はcrateが書いたファイルと**バイト単位で同一**になる。prefabの書き直しはちょうど2行だけ異なる — UnityはルートGameObjectをアセットのファイル名に改名する（`m_Name: fixture_prefab` -> `crate_prefab`）が、これはエディタ自身のprefabでも同じことをする。
 
-Fixture origin: `crates/unity-asset/tests/data/{2019,2022}/` are Unity-written assets from
-`/Volumes/D/work/unity-version-diff/<version>/Assets/fixtures/` (read-only) — `fixture_prefab.prefab`,
-`fixture_material.mat`, `fixture_animator.controller`, `fixture_avatar_mask.mask`,
-`fixture_rotation.anim`, `fixture_properties.asset`. Each is asserted byte-identical after a
-text -> `TextAsset` -> text round trip, and their field values are asserted against the
-tables in the test file.
-
-## Diffing two assets (`unity diff`)
+フィクスチャの出自: `crates/unity-asset/tests/data/{2019,2022}/` は `/Volumes/D/work/unity-version-diff/<version>/Assets/fixtures/` から取ったUnityが書いたアセット（読み取り専用）で、`fixture_prefab.prefab`、`fixture_material.mat`、`fixture_animator.controller`、`fixture_avatar_mask.mask`、`fixture_rotation.anim`、`fixture_properties.asset` が入っている。それぞれが text -> `TextAsset` -> text のラウンドトリップ後にバイト単位で同一であることが検証され、フィールド値はテストファイル内のテーブルと突き合わせて検証される。
+## 2つのアセットの差分（`unity diff`）
 
 ```sh
 unity diff a.prefab b.prefab
@@ -702,31 +476,13 @@ unity diff old.bundle new.bundle --json --max-items 20
 unity diff a.mat b.mat --only-changed --class Material
 ```
 
-* **Pairing.** Documents pair by `(path id, class)` — the `&<id>` marker of a text asset, the
-  object-table entry of a bundle. A document only one side has is reported as added or removed
-  whole. A key that occurs twice (two SerializedFiles of one bundle) pairs in the order found,
-  and the surplus is added/removed.
-* **Value-level, not text-level.** Both sides are read as `Val` and compared by meaning, so two
-  spellings of one value are equal: `{fileID: 1}` and `{m_FileID: 0, m_PathID: 1}`, `0`, `0.0`
-  and `-0`, `1` and `1.0`, `1` and `true` (the text form cannot say which of the two a field is).
-  Field order is not a value; an array compares by index. A reference into another file (one that
-  names a `guid`) is not a local `PPtr`, so it compares as the members it is spelled with.
-* **Field paths** are the ones `unity paths` prints
-  (`m_SavedProperties/m_TexEnvs[5]/_MainTex/m_Texture`). A path only one side has is reported
-  whole, at its topmost field, not leaf by leaf.
-* **Bundles** compare the same way, object by object, through `unity-io`'s bundle reader and the
-  type trees the file carries. A bundle and a text asset are refused: their document sets share
-  no vocabulary (type tree values vs. inferred text values), so nothing would pair.
-* **Exit code**: 0 equal, 1 different, and the usual 2/3/4/5 for usage, input, I/O and
-  internal failures — `diff`'s convention, so `unity diff a b && ...` works.
-* Text output is one short header per document (`SkinnedMeshRenderer &8962456486344264816`, in
-  the order the documents pair) plus one indented line per change; no colour, no pager.
-  `--max-items N` truncates every list to N entries, keeps `summary` counting everything, sets
-  `"truncated": true` and says `... 9 more document(s) (--max-items 2)` in text mode; without
-  it nothing is truncated.
-* `--path-id`, `--class` select the documents on both sides (same syntax as the other commands);
-  `--only-added`, `--only-removed`, `--only-changed` keep one kind of difference, and then only
-  the documents that still have one are printed.
+* **対応づけ。** ドキュメントは `(path id, class)` で対応づける — テキストアセットでは `&<id>` マーカー、バンドルではオブジェクトテーブルのエントリがそれにあたる。片方にしかないドキュメントは、丸ごと追加または削除として報告する。同じキーが2回現れた場合（1つのバンドルの2つの SerializedFile）は、見つかった順に対応づけ、余った分を追加／削除とする。
+* **値レベルであり、テキストレベルではない。** 両側を `Val` として読み、意味で比較するので、同じ値の2つの綴りは等しい: `{fileID: 1}` と `{m_FileID: 0, m_PathID: 1}`、`0` と `0.0` と `-0`、`1` と `1.0`、`1` と `true`（テキスト形式ではフィールドがそのどちらなのか言えない）。フィールドの順序は値ではない。配列はインデックスで比較する。別のファイルへの参照（`guid` を持つもの）はローカルの `PPtr` ではないので、その綴りが持つメンバーとして比較する。
+* **フィールドパス** は `unity paths` が出力するもの（`m_SavedProperties/m_TexEnvs[5]/_MainTex/m_Texture`）を使う。片方にしかないパスは、葉ごとではなく、最も上位のフィールドで丸ごと報告する。
+* **バンドル** も同じように、`unity-io` のバンドルリーダーとファイルが持つ型ツリーを通してオブジェクトごとに比較する。バンドルとテキストアセットは拒否する: 両者のドキュメント集合は語彙を共有しない（型ツリーの値と推論されたテキストの値）ため、何も対応づかないからだ。
+* **終了コード**: 0 は等しい、1 は異なる、そして使用方法・入力・I/O・内部の失敗に対して通常の 2/3/4/5 — `diff` の慣習に従うので、`unity diff a b && ...` が機能する。
+* テキスト出力は、ドキュメントごとに短いヘッダー1行（`SkinnedMeshRenderer &8962456486344264816`、ドキュメントが対応づく順）と、変更ごとにインデントした1行である。色もページャーもない。`--max-items N` はすべてのリストを N エントリに切り詰め、`summary` はすべてを数えたままにし、`"truncated": true` を設定し、テキストモードでは `... 9 more document(s) (--max-items 2)` と表示する。指定しなければ何も切り詰めない。
+* `--path-id`、`--class` は両側のドキュメントを選択する（構文は他のコマンドと同じ）。`--only-added`、`--only-removed`、`--only-changed` は1種類の差分だけを残し、そのうえでまだ差分が残っているドキュメントだけを出力する。
 
 ```json
 {"added":[{"pathId":1,"class":"GameObject"}],"removed":[],
@@ -738,14 +494,10 @@ unity diff a.mat b.mat --only-changed --class Material
    "fieldsChanged":1,"fieldsAdded":1,"fieldsRemoved":1,"truncated":false}}
 ```
 
-The lists hold at most `--max-items` entries each (`added`/`removed` are the documents that only
-one side has, `documents` the paired ones).
+各リストは最大 `--max-items` エントリまで保持する（`added`/`removed` は片方にしかないドキュメント、`documents` は対応づいたドキュメント）。
+### 実例: 2 つの `fixture_prefab.prefab` フィクスチャ
 
-### Worked example: the two `fixture_prefab.prefab` fixtures
-
-`tests/data/2019/fixture_prefab.prefab` and `tests/data/2022/fixture_prefab.prefab` hold the
-same prefab (6 GameObjects, 6 Transforms, MeshFilter, MeshRenderer, SkinnedMeshRenderer, 4
-bones), written by each editor. Comparing them directly:
+`tests/data/2019/fixture_prefab.prefab` と `tests/data/2022/fixture_prefab.prefab` は同じ prefab（6 GameObject、6 Transform、MeshFilter、MeshRenderer、SkinnedMeshRenderer、4 bones）をそれぞれのエディタが書き出したものだ。これらを直接比較すると次のようになる:
 
 ```sh
 unity diff crates/unity-asset/tests/data/2019/fixture_prefab.prefab \
@@ -762,14 +514,9 @@ unity diff crates/unity-asset/tests/data/2019/fixture_prefab.prefab \
 ...
 ```
 
-15 documents removed, 15 added, none paired; exit code 1.
+ドキュメントは 15 個削除、15 個追加で、1 組も対応付けられず、終了コード 1。
 
-**Every path id is new** (hundreds of digits apart) and the material/mesh guids the two files
-reference differ as well, so nothing pairs and all 15 documents are reported removed and 15
-added (exit code 1). That is the truthful answer at path-id granularity: Unity keeps an
-object's path id while editing inside one project, but the two fixtures were written by two
-editors in two projects, so the two files share no document identity. The diff says "different
-files", not "what changed" — for what changed, align the ids:
+**すべての path id が新しい**（数百桁離れている）うえ、2 つのファイルが参照するマテリアルやメッシュの guid も異なるので、1 つも対応付かず 15 個のドキュメントすべてが削除として、そして 15 個が追加として報告される（終了コード 1）。これは path id 粒度で見た正直な答えだ。Unity は 1 つのプロジェクト内で編集している限りオブジェクトの path id を保つが、2 つのフィクスチャは 2 つのプロジェクトで 2 つのエディタが書き出したものなので、2 つのファイルはドキュメントの同一性を 1 つも共有していない。この diff が言うのは「別のファイルだ」ということであって、「何が変わったか」ではない。何が変わったかを知るには id を揃える:
 
 ```sh
 cp 2019/fixture_prefab.prefab /tmp/a.prefab      # then rewrite each &<id> in /tmp/a.prefab to the
@@ -794,28 +541,19 @@ SkinnedMeshRenderer &8962456486344264816
   + m_RayTraceProcedural: 0
 ```
 
-`Transform` gains `serializedVersion: 2` and `m_ConstrainProportionsScale: 0` and loses
-`m_RootOrder`, for all 6 transforms; every renderer gains `m_StaticShadowCaster: 0` and
-`m_RayTraceProcedural: 0`, the MeshRenderer gains `m_AdditionalVertexStreams: {fileID: 0}`, and
-the SkinnedMeshRenderer's `m_RayTracingMode` moves `0 -> 3`. The `guid` lines are not a version
-difference: the two projects hold different materials and mesh assets.
+`Transform` は 6 個すべてで `serializedVersion: 2` と `m_ConstrainProportionsScale: 0` を得て `m_RootOrder` を失い、レンダラはどれも `m_StaticShadowCaster: 0` と `m_RayTraceProcedural: 0` を得て、MeshRenderer は `m_AdditionalVertexStreams: {fileID: 0}` を得て、SkinnedMeshRenderer の `m_RayTracingMode` は `0 -> 3` に移る。`guid` の行はバージョン差ではない。2 つのプロジェクトが異なるマテリアルとメッシュのアセットを持っているだけだ。
 
-What the retarget crate claims and what this diff shows, field for field (its rules are written
-for bundles, so it converts nothing here; the `yaml_only` list exists only to record what the
-editors' text says):
+retarget crate が主張する内容と、この diff が示す内容をフィールドごとに対比する（その規則はバンドル向けに書かれているので、ここでは何も変換しない。`yaml_only` のリストはエディタのテキストが何と言っているかを記録するためだけに存在する）:
 
-| `crates/unity-retarget/src/rules/` | claim | `unity diff` on the aligned pair |
+| `crates/unity-retarget/src/rules/` | 主張 | 揃えたペアへの `unity diff` |
 |---|---|---|
-| `yaml_only.rs` `Transform` | `m_RootOrder` removed, `m_ConstrainProportionsScale` added, `serializedVersion 2` | `+ serializedVersion: 2`, `+ m_ConstrainProportionsScale: 0`, `- m_RootOrder: N`, on all 6 transforms |
-| `renderer.rs` 23, 137 | `m_StaticShadowCaster` and `m_RayTraceProcedural` added | `+ m_StaticShadowCaster: 0`, `+ m_RayTraceProcedural: 0` |
-| `renderer.rs` 23/137 | `m_RayTracingMode` 0 (2019) vs 3 (2022), marked `unverified` | `m_RayTracingMode: 0 -> 3` (the only pair of these two fixtures so marked) |
-| `yaml_only.rs` `MeshRenderer` | `m_AdditionalVertexStreams` in YAML, `m_EnlightenVertexStream` in the binary tree | `+ m_AdditionalVertexStreams: {"fileID":0}` |
-| `yaml_only.rs` `Material` | `m_Parent`, `m_LockedProperties`, `m_ModifiedSerializedProperties` added | `+` all three, plus `m_ValidKeywords`/`m_InvalidKeywords` for the dropped `m_ShaderKeywords` |
+| `yaml_only.rs` `Transform` | `m_RootOrder` が消え、`m_ConstrainProportionsScale` が増え、`serializedVersion 2` | `+ serializedVersion: 2`、`+ m_ConstrainProportionsScale: 0`、`- m_RootOrder: N` を 6 個すべての transform で |
+| `renderer.rs` 23, 137 | `m_StaticShadowCaster` と `m_RayTraceProcedural` が増える | `+ m_StaticShadowCaster: 0`、`+ m_RayTraceProcedural: 0` |
+| `renderer.rs` 23/137 | `m_RayTracingMode` は 0（2019）対 3（2022）、`unverified` と印付け | `m_RayTracingMode: 0 -> 3`（この 2 つのフィクスチャでその印が付いた唯一の組） |
+| `yaml_only.rs` `MeshRenderer` | `m_AdditionalVertexStreams` は YAML に、`m_EnlightenVertexStream` はバイナリツリーに | `+ m_AdditionalVertexStreams: {"fileID":0}` |
+| `yaml_only.rs` `Material` | `m_Parent`、`m_LockedProperties`、`m_ModifiedSerializedProperties` が増える | 3 つとも `+`、さらに捨てられた `m_ShaderKeywords` に対して `m_ValidKeywords`/`m_InvalidKeywords` |
 
-The fixtures that do keep their path ids (`Material &2100000`, `Texture2D &2800000`,
-`RenderTexture &8400000`, `AnimatorController &9100000`) diff at field level with no help —
-the Material pair below shows the `m_ShaderKeywords` -> `m_ValidKeywords`/`m_InvalidKeywords`
-and `m_Parent` changes the rules describe. One real run, 2019 vs 2022 `mat_standard.mat`:
+path id を保つフィクスチャ（`Material &2100000`、`Texture2D &2800000`、`RenderTexture &8400000`、`AnimatorController &9100000`）は助けなしでフィールドレベルの diff が出る。下の Material のペアは、規則が述べている `m_ShaderKeywords` -> `m_ValidKeywords`/`m_InvalidKeywords` と `m_Parent` の変化を示している。実際の 1 回の実行、2019 対 2022 の `mat_standard.mat`:
 
 ```sh
 $ unity diff crates/unity-asset/tests/data/2019/mat_standard.mat \
@@ -836,7 +574,7 @@ Material &2100000
 exit=1
 ```
 
-and with `--json` (reformatted from one line, `summary` unchanged):
+さらに `--json` 付きだと（1 行から整形し直したもの、`summary` は変えていない）:
 
 ```json
 {"added":[],"removed":[],
@@ -857,204 +595,107 @@ and with `--json` (reformatted from one line, `summary` unchanged):
    "fieldsChanged":2,"fieldsAdded":7,"fieldsRemoved":1,"truncated":false}}
 ```
 
-Two bundles compare the same way, by the objects of every SerializedFile (`Shader &…`, then its
-field paths); `unity diff a.unity3d b.unity3d` exits 0 when the objects are equal. A bundle
-against a text asset is refused with exit code 3 and a message saying which two kinds were
-given.
+2 つのバンドルも同じように、各 SerializedFile のオブジェクト（`Shader &…`、続いてそのフィールドパス）で比較する。オブジェクトが等しければ `unity diff a.unity3d b.unity3d` は 0 で終わる。バンドルとテキストアセットの比較は拒否され、終了コード 3 と、どんな 2 種類が渡されたかを述べるメッセージが返る。
 
-## Model API (`unity-model`)
+## モデル API（`unity-model`）
 
 ```rust
 let bundle = unity_io::Bundle::open("avatar.vrca")?;
 let resolver = unity_model::Resolver::new(&bundle);
-let scene = unity_model::scene::Scene::build(&resolver)?;       // hierarchy, local + world matrices
+let scene = unity_model::scene::Scene::build(&resolver)?;       // 階層、ローカル行列 + ワールド行列
 for n in &scene.nodes { /* n.path, n.depth, n.world_position, n.components */ }
 let skinned = scene.renderer(&resolver, node)?;                  // Option<Renderer>
 let mesh: Mesh = resolver.typed(file_index, skinned.mesh.unwrap())?;
-let positions = mesh.positions()?;                               // channel decoding via m_VertexData
-let png = unity_model::export::texture::texture_png(&resolver, &tex)?;   // incl. .resS + Crunch
-let json = unity_model::export::mesh::mesh_json(&mesh)?;         // neutral JSON
+let positions = mesh.positions()?;                               // m_VertexData を介したチャネル復号
+let png = unity_model::export::texture::texture_png(&resolver, &tex)?;   // .resS + Crunch を含む
+let json = unity_model::export::mesh::mesh_json(&mesh)?;         // 中立な JSON
 ```
 
-Every class implements `Model::{from_val, to_val}`; fields not modelled are kept in a
-`Residual`, so `to_val(from_val(v))` reproduces `v` exactly (checked on every object of the
-samples for GameObject, Transform, Mesh, Texture2D, Material, Shader, AnimationClip, Avatar,
-MeshRenderer/SkinnedMeshRenderer, MeshFilter, Animator, AnimatorController, MonoBehaviour).
-Matrices are column-major; OBJ export negates x and flips winding (Unity is left-handed).
+どのクラスも `Model::{from_val, to_val}` を実装し、モデル化していないフィールドは `Residual` に保持するので、`to_val(from_val(v))` は `v` を正確に再現する（GameObject、Transform、Mesh、Texture2D、Material、Shader、AnimationClip、Avatar、MeshRenderer/SkinnedMeshRenderer、MeshFilter、Animator、AnimatorController、MonoBehaviour についてサンプルの全オブジェクトで確認済み）。行列は列優先で、OBJ への書き出しは x を反転し巻き方向を反転する（Unity は左手系）。
 
-New commands (all take `--json`; `--out` ones also write `manifest.json`):
+新しいコマンド（いずれも `--json` を取る。`--out` を取るものは `manifest.json` も書き出す）:
 
-| command | what it does |
+| コマンド | 何をするか |
 |---|---|
-| `unity scene <input> [--json]` | hierarchy root -> children with local TRS, world position, component classes, depth histogram (`.unity` scene, `.prefab`, or a bundle) |
-| `unity textures <bundle> --out DIR [--json]` | one PNG per Texture2D (`.resS`-streamed and Crunch included), manifest with dims/format/source nodes |
-| `unity meshes <bundle> --out DIR [--obj] [--json]` | per-mesh neutral JSON (+ `.obj`/`.mtl`), channel report, nodes using the mesh |
-| `unity materials <input> [--json]` | shader name, typed properties, texture slots with resolved PNG names, users (text: properties and `PPtr` ids, names stay `null`) |
-| `unity anims <input> [--json]` | clips: bindings (path hash resolved against the scene, class), streamed/dense/constant curve stores |
+| `unity scene <input> [--json]` | 階層: ルート -> 子、ローカル TRS、ワールド位置、コンポーネントのクラス、深さヒストグラム（`.unity` シーン、`.prefab`、またはバンドル） |
+| `unity textures <bundle> --out DIR [--json]` | Texture2D ごとに 1 枚の PNG（`.resS` ストリームと Crunch を含む）、寸法/フォーマット/元ノードを持つ manifest |
+| `unity meshes <bundle> --out DIR [--obj] [--json]` | メッシュごとの中立 JSON（+ `.obj`/`.mtl`）、チャネルレポート、そのメッシュを使うノード |
+| `unity materials <input> [--json]` | シェーダ名、型付きプロパティ、解決済み PNG 名を持つテクスチャスロット、使用者（テキストではプロパティと `PPtr` の id、名前は `null` のまま） |
+| `unity anims <input> [--json]` | クリップ: バインディング（パスハッシュをシーンに対して解決、クラス）、ストリーム/密/定数のカーブストア |
+## `.unitypackage` エクスポート（`/Volumes/D/work/vrchat-rs` へ移動）
 
-## `.unitypackage` export (moved to `/Volumes/D/work/vrchat-rs`)
+`.unitypackage` エクスポート（`vrchat package`、`vrchat package-read`、`vrchat package-unpack`）とアバター rig 解決（`vrchat avatar`、`unity-rig`）は、いまや別リポジトリ `/Volumes/D/work/vrchat-rs` にあり、そこがこれらの crate を path 依存している。`unity-io` とそのパーサ群はここに残る。以下の節はそのパイプラインを説明するもので、そのリファレンスとして残してある。
 
-The `.unitypackage` export (`vrchat package`, `vrchat package-read`, `vrchat package-unpack`)
-and the avatar rig resolution (`vrchat avatar`, `unity-rig`) now live in the separate repository
-`/Volumes/D/work/vrchat-rs`, which depends on these crates by path. `unity-io` and its parsers
-stay here. The sections below describe that pipeline and are kept as the reference for it.
+段階のスコープ: コンテナを構築し参照を結線する。成果物を実 Unity で開くのは後の段階であり、ここでは何も Unity で検証していない。
 
-Stage scope: build the container and wire references. Opening the result in a real Unity is a
-later stage; nothing here was validated by Unity.
+**コンテナ。** ustar アーカイブの gzip: GUID ごとにディレクトリエントリ `<guid>/`（末尾スラッシュ、モード 0755）とファイル `<guid>/asset`、`<guid>/asset.meta`、`<guid>/pathname`（末尾改行なし）、任意で `<guid>/preview.png`。フォルダは `asset` を持たない。名前は `./` を含まず、uid/gid 0、mtime は単一の固定値（`DEFAULT_MTIME` = 2024-01-01T00:00:00Z）、標準のチェックサム、エントリは GUID 順にソート。gzip ストリームは `flate2`（純 Rust バックエンド）から固定設定で生成する。
 
-**Container.** gzip of a ustar archive: for every GUID a directory entry `<guid>/` (trailing
-slash, mode 0755) and the files `<guid>/asset`, `<guid>/asset.meta`, `<guid>/pathname`
-(no trailing newline), optional `<guid>/preview.png`; folders have no `asset`. Names carry no
-`./`, uid/gid 0, one fixed mtime (`DEFAULT_MTIME` = 2024-01-01T00:00:00Z), standard checksums,
-entries sorted by GUID. The gzip stream comes from `flate2` (pure-Rust backend) with fixed
-settings.
+**メタ。** `fileFormatVersion: 2`、`guid`、続いて実パッケージのキー順で importer ブロック: `PrefabImporter`（.prefab）、`TextureImporter`（.png: Texture2D からの `sRGBTexture`、`alphaIsTransparency: 1`、`textureFormat: 1`、`textureCompression: 0`）、`mainObjectFileID` 付きの `NativeFormatImporter`（.asset .mat .anim .controller .mask）、`MonoImporter`（.cs）、`DefaultImporter`（フォルダ、`folderAsset: yes`）。いずれも `userData: `、`assetBundleName: `、`assetBundleVariant: ` で終わる。
 
-**Metas.** `fileFormatVersion: 2`, `guid`, then the importer block in the key order of the real
-package: `PrefabImporter` (.prefab), `TextureImporter` (.png: `sRGBTexture` from the Texture2D,
-`alphaIsTransparency: 1`, `textureFormat: 1`, `textureCompression: 0`), `NativeFormatImporter`
-with `mainObjectFileID` (.asset .mat .anim .controller .mask), `MonoImporter` (.cs),
-`DefaultImporter` (folders, `folderAsset: yes`); each ends with `userData: `,
-`assetBundleName: `, `assetBundleVariant: `.
+**アセット集合**（`vrchat package` が書き出すもの）:
 
-**Asset set** (what `vrchat package` writes):
-
-| bundle objects | asset | main `fileID` |
+| バンドルのオブジェクト | アセット | 主な `fileID` |
 |---|---|---|
-| each root Transform with its GameObject, children, components | `.prefab`, one document per object, ids = the bundle path ids | the objects' own ids |
+| 各ルート Transform とその GameObject・子・コンポーネント | `.prefab`、オブジェクトごとに 1 ドキュメント、id = バンドルの path id | オブジェクト自身の id |
 | Material | `.mat` | 2100000 |
-| Texture2D (decodable, 2D) | `.png`, 8-bit RGBA through `unity-textures` | 2800000 |
+| Texture2D（デコード可能、2D） | `.png`、`unity-textures` 経由の 8-bit RGBA | 2800000 |
 | AnimationClip | `.anim` | 7400000 |
 | Mesh | `.asset` | 4300000 |
-| Avatar (9000000), AvatarMask (31900000), AnimatorController (9100000) | `.asset` / `.mask` / `.controller` | Unity's fixed id of the class |
-| MonoBehaviour outside a prefab (ScriptableObject, StateMachineBehaviour) | `.asset` | 11400000 |
-| `Assets/<bundle>` and `Assets/<bundle>/<Class>` | folder assets | - |
+| Avatar（9000000）、AvatarMask（31900000）、AnimatorController（9100000） | `.asset` / `.mask` / `.controller` | そのクラスについて Unity が固定で用いる id |
+| prefab 外の MonoBehaviour（ScriptableObject、StateMachineBehaviour） | `.asset` | 11400000 |
+| `Assets/<bundle>` と `Assets/<bundle>/<Class>` | フォルダアセット | - |
 
-**Pathnames.** `Assets/<bundle name>/<Class>/<name or path id>.<ext>`; `<bundle name>` is the
-file stem of the bundle. Illegal characters (`/ \ : * ? " < > |`, control characters) become
-`_`, blanks and dots are trimmed at both ends; an empty name uses the path id; a pathname that
-collides (case-insensitive) gets `_<path id>`. Prefabs live in `Assets/<bundle>/Prefab/`.
-Every pathname is in the manifest.
+**pathname。** `Assets/<bundle name>/<Class>/<name or path id>.<ext>`。`<bundle name>` はバンドルのファイルステム。不正文字（`/ \ : * ? " < > |`、制御文字）は `_` になり、空白とドットは両端で切り詰める。名前が空なら path id を使う。衝突する（大文字小文字を区別しない）pathname には `_<path id>` を付ける。prefab は `Assets/<bundle>/Prefab/` に置かれる。すべての pathname はマニフェストに含まれる。
 
-**GUIDs.** `sha256(bundle name 00 class 00 key 00)` reshaped as a v4 GUID (version and variant
-bits set); `key` is the main object's decimal path id (the root Transform for a prefab, the
-pathname for a folder). Same bundle name and content give the same GUIDs and, with the fixed
-mtime and gzip settings, a byte-identical archive.
+**GUID。** `sha256(bundle name 00 class 00 key 00)` を v4 GUID の形（version と variant のビットを設定）に整形したもの。`key` は主オブジェクトの 10 進 path id（prefab ではルート Transform、フォルダでは pathname）。同じバンドル名と同じ内容からは同じ GUID が得られ、固定 mtime と gzip 設定によりバイト単位で同一のアーカイブになる。
 
-**References.** Every `PPtr` is rewritten by `Linker`: null stays `{fileID: 0}`; a target inside
-the same asset becomes `{fileID: n}`; a target in another exported asset becomes
-`{fileID: <local id>, guid: <guid>, type: 2}` (`type: 3` for imported files: textures, shaders,
-scripts). Nothing is dropped silently: a pointer whose target is not exported is written as
-`{fileID: 0}` and counted in the manifest (`droppedReference` by class pair), a compiled shader
-without a `--shader-map` entry becomes `missingShader`, a MonoBehaviour whose script is not in
-`--script-map` becomes `unresolvedScript` (assembly, namespace, class), an unknown class is
-listed under `rejected` with its reason. Map files: `{"Hidden/lilToon": "<guid>"}` or
-`{"name": {"guid": "<guid>", "fileID": 4800000}}`; script keys are `Assembly:Namespace.Class`,
-`Namespace.Class` or `Class`.
+**参照。** すべての `PPtr` は `Linker` が書き換える: null は `{fileID: 0}` のまま、同一アセット内のターゲットは `{fileID: n}`、別のエクスポート済みアセット内のターゲットは `{fileID: <local id>, guid: <guid>, type: 2}`（インポート対象ファイル、つまりテクスチャ・シェーダ・スクリプトでは `type: 3`）。何も黙って捨てない: ターゲットがエクスポートされていないポインタは `{fileID: 0}` として書かれ、マニフェストで数えられる（クラスペアごとの `droppedReference`）。`--shader-map` のエントリを持たないコンパイル済みシェーダは `missingShader`、スクリプトが `--script-map` にない MonoBehaviour は `unresolvedScript`（アセンブリ、名前空間、クラス）、未知のクラスは理由付きで `rejected` の下に並ぶ。マップファイル: `{"Hidden/lilToon": "<guid>"}` または `{"name": {"guid": "<guid>", "fileID": 4800000}}`。スクリプトのキーは `Assembly:Namespace.Class`、`Namespace.Class`、`Class`。
 
-**Manifest** (`--json`): `bundleName`, `pathnameScheme`, `totals`, per-class counts
-(`total = inPrefab + asAsset + rejected`), `assets` (guid, pathname, class, bytes, objects),
-`references` (null / local / crossAsset / script / shader / dropped and the asset-to-asset
-edges), `rejected`, `unresolved` (`missingShader`, `unresolvedScript`, `droppedReference`),
-`archive` (path, bytes, entries).
+**マニフェスト**（`--json`）: `bundleName`、`pathnameScheme`、`totals`、クラス別の件数（`total = inPrefab + asAsset + rejected`）、`assets`（guid、pathname、class、bytes、objects）、`references`（null / local / crossAsset / script / shader / dropped とアセット間のエッジ）、`rejected`、`unresolved`（`missingShader`、`unresolvedScript`、`droppedReference`）、`archive`（path、bytes、entries）。
 
-**Results** (this machine): `sample_b` 3330 objects -> 2440 entries (20.3 MiB), 864 objects in
-2 prefabs, 2428 as assets, 38 rejected (20 MonoScript, 10 Shader, 7 AudioClip, 1 AssetBundle);
-`sample_a` 4919 objects -> 2321 entries (193.8 MiB), 2536 in 3 prefabs, 2308 as assets, 75 rejected.
+**結果**（このマシン）: `sample_b` は 3330 オブジェクト -> 2440 エントリ（20.3 MiB）、864 オブジェクトが 2 つの prefab に、2428 がアセットとして、38 rejected（20 MonoScript、10 Shader、7 AudioClip、1 AssetBundle）。`sample_a` は 4919 オブジェクト -> 2321 エントリ（193.8 MiB）、2536 が 3 つの prefab に、2308 がアセットとして、75 rejected。
 
-**Known fidelity gaps** (a Unity import still needs these; none is guessed):
+**既知の忠実性のギャップ**（Unity へのインポートには依然これらが要る。いずれも推測では埋めていない）:
 
-- *Scripts*: no script GUIDs exist. Every VRCSDK component (VRCAvatarDescriptor, PhysBone,
-  Contact, constraints, expression menus/parameters, animator-state behaviours) is written as a
-  MonoBehaviour with `m_Script: {fileID: 0}` and listed under `unresolvedScript`; supply the
-  project's `.cs` GUIDs with `--script-map` (the importing project needs the VRCSDK installed).
-- *Shaders*: compiled shaders cannot become `.shader` source; materials reference the shader
-  only through `--shader-map`, else `{fileID: 0}` + `missingShader` (the material then renders magenta).
-  lilToon / poiyomi / custom shaders must come from the project.
-- *Audio*: AudioClip is not converted; AudioSource and MonoBehaviour pointers to clips are
-  dropped (`droppedReference`).
-- *Animation*: AnimationClips (and AnimatorControllers) are written in the bundle's runtime form
-  (`m_Clip` streamed/dense/constant stores; the editor curve lists `m_FloatCurves`, ... are
-  empty); the manifest marks each such asset with a `note`. Unity may not play them, or may
-  rebuild them only after a re-import; converting the runtime curves back to editor curves is not done.
-- *Textures*: only the first mip, decoded to RGBA8 (lossy formats such as DXT/ASTC are decoded
-  and stored as lossless PNG; formats `unity-textures` cannot decode, non-2D textures
-  and Cubemap/RenderTexture are rejected with a reason);
-  the importer is a default 2D block with the sampler settings read back, so compression and
-  platform overrides are not reproduced.
-- *Meshes*: written as a native `.asset` YAML in the Unity 2022.3.22f1 editor layout (see
-  "Unity-2022 layout" below); compressed vertex data stays as in the bundle; no `.fbx`, and
-  no `ModelImporter` settings.
-- *Animator state machines*: state-machine behaviours are exported as standalone `.asset`
-  documents, not embedded in the controller's states; an AnimatorController asset keeps its
-  type-tree shape, which Unity may refuse to read until validated.
-- *Scene objects that are no prefab member* (RenderTexture, Cubemap, loose components) are
-  rejected; prefab-instance modifications, nested prefabs and `stripped` documents are not
-  generated (the bundle holds the flattened result).
-- *Previews*: no `preview.png` is written.
-- *Not validated in Unity*: class-specific fields that exist only in the editor
-  (`m_PrefabInstance`, `m_CorrespondingSourceObject`, layout version differences) are
-  written as zero/absent; the import has to be checked in a real Unity.
+- *スクリプト*: スクリプトの GUID は存在しない。すべての VRCSDK コンポーネント（VRCAvatarDescriptor、PhysBone、Contact、constraints、expression menus/parameters、animator-state behaviours）は `m_Script: {fileID: 0}` を持つ MonoBehaviour として書かれ、`unresolvedScript` に並ぶ。プロジェクトの `.cs` の GUID を `--script-map` で与えること（インポートする側のプロジェクトには VRCSDK のインストールが必要）。
+- *シェーダ*: コンパイル済みシェーダは `.shader` ソースにはできない。マテリアルは `--shader-map` を通してのみシェーダを参照し、それ以外では `{fileID: 0}` + `missingShader`（そのマテリアルはマゼンタで描画される）。lilToon / poiyomi / カスタムシェーダはプロジェクトから持ってくる必要がある。
+- *オーディオ*: AudioClip は変換しない。AudioSource とクリップを指す MonoBehaviour のポインタは落とされる（`droppedReference`）。
+- *アニメーション*: AnimationClip（および AnimatorController）はバンドルのランタイム形式で書かれる（`m_Clip` の streamed/dense/constant ストア、エディタ側のカーブリスト `m_FloatCurves`、… は空）。マニフェストはそうしたアセットのそれぞれを `note` で示す。Unity はそれらを再生できないか、再インポート後にのみ再構築するかもしれない。ランタイムカーブをエディタカーブへ戻す変換は行っていない。
+- *テクスチャ*: 最初のミップのみを RGBA8 にデコードする（DXT/ASTC のような不可逆形式はデコードして可逆 PNG として保存する。`unity-textures` がデコードできない形式、非 2D テクスチャ、Cubemap/RenderTexture は理由付きで rejected）。
+  importer はサンプラ設定を読み戻した既定の 2D ブロックなので、圧縮とプラットフォーム別オーバーライドは再現されない。
+- *メッシュ*: Unity 2022.3.22f1 エディタのレイアウトによるネイティブな `.asset` YAML として書かれる（後述の "Unity-2022 layout" を参照）。圧縮された頂点データはバンドル内のまま。`.fbx` はなく、`ModelImporter` の設定もない。
+- *Animator ステートマシン*: ステートマシン behaviour はスタンドアロンの `.asset` ドキュメントとしてエクスポートされ、コントローラのステートには埋め込まれない。AnimatorController アセットは型ツリーの形を保つが、Unity は検証されるまでそれを読むのを拒むかもしれない。
+- *prefab のメンバでないシーンオブジェクト*（RenderTexture、Cubemap、孤立したコンポーネント）は rejected になる。prefab インスタンスの変更、ネストした prefab、`stripped` ドキュメントは生成しない（バンドルは平坦化された結果を持つ）。
+- *プレビュー*: `preview.png` は書かない。
+- *Unity では未検証*: エディタにのみ存在するクラス固有のフィールド（`m_PrefabInstance`、`m_CorrespondingSourceObject`、レイアウトのバージョン差）はゼロ／不在として書かれる。インポートは実 Unity で確認する必要がある。
 
-## Unity-2022 layout (moved: `vrchat-rs/crates/unity-export/src/shape`)
+## Unity-2022 レイアウト（移動: `vrchat-rs/crates/unity-export/src/shape`）
 
-A first real import (Unity 2022.3.22f1, 0 errors) showed every `Mesh` with 0 vertices: the
-hex payload had been written *into* `m_DataSize`. Fixes, checked against Unity's own output
-(`vrchat-rs/crates/unity-export/tests/fixtures/refmesh.asset`, `refprefab.prefab`):
+最初の実インポート（Unity 2022.3.22f1、エラー 0）で、すべての `Mesh` が頂点数 0 であることが判明した: 16 進のペイロードが `m_DataSize` の*中へ*書かれていた。修正は Unity 自身の出力（`vrchat-rs/crates/unity-export/tests/fixtures/refmesh.asset`、`refprefab.prefab`）と突き合わせて確認した:
 
-- **`TypelessData`** is `Val::Typeless`. Unity writes `<key>: <byte count>` and, at the same
-  indentation, `_typelessdata: <hex>` (`m_DataSize`). An empty payload writes `<key>: 0`
-  alone, with no `_typelessdata` line (the reader maps that back to an empty `Typeless`).
-  Of the TypelessData fields in `sample_b` only two exist: `Mesh.m_VertexData.m_DataSize`
-  (YAML as above) and `Texture2D.image data` (exported as PNG, never YAML). `m_StreamData`
-  is a plain `{offset, size, path}` struct, not TypelessData. Shader blobs are not exported.
-- **Integer vectors** `vector<UInt16/UInt32>` (`m_BoneNameHashes`,
-  `m_VariableBoneCountWeights.m_Data`, `AvatarMask.m_Mask`, ...) are one hex string, empty
-  ones `key: `; `vector<UInt8>` (`m_IndexBuffer`) likewise. MonoBehaviour arrays stay lists.
-- **Re-layout**: `reshape` rebuilds Mesh (`serializedVersion: 11`, submesh entries with
-  `serializedVersion: 2`, `m_VertexData` `serializedVersion: 3`, `m_StreamData`
-  `serializedVersion: 2`), GameObject (6, `m_TagString` from the runtime `m_Tag`),
-  Transform (2, `m_ConstrainProportionsScale`, `m_LocalEulerAnglesHint`),
-  MeshRenderer/SkinnedMeshRenderer (editor GI fields; SMR `serializedVersion: 2`) and
-  Animator (`serializedVersion: 5` first, as Unity writes it) in the key order of the
-  reference files. Editor-only fields the bundle lacks get Unity's defaults; bundle fields
-  with no place (runtime lightmap indices, `m_Tag`, ...) are dropped.
-- **Deviations**: custom tags (`m_Tag` > 6) fall back to `Untagged` (needs the project's
-  TagManager); `MeshRenderer`/`MeshFilter` layouts follow the SMR renderer block, no reference
-  file was available; Mesh keeps the bundle's `m_CompressedMesh` and `m_MeshMetrics`
-  values; `m_MeshOptimizationFlags` defaults to 1.
-- **Animator controller**: `sample_b`'s only Animator has `m_Controller: {fileID: 0}` *in the
-  bundle* (VRChat keeps the controllers in the avatar descriptor's playable layers), so
-  Unity's `animatorsWithController 0` is faithful, not a loss. The pointer is written as a
-  `{fileID, guid, type: 2}` reference whenever the bundle has one.
-- Tests: `vrchat-rs/crates/unity-export/tests/shape_diff.rs` (key skeletons of Mesh, SkinnedMeshRenderer,
-  Animator, Transform, GameObject vs the Unity-authored files; `m_DataSize` + `_typelessdata`
-  length check) and `unity-yaml-bridge/tests/typeless.rs`.
+- **`TypelessData`** は `Val::Typeless` である。Unity は `<key>: <byte count>` を書き、同じインデントで `_typelessdata: <hex>`（`m_DataSize`）を書く。ペイロードが空なら `<key>: 0` だけを書き、`_typelessdata` 行は出さない（リーダはそれを空の `Typeless` に戻す）。`sample_b` 内の TypelessData フィールドは 2 つしか存在しない: `Mesh.m_VertexData.m_DataSize`（上記の通りの YAML）と `Texture2D.image data`（PNG としてエクスポートされ、YAML にはならない）。`m_StreamData` は素の `{offset, size, path}` 構造体であり、TypelessData ではない。シェーダの blob はエクスポートしない。
+- **整数ベクトル** `vector<UInt16/UInt32>`（`m_BoneNameHashes`、`m_VariableBoneCountWeights.m_Data`、`AvatarMask.m_Mask`、…）は 1 本の 16 進文字列、空なら `key: `。`vector<UInt8>`（`m_IndexBuffer`）も同様。MonoBehaviour の配列はリストのまま。
+- **再レイアウト**: `reshape` がリファレンスファイルのキー順で、Mesh（`serializedVersion: 11`、`serializedVersion: 2` を持つ submesh エントリ、`m_VertexData` の `serializedVersion: 3`、`m_StreamData` の `serializedVersion: 2`）、GameObject（6、`m_TagString` はランタイムの `m_Tag` から）、Transform（2、`m_ConstrainProportionsScale`、`m_LocalEulerAnglesHint`）、MeshRenderer/SkinnedMeshRenderer（エディタの GI フィールド、SMR は `serializedVersion: 2`）、Animator（Unity が書く通り最初に `serializedVersion: 5`）を再構築する。バンドルにないエディタ専用フィールドには Unity の既定値が入り、置き場所のないバンドル側フィールド（ランタイムのライトマップインデックス、`m_Tag`、…）は落とされる。
+- **逸脱**: カスタムタグ（`m_Tag` > 6）は `Untagged` にフォールバックする（プロジェクトの TagManager が要る）。`MeshRenderer`/`MeshFilter` のレイアウトは SMR のレンダラブロックに従っており、リファレンスファイルは入手できなかった。Mesh はバンドルの `m_CompressedMesh` と `m_MeshMetrics` の値を保つ。`m_MeshOptimizationFlags` は既定で 1。
+- **Animator controller**: `sample_b` の唯一の Animator は*バンドル内で* `m_Controller: {fileID: 0}` を持つ（VRChat はコントローラをアバターディスクリプタのプレイアブルレイヤに保持する）ので、Unity の `animatorsWithController 0` は損失ではなく忠実な結果である。バンドルがポインタを持つ場合は常に `{fileID, guid, type: 2}` 参照として書かれる。
+- テスト: `vrchat-rs/crates/unity-export/tests/shape_diff.rs`（Mesh、SkinnedMeshRenderer、Animator、Transform、GameObject のキー骨格を Unity 作のファイルと比較。`m_DataSize` + `_typelessdata` の長さ検査）と `unity-yaml-bridge/tests/typeless.rs`。
 
-## Gates
+## ゲート
 
 ```
 cargo build --offline --release
 cargo test  --offline --release
 cargo clippy --offline --all-targets -- -D warnings
 cargo fmt --check
-cargo tree -p unity-io      # no `codec`, no `texture2ddecoder`
+cargo tree -p unity-io      # `codec` も `texture2ddecoder` も出ないこと
 ```
 
-Tests need the sample bundles under `/tmp/sm4task` (`sample_a`, `sample_b`, `reference_a`, `reference_b`); the sample-based tests skip when they are absent.
+テストには `/tmp/sm4task` 配下のサンプルバンドル（`sample_a`、`sample_b`、`reference_a`、`reference_b`）が必要で、サンプルを使うテストはそれらが無ければスキップする。
 
-## Verification notes
+## 検証ノート
 
-- Inventory of `sample_b` is asserted exactly (3330 objects, 20 classes); `sample_a` (4919) and
-  `reference_b` (3216) parse with 0 failures and 0 trailing bytes.
-- Node bytes: the prototype binary `vrca-up` has no `extract` command and writes no node
-  slices, so a throwaway program linked against the prototype's container reader
-  (`codec::bundle::read_bundle`) dumped the nodes of `sample_a`; their SHA-256 and sizes are
-  pinned in `crates/unity-io/tests/samples.rs` and match this library byte for byte.
-  The test additionally asserts stability across two opens.
-- Text assets: every file in `crates/unity-asset/tests/data/{2019,2022}` (20 files, 206 KB,
-  from Unity 2019.4.31f1 and 2022.3.22f1) is asserted byte-identical after
-  `text -> TextAsset -> text`; a Unity 2022 authored `.prefab` from
-  `/Volumes/D/work/unity-yaml-fixtures/unity-authored/refprefab.prefab` reproduces too.
-- Unity import check (2022.3.22f1 batchmode, `urs-v2022`): six files — three crate-written,
-  three written by the editor itself — imported with 0 errors and 0 warnings; the crate's
-  `.unity` and the editor's rewrite of it are byte-identical.
+- `sample_b` のインベントリは厳密に検査している（3330 オブジェクト、20 クラス）。`sample_a`（4919）と `reference_b`（3216）は失敗 0、末尾バイト 0 でパースできる。
+- ノードのバイト列: プロトタイプのバイナリ `vrca-up` には `extract` コマンドがなくノードスライスを書かないため、プロトタイプのコンテナリーダ（`codec::bundle::read_bundle`）にリンクした使い捨てのプログラムで `sample_a` のノードを吐き出した。その SHA-256 とサイズは `crates/unity-io/tests/samples.rs` に固定してあり、このライブラリとバイト単位で一致する。
+  テストはさらに 2 回のオープンにまたがる安定性も検査する。
+- テキストアセット: `crates/unity-asset/tests/data/{2019,2022}` のすべてのファイル（20 ファイル、206 KB、Unity 2019.4.31f1 と 2022.3.22f1 由来）が `text -> TextAsset -> text` の後にバイト単位で同一であることを検査する。`/Volumes/D/work/unity-yaml-fixtures/unity-authored/refprefab.prefab` の Unity 2022 作の `.prefab` も再現する。
+- Unity インポート検査（2022.3.22f1 batchmode、`urs-v2022`）: 6 ファイル —— crate が書いた 3 つとエディタ自身が書いた 3 つ —— がエラー 0、警告 0 でインポートされた。crate の `.unity` とエディタによるその書き直しはバイト単位で同一である。
