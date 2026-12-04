@@ -108,7 +108,7 @@ jobs:
             - uses: actions/download-artifact@v4
               with:
                   path: in
-                  pattern: unity-macOS-*
+                  pattern: unity-asset-macOS-*
                   merge-multiple: true
             - name: Sign
               env:
@@ -166,7 +166,7 @@ jobs:
             - uses: actions/download-artifact@v4
               with:
                   path: dist
-                  pattern: unity-*
+                  pattern: unity-asset-*
                   merge-multiple: true
             - uses: actions/download-artifact@v4
               with:
