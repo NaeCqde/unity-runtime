@@ -2,6 +2,8 @@
 
 ## 未リリース
 
+- `unity-asset-io` が、長さ 0 の圧縮ブロックを展開結果も 0 バイトなら通すようにした。圧縮フラグの付いた空のノード(`.resS` など)を持つバンドルを開いても失敗しない
+- `Edit::value` の説明に、値の書き戻しは再シリアライズなので解析で落ちた項目があるとバイトが変わりうること、バイトを保ちたいときは `Edit::bytes` を使うことを書いた
 - `Bundle::from_bytes_unparsed` / `from_vec_unparsed` を追加した。コンテナ(ヘッダ、ブロック表、ノード)だけを読み、SerializedFile は解析しない。ライブラリが解析できない SerializedFile を含むバンドルも開ける。`to_bytes` は解析しなかったノードを元のバイト列のまま書き戻す
 - `--out` を省いたときの既定を `output.*` に揃えた:`package` は `output.unitypackage`、`map` と `objects`/`extract`/`textures`/`meshes` は `output/`。`--assets-dir` だけを書くと `output` になる
 - `unity-asset map` を追加した。フォルダ(エディタで開いている `Assets`)、`.unitypackage`、`.zip` から `shader-map.json` と `script-map.json` を作る。`--out data` で同梱の表を作り直せる(表の書式は今の `data/` と同じ 1 行 1 件)

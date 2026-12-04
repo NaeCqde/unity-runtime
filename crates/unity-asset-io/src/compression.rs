@@ -65,7 +65,13 @@ impl Compression {
 }
 
 /// Decompress `src` into exactly `dst.len()` bytes.
+///
+/// A zero-length block that unpacks to zero bytes is accepted for every mode: a compressed flag on
+/// an empty node carries no stream, and opening such a bundle should not fail.
 pub fn decompress_into(src: &[u8], dst: &mut [u8], mode: Compression) -> Result<()> {
+    if src.is_empty() && dst.is_empty() {
+        return Ok(());
+    }
     match mode {
         Compression::None => {
             if src.len() != dst.len() {
@@ -216,6 +222,14 @@ pub fn compress_chunks_with(
 #[cfg(test)]
 mod tests {
     use super::{decompress, decompress_blocks, BlockJob, Compression};
+
+    #[test]
+    fn an_empty_compressed_block_decompresses_to_nothing() {
+        let out = decompress(&[], 0, Compression::Lz4).unwrap();
+        assert!(out.is_empty());
+        let out = decompress(&[], 0, Compression::Lzma).unwrap();
+        assert!(out.is_empty());
+    }
     use crate::lzma::{dict_size, LzmaSettings};
 
     #[test]

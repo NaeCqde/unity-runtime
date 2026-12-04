@@ -30,6 +30,12 @@ pub struct Edit {
 
 impl Edit {
     /// Replace an object with a new value.
+    ///
+    /// The value is written back as a fresh serialization of `value`, so an object that holds
+    /// fields the parse dropped (padding, unknown members, alignment) comes back slightly
+    /// different in bytes even where nothing changed. When the bytes outside the edit must stay
+    /// exactly as they were, patch them in [`Edit::bytes`] instead, or edit at the level of the
+    /// raw body.
     pub fn value(file: usize, path_id: i64, value: Val) -> Edit {
         Edit {
             file,
@@ -38,7 +44,7 @@ impl Edit {
         }
     }
 
-    /// Replace an object with raw bytes.
+    /// Replace an object with raw bytes, which are used as they are.
     pub fn bytes(file: usize, path_id: i64, body: Vec<u8>) -> Edit {
         Edit {
             file,
