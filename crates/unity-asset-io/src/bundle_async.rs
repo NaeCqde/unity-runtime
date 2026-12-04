@@ -52,7 +52,7 @@ impl Bundle {
         let mut bundle = Bundle::open_async(path).await?;
         bundle.edit(edits)?;
         let mut tmp = path.as_os_str().to_owned();
-        tmp.push(".unity-rs-tmp");
+        tmp.push(".unity-asset-tmp");
         let tmp = std::path::PathBuf::from(tmp);
         bundle.write_async(&tmp, options).await?;
         tokio::fs::rename(&tmp, path)

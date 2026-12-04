@@ -39,7 +39,7 @@ pub fn mesh_to_obj(
         bail!("position channel has {pdim} components");
     }
     let mut obj = String::new();
-    let _ = writeln!(obj, "# unity-rs export of mesh `{}`", mesh.name);
+    let _ = writeln!(obj, "# unity-asset export of mesh `{}`", mesh.name);
     let _ = writeln!(obj, "mtllib {mtl_file}");
     let _ = writeln!(obj, "o {}", mesh.name.replace(char::is_whitespace, "_"));
     for p in pos.chunks(pdim) {

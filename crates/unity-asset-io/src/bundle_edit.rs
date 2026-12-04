@@ -122,7 +122,7 @@ impl Bundle {
         let mut bundle = Bundle::open(path)?;
         bundle.edit(edits)?;
         let mut tmp = path.as_os_str().to_owned();
-        tmp.push(".unity-rs-tmp");
+        tmp.push(".unity-asset-tmp");
         let tmp = std::path::PathBuf::from(tmp);
         bundle.write(&tmp, options)?;
         std::fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))

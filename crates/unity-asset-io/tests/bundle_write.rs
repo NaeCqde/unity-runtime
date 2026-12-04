@@ -182,7 +182,7 @@ fn edit_path_changes_a_name_and_a_mesh_buffer_and_nothing_else() {
     };
     let f = &b.files()[file];
     let mut go_val = f.object(go).expect("go").read_val().expect("val");
-    *field_mut(&mut go_val, "m_Name") = Val::Str("renamed by unity-rs".to_owned());
+    *field_mut(&mut go_val, "m_Name") = Val::Str("renamed by unity-asset".to_owned());
     let mut mesh_val = f.object(mesh).expect("mesh").read_val().expect("val");
     let old_len = flip_index_bytes(&mut mesh_val);
     let Some(orig) = open("sample_b.bundle") else {
@@ -204,7 +204,7 @@ fn edit_path_changes_a_name_and_a_mesh_buffer_and_nothing_else() {
         );
         if oa.path_id == go {
             let name = vb.get("m_Name").and_then(Val::as_str);
-            assert_eq!(name, Some("renamed by unity-rs"));
+            assert_eq!(name, Some("renamed by unity-asset"));
         } else if oa.path_id == mesh {
             let mut expected = va.clone();
             assert_eq!(flip_index_bytes(&mut expected), old_len);

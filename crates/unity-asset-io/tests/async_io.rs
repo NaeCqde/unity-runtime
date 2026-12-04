@@ -111,7 +111,9 @@ async fn edit_path_async_writes_the_edited_bundle() {
         .map(str::to_owned);
     assert_eq!(name.as_deref(), Some("renamed by the async path"));
     assert!(
-        !path.with_file_name("edited.bundle.unity-rs-tmp").exists(),
+        !path
+            .with_file_name("edited.bundle.unity-asset-tmp")
+            .exists(),
         "the temporary file is gone"
     );
     std::fs::remove_dir_all(&dir).ok();

@@ -34,7 +34,7 @@ Decisions taken with the user:
   These commands still exist and are unchanged for a bundle (they belong to the VRChat side and
   move with Part 2); no `avatars`/`format-check` command was ever added, so `avatars` is not a
   gap in this change.
-* Unity 2022.3.22f1 acceptance (batchmode, `urs-v2022`, scratch `Assets/unity-rs-check/`,
+* Unity 2022.3.22f1 acceptance (batchmode, `urs-v2022`, scratch `Assets/unity-asset-check/`,
   removed afterwards): a crate-written `.prefab` (6 objects, 4 bones) and `.unity` scene (3
   roots, 10 objects, 2 MeshRenderers, 1 light) import with 0 errors / 0 warnings, load with
   values intact, and Unity's own rewrite of the imported scene is byte-identical to the
