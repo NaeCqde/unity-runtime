@@ -64,16 +64,16 @@ Unity のアセットバンドル(UnityFS)と Unity プロジェクトのテキ�
 | `unity-asset tree <BUNDLE> --class <C>` | クラスの型ツリー |
 | `unity-asset peek <BUNDLE> --class <C>` | 1 つのオブジェクトのフィールド木 |
 | `unity-asset formats <BUNDLE>` | `Texture2D` の幅・高さ・形式・ミップ数のヒストグラム(常に JSON) |
-| `unity-asset objects <BUNDLE> --out <DIR>` | クラスごとに `objects.json` |
-| `unity-asset extract <BUNDLE> --out <DIR>` | SerializedFile のノードとリソースノードを、マニフェストと一緒に書き出す |
-| `unity-asset package <BUNDLE>` | バンドルを `.unitypackage` に戻す。`--out` で出力先、`--assets-dir` でプロジェクトツリーも書く。`--shader-map` / `--script-map` は同梱の表に合成する(同じ名前は指定した方が勝つ) |
+| `unity-asset objects <BUNDLE> [--out <DIR>]` | クラスごとに `objects.json`(既定 `output/`) |
+| `unity-asset extract <BUNDLE> [--out <DIR>]` | SerializedFile のノードとリソースノードを、マニフェストと一緒に書き出す(既定 `output/`) |
+| `unity-asset package <BUNDLE>` | バンドルを `.unitypackage` に戻す(既定 `output.unitypackage`)。`--assets-dir [DIR]` でプロジェクトツリーも書く(DIR を省くと `output`)。`--shader-map` / `--script-map` は同梱の表に合成する(同じ名前は指定した方が勝つ) |
 | `unity-asset bundle write <IN> <OUT>` | 読み直して再シリアライズし、再圧縮する。ノード表とハッシュを表示 |
 | `unity-asset bundle roundtrip <BUNDLE>` | 書いて読み直し、ノードとオブジェクトが一致するか報告 |
 | `unity-asset retarget <IN> <OUT> --to <V>` | 別の Unity バージョンに変換する |
 | `unity-asset retarget check <BUNDLE> --at <V>` | 変換せず、対象バージョンと合わない箇所を報告する |
 | `unity-asset scene <BUNDLE>` | GameObject の階層。ローカル TRS、ワールド座標、コンポーネント、深さの分布 |
-| `unity-asset textures <BUNDLE> --out <DIR>` | すべての `Texture2D` を PNG にし、マニフェストを書く |
-| `unity-asset meshes <BUNDLE> --out <DIR>` | メッシュを中立 JSON に(`--obj` で OBJ/MTL も) |
+| `unity-asset textures <BUNDLE> [--out <DIR>]` | すべての `Texture2D` を PNG にし、マニフェストを書く(既定 `output/`) |
+| `unity-asset meshes <BUNDLE> [--out <DIR>]` | メッシュを中立 JSON に(`--obj` で OBJ/MTL も)(既定 `output/`) |
 | `unity-asset materials <BUNDLE>` | マテリアル。シェーダ、型付きプロパティ、解決したテクスチャ |
 | `unity-asset anims <BUNDLE>` | `AnimationClip` のバインディング、クラス、カーブの格納先 |
 | `unity-asset yaml <BUNDLE> --out <DIR>` | すべてのオブジェクトを `<ClassId>_<pathId>.asset` として書き出す |
@@ -81,7 +81,7 @@ Unity のアセットバンドル(UnityFS)と Unity プロジェクトのテキ�
 | `unity-asset get <FILE> --field <P>` | 1 つのフィールドの値と種類 |
 | `unity-asset paths <FILE>` | テキスト文書のフィールドパスの一覧(読める場所と書ける場所) |
 | `unity-asset set <FILE> --field <P> --value <V>` | 1 つのフィールドを置き換えて書き戻す |
-| `unity-asset map <INPUTS>...` | フォルダ(エディタで開いている `Assets`)、`.unitypackage`、`.zip`(`-` は標準入力の `.unitypackage`)から `shader-map.json` と `script-map.json` を作る。**同梱の表に重ねる**のが既定で、`--shader-map` / `--script-map` で代わりの土台を渡せる(同じ名前は新しく読んだ方が勝つ)。`--out` で出力先(既定はカレント) |
+| `unity-asset map <INPUTS>...` | フォルダ(エディタで開いている `Assets`)、`.unitypackage`、`.zip`(`-` は標準入力の `.unitypackage`)から `shader-map.json` と `script-map.json` を作る。**同梱の表に重ねる**のが既定で、`--shader-map` / `--script-map` で代わりの土台を渡せる(同じ名前は新しく読んだ方が勝つ)。`--out` で出力先(既定は `output`) |
 | `unity-asset diff <A> <B>` | 2 つのアセットを文書ごとに比べる |
 
 グローバルなフラグは 2 つです。

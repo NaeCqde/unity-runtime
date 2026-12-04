@@ -93,7 +93,7 @@ async fn run(cmd: Cmd, json: bool) -> Result<ExitCode> {
             }
             cmd::map::run(
                 &paths,
-                out.as_deref(),
+                Some(out.as_path()),
                 bases,
                 stdin_package.as_deref(),
                 json,
@@ -109,7 +109,7 @@ async fn run(cmd: Cmd, json: bool) -> Result<ExitCode> {
         } => {
             cmd::package::run(
                 &bundle,
-                out.as_deref(),
+                Some(out.as_path()),
                 assets_dir.as_deref(),
                 shader_map.as_deref(),
                 script_map.as_deref(),

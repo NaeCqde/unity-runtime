@@ -2,6 +2,7 @@
 
 ## 未リリース
 
+- `--out` を省いたときの既定を `output.*` に揃えた:`package` は `output.unitypackage`、`map` と `objects`/`extract`/`textures`/`meshes` は `output/`。`--assets-dir` だけを書くと `output` になる
 - `unity-asset map` を追加した。フォルダ(エディタで開いている `Assets`)、`.unitypackage`、`.zip` から `shader-map.json` と `script-map.json` を作る。`--out data` で同梱の表を作り直せる(表の書式は今の `data/` と同じ 1 行 1 件)
 - 実行ファイル名をリポジトリ名に合わせ、`unity` から `unity-asset` にした。CI とリリースのアセット名も `unity-asset-<platform>` になった
 - 対応表を `crates/unity-asset-restore/data/` からリポジトリ直下の `data/` へ移した(`shader-map.json` 316→299 件、`script-map.json` 72→35 件)

@@ -84,8 +84,8 @@ pub enum Cmd {
     Objects {
         /// The bundle or Unity project text asset (decided by extension).
         bundle: PathBuf,
-        /// Output directory.
-        #[arg(long)]
+        /// Output directory (default: `output`).
+        #[arg(long, default_value = "output")]
         out: PathBuf,
         /// Only this class (id or name).
         #[arg(long)]
@@ -104,8 +104,8 @@ pub enum Cmd {
     Extract {
         /// The bundle.
         bundle: PathBuf,
-        /// Output directory.
-        #[arg(long)]
+        /// Output directory (default: `output`).
+        #[arg(long, default_value = "output")]
         out: PathBuf,
         /// Fail on any layout issue in the extracted SerializedFiles.
         #[arg(long)]
@@ -118,11 +118,12 @@ pub enum Cmd {
     Package {
         /// The bundle.
         bundle: PathBuf,
-        /// The `.unitypackage` to write; default `<bundle name>.unitypackage`.
-        #[arg(long)]
-        out: Option<PathBuf>,
-        /// Also write the project tree: `<dir>/Assets/...` with the `.meta` files.
-        #[arg(long)]
+        /// The `.unitypackage` to write (default: `output.unitypackage`).
+        #[arg(long, default_value = "output.unitypackage")]
+        out: PathBuf,
+        /// Also write the project tree: `<dir>/Assets/...` with the `.meta` files
+        /// (default when given without a value: `output`).
+        #[arg(long, num_args = 0..=1, default_missing_value = "output")]
         assets_dir: Option<PathBuf>,
         /// Extra shader map (JSON: name → {guid, fileID}), merged into the shipped table
         /// (a name both spell takes the GUID from this file).
@@ -139,10 +140,10 @@ pub enum Cmd {
         /// Folders (a project's `Assets` as the editor sees it), `.unitypackage` or `.zip`.
         #[arg(required = true)]
         inputs: Vec<PathBuf>,
-        /// Where the maps are written (default: the working directory). `--out data`
+        /// Where the maps are written (default: `output`). `--out data`
         /// regenerates the tables shipped with this repository.
-        #[arg(long)]
-        out: Option<PathBuf>,
+        #[arg(long, default_value = "output")]
+        out: PathBuf,
         /// An existing shader map merged over what was scanned (its GUIDs win).
         #[arg(long)]
         shader_map: Option<PathBuf>,
@@ -180,16 +181,16 @@ pub enum Cmd {
     Textures {
         /// The bundle.
         bundle: PathBuf,
-        /// Output directory.
-        #[arg(long)]
+        /// Output directory (default: `output`).
+        #[arg(long, default_value = "output")]
         out: PathBuf,
     },
     /// Write every mesh as neutral JSON (and optionally OBJ/MTL) plus a channel report.
     Meshes {
         /// The bundle.
         bundle: PathBuf,
-        /// Output directory.
-        #[arg(long)]
+        /// Output directory (default: `output`).
+        #[arg(long, default_value = "output")]
         out: PathBuf,
         /// Also write `.obj` / `.mtl` files.
         #[arg(long)]

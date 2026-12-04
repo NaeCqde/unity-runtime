@@ -81,15 +81,15 @@ Subcommand names in `unity-asset` use no hyphens. Only commands that need a verb
 | `unity-asset tree <BUNDLE> --class <C>` | Type tree of a class |
 | `unity-asset peek <BUNDLE> --class <C>` | Field tree of one object |
 | `unity-asset formats <BUNDLE>` | Histogram of `Texture2D` width, height, format and mip count (always JSON) |
-| `unity-asset objects <BUNDLE> --out <DIR>` | `objects.json` per class |
-| `unity-asset extract <BUNDLE> --out <DIR>` | SerializedFile nodes and resource nodes, with a manifest |
+| `unity-asset objects <BUNDLE> [--out <DIR>]` | `objects.json` per class (default `output/`) |
+| `unity-asset extract <BUNDLE> [--out <DIR>]` | SerializedFile nodes and resource nodes, with a manifest (default `output/`) |
 | `unity-asset bundle write <IN> <OUT>` | Reads back, re-serializes, recompresses. Prints the node table and hashes |
 | `unity-asset bundle roundtrip <BUNDLE>` | Writes and reads back, reporting whether nodes and objects match |
 | `unity-asset retarget <IN> <OUT> --to <V>` | Converts to another Unity version |
 | `unity-asset retarget check <BUNDLE> --at <V>` | Reports what does not match the target version, without converting |
 | `unity-asset scene <BUNDLE>` | GameObject hierarchy. Local TRS, world transform, components, depth distribution |
-| `unity-asset textures <BUNDLE> --out <DIR>` | Every `Texture2D` to PNG, with a manifest |
-| `unity-asset meshes <BUNDLE> --out <DIR>` | Meshes to neutral JSON (`--obj` adds OBJ/MTL) |
+| `unity-asset textures <BUNDLE> [--out <DIR>]` | Every `Texture2D` to PNG, with a manifest (default `output/`) |
+| `unity-asset meshes <BUNDLE> [--out <DIR>]` | Meshes to neutral JSON (`--obj` adds OBJ/MTL) (default `output/`) |
 | `unity-asset materials <BUNDLE>` | Materials. Shader, typed properties, resolved textures |
 | `unity-asset anims <BUNDLE>` | `AnimationClip` bindings, classes, curve storage |
 | `unity-asset yaml <BUNDLE> --out <DIR>` | Every object written as `<ClassId>_<pathId>.asset` |
@@ -97,7 +97,7 @@ Subcommand names in `unity-asset` use no hyphens. Only commands that need a verb
 | `unity-asset get <FILE> --field <P>` | Value and kind of one field |
 | `unity-asset paths <FILE>` | Field paths of a text document (where it can be read and written) |
 | `unity-asset set <FILE> --field <P> --value <V>` | Replaces one field and writes the file back |
-| `unity-asset map <INPUTS>...` | Builds `shader-map.json` and `script-map.json` from a folder (a project's `Assets` as the editor sees it), a `.unitypackage` or a `.zip` (`-` is a `.unitypackage` on stdin). The tables shipped here are the base, and `--shader-map` / `--script-map` give another one; a name read later wins. `--out` picks where they go (default: the working directory) |
+| `unity-asset map <INPUTS>...` | Builds `shader-map.json` and `script-map.json` from a folder (a project's `Assets` as the editor sees it), a `.unitypackage` or a `.zip` (`-` is a `.unitypackage` on stdin). The tables shipped here are the base, and `--shader-map` / `--script-map` give another one; a name read later wins. `--out` picks where they go (default `output`) |
 | `unity-asset diff <A> <B>` | Compares two assets document by document |
 
 There are two global flags.
