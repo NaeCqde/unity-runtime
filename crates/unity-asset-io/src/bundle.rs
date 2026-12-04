@@ -80,11 +80,13 @@ pub(crate) struct Source {
     pub blocks: Vec<Range<usize>>,
 }
 
-/// An opened UnityFS bundle with every SerializedFile parsed.
+/// An opened UnityFS bundle.
 ///
 /// [`Bundle::header`], [`Bundle::blocks`], [`Bundle::nodes`] and [`Bundle::node_bytes`]
 /// describe the container as it was read; edits (see `Bundle::edit`) change the
 /// SerializedFiles returned by [`Bundle::files`] and show up in [`Bundle::to_bytes`].
+/// A bundle opened with [`Bundle::from_vec_unparsed`] has no parsed files, and its
+/// SerializedFile nodes are written back as the bytes they were read from.
 pub struct Bundle {
     pub(crate) header: BundleHeader,
     pub(crate) blocks: Vec<BlockInfo>,
@@ -92,6 +94,8 @@ pub struct Bundle {
     pub(crate) data: Arc<Vec<u8>>,
     pub(crate) files: Vec<SerializedFile>,
     pub(crate) source: Source,
+    /// Whether the SerializedFiles were parsed (and should be re-serialized on write).
+    pub(crate) parsed: bool,
 }
 
 impl Bundle {
@@ -108,8 +112,29 @@ impl Bundle {
         Bundle::from_vec(raw.to_vec())
     }
 
+    /// Parse a bundle but leave its SerializedFiles unparsed: [`Bundle::files`] is empty and the nodes are
+    /// read on demand with [`Bundle::node_bytes`].
+    ///
+    /// The container — the header, the block table, the nodes and the bytes they point at — is all some
+    /// callers need, and a SerializedFile this crate cannot read (a newer version, a file a test built, a
+    /// truncated one) would otherwise keep the whole bundle from opening. [`Bundle::to_bytes`] writes the
+    /// SerializedFile nodes back from their original bytes.
+    pub fn from_bytes_unparsed(raw: &[u8]) -> Result<Bundle> {
+        Bundle::from_vec_unparsed(raw.to_vec())
+    }
+
+    /// The same, taking ownership of the bytes.
+    pub fn from_vec_unparsed(raw: Vec<u8>) -> Result<Bundle> {
+        Bundle::from_vec_with(raw, false)
+    }
+
     /// Parse a bundle, taking ownership of its bytes (kept to reuse unchanged blocks).
     pub fn from_vec(raw: Vec<u8>) -> Result<Bundle> {
+        Bundle::from_vec_with(raw, true)
+    }
+
+    /// The body of the two constructors: `read_files` decides whether the SerializedFiles are parsed now.
+    fn from_vec_with(raw: Vec<u8>, read_files: bool) -> Result<Bundle> {
         let c = read_container(&raw)?;
         let (header, blocks, nodes) = (c.header, c.blocks, c.nodes);
         let source = Source {
@@ -120,7 +145,7 @@ impl Bundle {
         };
         let data = Arc::new(c.data);
         let mut files = Vec::new();
-        for node in nodes.iter().filter(|n| n.is_serialized()) {
+        for node in nodes.iter().filter(|n| read_files && n.is_serialized()) {
             let range = node_range(node, data.len())?;
             let file = SerializedFile::parse_shared(&node.path, Arc::clone(&data), range)
                 .with_context(|| format!("parsing SerializedFile {}", node.path))?;
@@ -133,6 +158,7 @@ impl Bundle {
             data,
             files,
             source,
+            parsed: read_files,
         })
     }
 

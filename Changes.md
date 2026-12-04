@@ -2,6 +2,7 @@
 
 ## 未リリース
 
+- `Bundle::from_bytes_unparsed` / `from_vec_unparsed` を追加した。コンテナ(ヘッダ、ブロック表、ノード)だけを読み、SerializedFile は解析しない。ライブラリが解析できない SerializedFile を含むバンドルも開ける。`to_bytes` は解析しなかったノードを元のバイト列のまま書き戻す
 - `--out` を省いたときの既定を `output.*` に揃えた:`package` は `output.unitypackage`、`map` と `objects`/`extract`/`textures`/`meshes` は `output/`。`--assets-dir` だけを書くと `output` になる
 - `unity-asset map` を追加した。フォルダ(エディタで開いている `Assets`)、`.unitypackage`、`.zip` から `shader-map.json` と `script-map.json` を作る。`--out data` で同梱の表を作り直せる(表の書式は今の `data/` と同じ 1 行 1 件)
 - 実行ファイル名をリポジトリ名に合わせ、`unity` から `unity-asset` にした。CI とリリースのアセット名も `unity-asset-<platform>` になった

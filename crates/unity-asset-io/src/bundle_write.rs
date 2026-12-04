@@ -121,8 +121,9 @@ struct Packed<'a> {
 }
 
 impl Bundle {
-    /// Serialize the bundle: SerializedFiles are re-serialized (so edits are included),
-    /// resources are copied byte-for-byte, then everything is repacked per `options`.
+    /// Serialize the bundle: parsed SerializedFiles are re-serialized (so edits are included),
+    /// unparsed ones and resources are copied byte-for-byte, then everything is repacked per
+    /// `options`.
     pub fn to_bytes(&self, options: &WriteOptions) -> Result<Vec<u8>> {
         Ok(self.to_bytes_report(options)?.0)
     }
@@ -218,14 +219,14 @@ impl Bundle {
             let node = &self.nodes[i];
             let offset = stream.len() as u64;
             match file_of[i] {
-                Some(k) => {
+                Some(k) if self.parsed => {
                     let file = self
                         .files
                         .get(k)
                         .ok_or_else(|| anyhow!("no SerializedFile for node {}", node.path))?;
                     stream.extend_from_slice(&file.to_bytes()?);
                 }
-                None => {
+                _ => {
                     let range = node_range(node, self.data.len())?;
                     stream.extend_from_slice(&self.data[range]);
                 }
