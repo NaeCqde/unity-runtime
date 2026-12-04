@@ -226,6 +226,29 @@ impl Bundle {
         crate::lzma::dict_size(packed)
     }
 
+    /// The compressed bytes of storage block `index`, as they were read.
+    ///
+    /// A writer that rebuilds the data stream can write a block whose contents did not
+    /// change back exactly as it came instead of compressing it again; [`Bundle::block_bytes`]
+    /// is the decoded form to compare against.
+    #[must_use]
+    pub fn packed_block(&self, index: usize) -> Option<&[u8]> {
+        let range = self.source.blocks.get(index)?;
+        self.source.raw.get(range.clone())
+    }
+
+    /// Block `index`, decompressed, as it was read.
+    pub fn block_bytes(&self, index: usize) -> Option<Vec<u8>> {
+        let block = self.blocks.get(index)?;
+        let mode = Compression::from_flags(u32::from(block.flags)).ok()?;
+        decompress(
+            self.packed_block(index)?,
+            block.uncompressed_size as usize,
+            mode,
+        )
+        .ok()
+    }
+
     /// Loose (non-SerializedFile) nodes with their bytes.
     pub fn resources(&self) -> impl Iterator<Item = (&BundleNode, &[u8])> {
         self.nodes
