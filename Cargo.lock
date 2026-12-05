@@ -525,7 +525,7 @@ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
 name = "unity-asset"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "tokio",
@@ -536,7 +536,7 @@ dependencies = [
 
 [[package]]
 name = "unity-asset-cli"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -554,7 +554,7 @@ dependencies = [
 
 [[package]]
 name = "unity-asset-codec"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "unity-asset-io",
@@ -562,7 +562,7 @@ dependencies = [
 
 [[package]]
 name = "unity-asset-io"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "lz4_flex",
@@ -573,7 +573,7 @@ dependencies = [
 
 [[package]]
 name = "unity-asset-model"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "png",
@@ -584,7 +584,7 @@ dependencies = [
 
 [[package]]
 name = "unity-asset-package"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "flate2",
@@ -593,7 +593,7 @@ dependencies = [
 
 [[package]]
 name = "unity-asset-restore"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "png",
@@ -610,7 +610,7 @@ dependencies = [
 
 [[package]]
 name = "unity-asset-retarget"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "serde_json",
@@ -620,7 +620,7 @@ dependencies = [
 
 [[package]]
 name = "unity-asset-rig"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "unity-asset-io",
  "unity-asset-model",
@@ -636,14 +636,14 @@ dependencies = [
 
 [[package]]
 name = "unity-asset-yaml"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
 ]
 
 [[package]]
 name = "unity-asset-yaml-bridge"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "unity-asset-io",
