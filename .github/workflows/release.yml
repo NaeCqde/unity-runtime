@@ -60,6 +60,10 @@ jobs:
                     - os-name: Linux-x86_64
                       runs-on: ubuntu-latest
                       executable: unity-asset
+                    # パブリックリポジトリの arm64 ランナー(CI と同じ)。
+                    - os-name: Linux-aarch64
+                      runs-on: ubuntu-24.04-arm
+                      executable: unity-asset
         runs-on: ${{ matrix.platform.runs-on }}
         timeout-minutes: 60
         steps:
