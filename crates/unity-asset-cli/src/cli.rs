@@ -334,6 +334,9 @@ pub struct BundleDeleteArgs {
     /// SerializedFile to delete from (0 is the first).
     #[arg(long, value_name = "INDEX")]
     pub file: Option<usize>,
+    /// What a reference to a deleted object becomes: `FILE_ID,PATH_ID` (default: `0,0`).
+    #[arg(long, value_name = "FILE_ID,PATH_ID")]
+    pub replace: Option<String>,
     /// The bundle to write (default: `output.unity3d`).
     #[arg(long, value_name = "FILE")]
     pub out: Option<PathBuf>,

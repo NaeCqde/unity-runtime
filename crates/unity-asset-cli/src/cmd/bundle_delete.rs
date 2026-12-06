@@ -6,7 +6,24 @@ use crate::output::print_json;
 use crate::write;
 use anyhow::{bail, Result};
 use serde_json::json;
+use unity_asset_io::bundle_delete::Replacement;
 use unity_asset_io::{Bundle, WriteOptions};
+
+/// Parse `FILE_ID,PATH_ID` for `--replace`.
+fn parse_replacement(text: &str) -> Result<Replacement> {
+    let (file_id, path_id) = text
+        .split_once(',')
+        .ok_or_else(|| anyhow::anyhow!("--replace wants FILE_ID,PATH_ID (for example 0,0)"))?;
+    let file_id = file_id
+        .trim()
+        .parse()
+        .map_err(|_| anyhow::anyhow!("--replace: {file_id:?} is not a file id"))?;
+    let path_id = path_id
+        .trim()
+        .parse()
+        .map_err(|_| anyhow::anyhow!("--replace: {path_id:?} is not a path id"))?;
+    Ok(Replacement { file_id, path_id })
+}
 
 pub async fn run(args: &cli::BundleDeleteArgs, json: bool) -> Result<()> {
     let input = &args.input;
@@ -29,7 +46,8 @@ pub async fn run(args: &cli::BundleDeleteArgs, json: bool) -> Result<()> {
             );
         }
     }
-    let removed = bundle.delete_objects(&targets)?;
+    let replacement = args.replace.as_deref().map(parse_replacement).transpose()?;
+    let removed = bundle.delete_objects_with(&targets, replacement)?;
     let after: Vec<usize> = bundle.files().iter().map(|f| f.objects().len()).collect();
     let options = WriteOptions {
         compression,
@@ -46,6 +64,7 @@ pub async fn run(args: &cli::BundleDeleteArgs, json: bool) -> Result<()> {
             "objectsBefore": before,
             "objectsAfter": after,
             "compression": compression_name(compression),
+            "replacement": replacement.map(|r| json!({"fileId": r.file_id, "pathId": r.path_id})),
             "write": report.to_json(),
         }));
     }
@@ -57,4 +76,20 @@ pub async fn run(args: &cli::BundleDeleteArgs, json: bool) -> Result<()> {
     );
     eprintln!("{}", report.human());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_replacement;
+
+    #[test]
+    fn a_replacement_is_two_integers() {
+        let replacement = parse_replacement("-1, 42").expect("parse");
+        assert_eq!(replacement.file_id, -1);
+        assert_eq!(replacement.path_id, 42);
+        assert!(parse_replacement("0").is_err());
+        assert!(parse_replacement("0,1,2").is_err());
+        assert!(parse_replacement("x,1").is_err());
+        assert!(parse_replacement("0,y").is_err());
+    }
 }

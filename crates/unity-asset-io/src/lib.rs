@@ -26,6 +26,7 @@ pub mod bundle;
 mod bundle_async;
 pub mod bundle_delete;
 pub mod bundle_edit;
+pub mod bundle_low;
 pub mod bundle_table;
 pub mod bundle_write;
 pub mod class_ids;

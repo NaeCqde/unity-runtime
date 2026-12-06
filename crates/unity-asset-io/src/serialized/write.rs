@@ -115,10 +115,7 @@ impl SerializedFile {
             w.bytes(self.body(step.index, &bodies, data)?);
         }
         for range in &plan.tail {
-            w.bytes(
-                data.and_then(|d| d.get(range.clone()))
-                    .context("tail")?,
-            );
+            w.bytes(data.and_then(|d| d.get(range.clone())).context("tail")?);
         }
         debug_assert_eq!(w.len() as u64, data_offset + plan.data_len as u64);
         // Unity stores the metadata size without the header, short of the span it covers by
@@ -175,10 +172,7 @@ impl SerializedFile {
             .removed_extents
             .iter()
             .filter_map(|&(start, size)| {
-                Some((
-                    usize::try_from(start).ok()?,
-                    usize::try_from(size).ok()?,
-                ))
+                Some((usize::try_from(start).ok()?, usize::try_from(size).ok()?))
             })
             .collect();
         removed.sort_unstable();

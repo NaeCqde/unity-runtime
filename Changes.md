@@ -2,7 +2,10 @@
 
 ## 次の版
 
+- 低レベルのオブジェクト操作を足した(`unity-asset-io` の `bundle_low`): `iter_objects`(全オブジェクトを (file, entry) で列挙)、`object_refs`、`object_entry`、`read_object`、`class_of`、`name_of`、`objects_named`(名前で探す)、`rename_object`(`m_Name` を書き換える)、`references_of`(そのオブジェクトを指しているオブジェクト)、`pointers_of`(そのオブジェクトが持つ PPtr)。削除や付け替えの前に「誰が指しているか」を見るためのもの
 - `unity-asset bundle delete <IN> --path-id <ID>...` を足した。行を消す前に全オブジェクトを型ツリーで読み、消すオブジェクトを指す PPtr を `m_FileID = 0` / `m_PathID = 0` に書き換える(Unity の「無し」の書き方)。参照を持っていたオブジェクトだけを書き戻すので、他のオブジェクトのバイトは変わらない。消したオブジェクトの行と本文は落とすが、`.resS` は削らない
+- 書き込む値を `--replace FILE_ID,PATH_ID` で変えられる(既定は `0,0`)。ライブラリ側は `Bundle::delete_objects_with(targets, Option<Replacement>)`
+- 低レベル API を足した。`Bundle::delete_matching(replacement, |&Object { file, path_id, class, name }| bool)` は消す前に対象を自分で選ぶ(クラス名と `m_Name` を見られる)。`Bundle::rewrite_references(targets, replacement, |&Reference { holder, path }| bool)` は PPtr を書き換える前に、持っているオブジェクトとフィールドのパス(`m_Materials[0]` など)を見て判断できる
 
 - `unity-asset bundle write` に `--preset`(LZMA の 0〜9)と `--block-size`(ブロックの展開後バイト数)を足した。125 MB の展開ストリームで測ると、preset 6 は 11.3 秒・36.84 MB、5 は 3.9 秒・36.93 MB、3 は 1.8 秒・38.54 MB
 - LZMA の既定を `preset 3`、ブロックの既定を「1 ブロック(全ストリーム)」にした。306 MB の展開ストリーム(92.3 MB の束)で 20.0 秒・96.9 MB。128 KiB に割ると 6.3 秒だが 103.4 MB に膨らむ

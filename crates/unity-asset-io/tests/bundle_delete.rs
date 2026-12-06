@@ -42,12 +42,19 @@ fn a_deleted_object_body_leaves_the_data_section() {
     let bytes = bundle.to_bytes(&options).expect("write");
     let again = Bundle::from_bytes(&bytes).expect("read back");
     let file = &again.files()[0];
-    assert!(file.objects().iter().all(|object| object.path_id != path_id));
+    assert!(file
+        .objects()
+        .iter()
+        .all(|object| object.path_id != path_id));
     assert!(
         file.raw().len() + body_len <= original_len,
         "the deleted body ({body_len} B) is still in the data section: {} -> {}",
         original_len,
         file.raw().len()
     );
-    assert!(file.layout_issues().is_empty(), "{:?}", file.layout_issues());
+    assert!(
+        file.layout_issues().is_empty(),
+        "{:?}",
+        file.layout_issues()
+    );
 }
