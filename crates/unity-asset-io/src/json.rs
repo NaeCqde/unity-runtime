@@ -1,6 +1,7 @@
 //! Rendering a [`Val`] as JSON, with policies for eliding bulky data.
 
 use crate::value::Val;
+use anyhow::{bail, Result};
 use serde_json::{json, Map, Number, Value};
 
 /// How to render a value tree as JSON.
@@ -110,6 +111,63 @@ pub fn to_json_depth(v: &Val, opts: &JsonOpts, depth: usize) -> Value {
         ),
         other => to_json(other, opts),
     }
+}
+
+/// Parse JSON back into a [`Val`], the inverse of [`to_json`].
+///
+/// Numbers become `Int` when the JSON holds an integer and `F64` otherwise; the encoder looks at
+/// the type tree, not at the variant, so writing the value back into a float field works. Object
+/// keys keep the order `serde_json` gives them, which is sorted unless the `preserve_order`
+/// feature is on — again harmless, because the encoder follows the type tree.
+///
+/// A JSON null has no `Val` equivalent and is an error.
+pub fn from_json(value: &Value) -> Result<Val> {
+    Ok(match value {
+        Value::Null => bail!("JSON null has no value"),
+        Value::Bool(flag) => Val::Bool(*flag),
+        Value::Number(number) => match (number.as_i64(), number.as_u64(), number.as_f64()) {
+            (Some(int), _, _) => Val::Int(int),
+            (_, Some(uint), _) => Val::UInt(uint),
+            (_, _, Some(float)) => Val::F64(float),
+            _ => bail!("{number} is not a finite number"),
+        },
+        Value::String(text) => Val::Str(text.clone()),
+        Value::Array(items) => Val::Arr(items.iter().map(from_json).collect::<Result<_>>()?),
+        Value::Object(fields) => Val::Obj(
+            fields
+                .iter()
+                .map(|(key, value)| Ok((key.clone(), from_json(value)?)))
+                .collect::<Result<_>>()?,
+        ),
+    })
+}
+
+#[test]
+fn json_round_trip_keeps_the_values_and_sorts_the_field_names() {
+    let value = Val::Obj(vec![
+        ("m_Name".to_string(), Val::Str("Body".to_string())),
+        ("m_Count".to_string(), Val::Int(7)),
+        ("m_Weight".to_string(), Val::F64(0.5)),
+        ("m_Flags".to_string(), Val::Arr(vec![Val::Bool(true)])),
+    ]);
+    let parsed = from_json(&to_json(&value, &JsonOpts::full())).expect("round trip");
+
+    assert_eq!(parsed.get("m_Name"), Some(&Val::Str("Body".to_string())));
+    assert_eq!(parsed.get("m_Count"), Some(&Val::Int(7)));
+    assert_eq!(parsed.get("m_Weight"), Some(&Val::F64(0.5)));
+    assert_eq!(
+        parsed.get("m_Flags"),
+        Some(&Val::Arr(vec![Val::Bool(true)]))
+    );
+    // Field order is not kept: `serde_json`'s map sorts the names unless `preserve_order` is on.
+    let names: Vec<&str> = parsed
+        .obj()
+        .expect("an object")
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .collect();
+    assert_eq!(names, vec!["m_Count", "m_Flags", "m_Name", "m_Weight"]);
+    assert!(from_json(&Value::Null).is_err());
 }
 
 #[cfg(test)]

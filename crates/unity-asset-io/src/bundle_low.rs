@@ -7,9 +7,10 @@
 //! Deletion lives in [`crate::bundle_delete`]; this module only reads and renames.
 
 use crate::bundle::Bundle;
-use crate::serialized::ObjectEntry;
+use crate::serialized::{ObjectEntry, ObjectMut};
 use crate::value::Val;
 use anyhow::{Context, Result};
+use std::collections::BTreeMap;
 
 /// One object, named the way a bundle holds it: which file, and its path id.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -39,6 +40,59 @@ impl Bundle {
                 path_id: entry.path_id,
             })
             .collect()
+    }
+
+    /// Every object of `class_id`, in file and table order.
+    pub fn objects_of_class(&self, class_id: i32) -> Vec<ObjectRef> {
+        self.iter_objects()
+            .filter(|(_, entry)| entry.class_id == class_id)
+            .map(|(file, entry)| ObjectRef {
+                file,
+                path_id: entry.path_id,
+            })
+            .collect()
+    }
+
+    /// Every object whose class is called `name` (`Mesh`, `Texture2D`, ...).
+    pub fn objects_of_type(&self, name: &str) -> Vec<ObjectRef> {
+        self.iter_objects()
+            .filter(|(file, entry)| {
+                self.files()
+                    .get(*file)
+                    .is_some_and(|serialized| serialized.class_name(entry.class_id) == name)
+            })
+            .map(|(file, entry)| ObjectRef {
+                file,
+                path_id: entry.path_id,
+            })
+            .collect()
+    }
+
+    /// How many objects of each class the whole bundle holds.
+    pub fn class_counts(&self) -> BTreeMap<i32, usize> {
+        let mut counts = BTreeMap::new();
+        for (_, entry) in self.iter_objects() {
+            *counts.entry(entry.class_id).or_insert(0) += 1;
+        }
+        counts
+    }
+
+    /// The name of each streamed resource (`.resS`) node.
+    pub fn resource_names(&self) -> Vec<String> {
+        self.resources()
+            .map(|(node, _)| node.path.clone())
+            .collect()
+    }
+
+    /// The object a raw `(m_FileID, m_PathID)` pair names, seen from `file`.
+    pub fn resolve_pptr(&self, file: usize, file_id: i64, path_id: i64) -> Option<ObjectRef> {
+        let externals = externals_of(self, file);
+        resolve(file, &externals, file_id, path_id)
+    }
+
+    /// An object's fields, for writing them back with [`ObjectMut::set_val`].
+    pub fn object_mut(&mut self, id: ObjectRef) -> Option<ObjectMut<'_>> {
+        self.file_mut(id.file)?.object_mut(id.path_id)
     }
 
     /// The object table row for `id`.
@@ -119,16 +173,9 @@ impl Bundle {
             .object_mut(id.path_id)
             .with_context(|| format!("no object {} in file {}", id.path_id, id.file))?;
         let mut value = object.read_val()?;
-        let fields = match &mut value {
-            Val::Obj(fields) => fields,
-            _ => anyhow::bail!("the object is not a field tree"),
-        };
-        let field = fields
-            .iter_mut()
-            .find(|(key, _)| key == "m_Name")
-            .map(|(_, field)| field)
-            .context("the object has no m_Name")?;
-        *field = Val::Str(name.to_string());
+        if !value.set("m_Name", Val::Str(name.to_string())) {
+            anyhow::bail!("the object has no m_Name");
+        }
         object.set_val(&value)?;
         Ok(true)
     }

@@ -121,6 +121,19 @@ impl<'a> Resolver<'a> {
             .ok_or_else(|| anyhow!("no object {} in file {target}", ptr.path_id))
     }
 
+    /// Follow `ptr` as seen from file `from_file`, or `None`.
+    ///
+    /// The same as [`Self::resolve`] for tools that follow optional links (`m_Father`,
+    /// `m_GameObject`, `m_Skeleton`): a null pointer, or one into a file that is not part of the
+    /// bundle, is `None` instead of an error.
+    pub fn resolve_opt(&self, from_file: usize, ptr: PPtr) -> Option<Object<'a>> {
+        if ptr.is_null() {
+            return None;
+        }
+        let target = self.target_file(from_file, ptr.file_id).ok()?;
+        self.find(target, ptr.path_id)
+    }
+
     fn target_file(&self, from_file: usize, file_id: i32) -> Result<usize> {
         if file_id == 0 {
             return Ok(from_file);

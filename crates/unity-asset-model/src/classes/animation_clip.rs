@@ -88,6 +88,25 @@ const LEGACY_CURVES: [&str; 7] = [
 ];
 
 impl AnimationClip {
+    /// Every `GenericBinding`, in the order Unity stored them.
+    pub fn bindings(&self) -> impl Iterator<Item = &GenericBinding> {
+        self.binding.bindings.iter()
+    }
+
+    /// The binding that animates the transform whose CRC-32 is `path`.
+    ///
+    /// The first match wins: several bindings may share a path when a clip animates more than one
+    /// property of the same transform, so a tool that wants all of them walks [`Self::bindings`]
+    /// and filters on `path` and `attribute`.
+    pub fn binding(&self, path: u32) -> Option<&GenericBinding> {
+        self.bindings().find(|binding| binding.path == path)
+    }
+
+    /// Every binding that animates the transform whose CRC-32 is `path`.
+    pub fn bindings_of(&self, path: u32) -> impl Iterator<Item = &GenericBinding> {
+        self.bindings().filter(move |binding| binding.path == path)
+    }
+
     /// Lengths of the legacy curve lists (`m_RotationCurves`, `m_FloatCurves`, ...).
     pub fn legacy_curve_counts(&self) -> Vec<(&'static str, usize)> {
         LEGACY_CURVES

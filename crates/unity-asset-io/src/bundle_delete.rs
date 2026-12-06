@@ -361,6 +361,132 @@ fn remove_rows(bundle: &mut Bundle, targets: &[Target]) -> usize {
     removed
 }
 
+impl Bundle {
+    /// Rewrite `PPtr`s by asking a callback, without naming targets first.
+    ///
+    /// [`Bundle::rewrite_references`] only touches pointers that name one of a fixed set of
+    /// targets. This walks **every** pointer in every object instead: the callback sees the
+    /// holding object, the field path and the raw `(m_FileID, m_PathID)`, and returns the ids to
+    /// write — or `None` to leave that pointer alone. Returns how many pointers it wrote.
+    ///
+    /// A pointer is rewritten in place, so an object that has no pointer left untouched keeps its
+    /// bytes.
+    pub fn map_references<F>(&mut self, mut map: F) -> Result<usize>
+    where
+        F: FnMut(&Reference<'_>, i64, i64) -> Option<Replacement>,
+    {
+        let mut written = 0;
+        for file in 0..self.files().len() {
+            let Some(serialized) = self.files().get(file) else {
+                continue;
+            };
+            let ids: Vec<i64> = serialized
+                .objects()
+                .iter()
+                .map(|entry| entry.path_id)
+                .collect();
+            for path_id in ids {
+                let prepared = {
+                    let Some(serialized) = self.files().get(file) else {
+                        break;
+                    };
+                    let Some(entry) = serialized
+                        .objects()
+                        .iter()
+                        .find(|entry| entry.path_id == path_id)
+                    else {
+                        continue;
+                    };
+                    let class = serialized
+                        .type_of(entry)
+                        .map(|kind| serialized.class_name(kind.class_id));
+                    match serialized.read_object(entry) {
+                        Ok(mut value) => {
+                            let holder = Object {
+                                file,
+                                path_id,
+                                class,
+                                name: name_of(&value),
+                            };
+                            let mut path = Vec::new();
+                            let mut count = 0usize;
+                            if map_pointers(&mut value, &holder, &mut path, &mut map, &mut count) {
+                                Some((value, count))
+                            } else {
+                                None
+                            }
+                        }
+                        Err(_) => None,
+                    }
+                };
+                let Some((value, count)) = prepared else {
+                    continue;
+                };
+                if let Some(mut object) = self
+                    .file_mut(file)
+                    .and_then(|file| file.object_mut(path_id))
+                {
+                    object.set_val(&value)?;
+                }
+                written += count;
+            }
+        }
+        Ok(written)
+    }
+}
+
+/// Walk `value` asking `map` about each `PPtr`. Returns whether anything changed.
+fn map_pointers<F>(
+    value: &mut Val,
+    holder: &Object,
+    path: &mut Vec<String>,
+    map: &mut F,
+    written: &mut usize,
+) -> bool
+where
+    F: FnMut(&Reference<'_>, i64, i64) -> Option<Replacement>,
+{
+    match value {
+        Val::Obj(fields) => {
+            if let Some((file_id, path_id)) = reference_of(fields) {
+                let asked = Reference {
+                    holder: holder.clone(),
+                    path,
+                };
+                let Some(replacement) = map(&asked, file_id, path_id) else {
+                    return false;
+                };
+                for (name, field) in fields.iter_mut() {
+                    match name.as_str() {
+                        "m_FileID" => *field = Val::Int(replacement.file_id),
+                        "m_PathID" => *field = Val::Int(replacement.path_id),
+                        _ => {}
+                    }
+                }
+                *written += 1;
+                return true;
+            }
+            let mut changed = false;
+            for (name, field) in fields.iter_mut() {
+                path.push(name.clone());
+                changed |= map_pointers(field, holder, path, map, written);
+                path.pop();
+            }
+            changed
+        }
+        Val::Arr(items) => {
+            let mut changed = false;
+            for (index, item) in items.iter_mut().enumerate() {
+                path.push(format!("[{index}]"));
+                changed |= map_pointers(item, holder, path, map, written);
+                path.pop();
+            }
+            changed
+        }
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

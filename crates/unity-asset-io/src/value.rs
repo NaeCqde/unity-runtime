@@ -68,6 +68,46 @@ impl Val {
         Some(cur)
     }
 
+    /// A field of a struct value, for editing.
+    pub fn get_mut(&mut self, name: &str) -> Option<&mut Val> {
+        match self {
+            Val::Obj(fields) => fields
+                .iter_mut()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value),
+            _ => None,
+        }
+    }
+
+    /// Replace a field of a struct value, or add it at the end when it has none.
+    ///
+    /// Returns whether an existing field was replaced. A non-struct value is left alone and
+    /// returns `false`.
+    pub fn set(&mut self, name: &str, value: Val) -> bool {
+        match self {
+            Val::Obj(fields) => match fields.iter_mut().find(|(key, _)| key == name) {
+                Some((_, slot)) => {
+                    *slot = value;
+                    true
+                }
+                None => {
+                    fields.push((name.to_string(), value));
+                    false
+                }
+            },
+            _ => false,
+        }
+    }
+
+    /// Follow a chain of field names, for editing.
+    pub fn dig_mut(&mut self, path: &[&str]) -> Option<&mut Val> {
+        let mut cur = self;
+        for name in path {
+            cur = cur.get_mut(name)?;
+        }
+        Some(cur)
+    }
+
     /// The elements of a generic array.
     pub fn as_arr(&self) -> Option<&[Val]> {
         match self {
