@@ -14,11 +14,12 @@ pub const PROPS_LEN: usize = 5;
 
 /// The default preset (0 fastest and biggest .. 9 slowest and smallest).
 ///
-/// `6` puts the output within a few percent of the size Unity's own encoder reaches on the
-/// fixture bundles (47381 B against Unity's 46168 B for `lzma/2022.bundle`), for ~75 ms per
-/// 372 KiB of stream. Preset `2` is 11% larger but ~12x faster (measured against VRChat's
-/// uploader), which a caller wanting that trade-off sets through [`LzmaSettings::new`].
-pub const DEFAULT_PRESET: u32 = 6;
+/// `3` trades a little size for speed: on a 125 MB stream it writes 38.54 MB in 1.8 s,
+/// against 36.84 MB in 11.3 s for preset `6`. Preset `6` lands within a few percent of the
+/// size Unity's own encoder reaches on the fixture bundles (47381 B against Unity's 46168 B
+/// for `lzma/2022.bundle`). A caller wanting another trade-off sets it through
+/// [`LzmaSettings::new`].
+pub const DEFAULT_PRESET: u32 = 3;
 
 /// The dictionary size used when the source bundle cannot tell better. Unity's own encoder
 /// writes `0x80000` (512 KiB) for the avatar bundles measured here; the default used here is

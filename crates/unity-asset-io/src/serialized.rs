@@ -97,6 +97,9 @@ pub struct SerializedFile {
     range: Range<usize>,
     /// `(byte_start, byte_size)` of every object as parsed, parallel to `objects`.
     extents: Vec<(u64, u32)>,
+    /// `(byte_start, byte_size)` of objects dropped by [`Self::remove`], so the writer can
+    /// leave their bytes out of the data section.
+    removed_extents: Vec<(u64, u32)>,
     /// Replacement bodies set through [`ObjectMut`], keyed by path id.
     replaced: HashMap<i64, Vec<u8>>,
 }
@@ -197,6 +200,32 @@ impl SerializedFile {
             return Some(body);
         }
         self.original_bytes(obj)
+    }
+
+    /// Drop objects from this file: their bodies are not written again, and the metadata
+    /// (the object table) is rebuilt without them.
+    ///
+    /// References to them are left alone: a caller that wants a consistent file nulls those
+    /// first (see [`Bundle::delete_objects`]). Returns how many entries went.
+    pub fn remove(&mut self, path_ids: &[i64]) -> usize {
+        let objects = std::mem::take(&mut self.objects);
+        let extents = std::mem::take(&mut self.extents);
+        let mut removed = 0;
+        let mut kept_objects = Vec::with_capacity(objects.len());
+        let mut kept_extents = Vec::with_capacity(extents.len());
+        for (object, extent) in objects.into_iter().zip(extents) {
+            if path_ids.contains(&object.path_id) {
+                self.replaced.remove(&object.path_id);
+                self.removed_extents.push(extent);
+                removed += 1;
+            } else {
+                kept_objects.push(object);
+                kept_extents.push(extent);
+            }
+        }
+        self.objects = kept_objects;
+        self.extents = kept_extents;
+        removed
     }
 
     /// The object's bytes as stored in the parsed file, ignoring [`ObjectMut`] replacements.

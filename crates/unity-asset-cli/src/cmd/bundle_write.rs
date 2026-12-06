@@ -1,10 +1,12 @@
 //! `unity-asset bundle write` and `unity-asset bundle roundtrip`: repack a bundle, check the repack.
 
+use crate::cli;
 use crate::output::{human_size, print_json};
 use crate::write;
 use anyhow::{bail, Result};
 use serde_json::{json, Value};
 use std::path::Path;
+use unity_asset_io::lzma::LzmaSettings;
 use unity_asset_io::sha256::sha256_hex;
 use unity_asset_io::{Bundle, Compression, WriteOptions};
 
@@ -19,7 +21,7 @@ pub fn parse_compression(name: &str) -> Result<Compression> {
     }
 }
 
-fn compression_name(c: Compression) -> &'static str {
+pub fn compression_name(c: Compression) -> &'static str {
     match c {
         Compression::None => "none",
         Compression::Lz4 => "lz4",
@@ -37,12 +39,26 @@ fn repack(bundle: &Bundle, options: &WriteOptions) -> Result<Vec<u8>> {
 }
 
 /// Fresh options: every block is recompressed with `compression`.
-fn options(compression: Compression) -> WriteOptions {
+///
+/// `--preset` and `--block-size` override the defaults; `inherit_lzma_dict` stays on, so a
+/// rewritten block keeps the window the source was encoded with unless the caller asks.
+fn plain(compression: Compression) -> WriteOptions {
     WriteOptions {
         compression,
         reuse_blocks: false,
         ..WriteOptions::default()
     }
+}
+
+fn options(args: &cli::BundleWriteArgs, compression: Compression) -> WriteOptions {
+    let mut options = plain(compression);
+    if let Some(preset) = args.preset {
+        options.lzma = LzmaSettings::new(preset, options.lzma.dict_size);
+    }
+    if let Some(size) = args.block_size {
+        options.block_size = size;
+    }
+    options
 }
 
 fn node_table(bundle: &Bundle) -> Vec<Value> {
@@ -74,14 +90,17 @@ fn block_summary(bundle: &Bundle) -> Value {
 }
 
 /// Run `unity-asset bundle write`.
-pub async fn run(input: &Path, output: &Path, compression: &str, json: bool) -> Result<()> {
-    let compression = parse_compression(compression)?;
+pub async fn run(args: &cli::BundleWriteArgs, json: bool) -> Result<()> {
+    let input: &Path = &args.input;
+    let output: &Path = &args.output;
+    let compression = parse_compression(&args.compression)?;
+    let options = options(args, compression);
     let destination = write::destination(output, json)?;
     // Read once into memory: `-` (stdin) and pipes have no length to stat and no offset to
     // return to, and the input hash must cover exactly the bytes that were parsed.
     let raw = crate::input::bytes_async(input).await?;
     let bundle = Bundle::from_vec(raw.clone())?;
-    let bytes = repack(&bundle, &options(compression))?;
+    let bytes = repack(&bundle, &options)?;
     let report = write::write_bytes(&destination, &bytes, None)?;
     let in_len = raw.len() as u64;
     let (in_sha, out_sha) = (sha256_hex(&raw), sha256_hex(&bytes));
@@ -128,9 +147,9 @@ pub async fn roundtrip(input: &Path, compression: &str, json: bool) -> Result<()
     let raw = crate::input::bytes_async(input).await?;
     let bundle = Bundle::from_vec(raw.clone())?;
     let identical_file = repack(&bundle, &WriteOptions::like(&bundle))? == raw;
-    let bytes = repack(&bundle, &options(compression))?;
+    let bytes = repack(&bundle, &plain(compression))?;
     let again = Bundle::from_bytes(&bytes)?;
-    let same_twice = repack(&again, &options(compression))? == bytes;
+    let same_twice = repack(&again, &plain(compression))? == bytes;
     let mut nodes = Vec::new();
     for (a, b) in bundle.nodes().iter().zip(again.nodes()) {
         let (x, y) = (bundle.node_bytes(a), again.node_bytes(b));

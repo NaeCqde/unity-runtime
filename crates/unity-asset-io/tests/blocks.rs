@@ -1,7 +1,7 @@
 //! Reading a bundle one storage block at a time (the writer reuses the bytes of the blocks
 //! whose contents did not change).
 
-use unity_asset_io::{Bundle, Compression, LzmaSettings};
+use unity_asset_io::{Bundle, Compression, LzmaSettings, WriteOptions};
 
 fn be_u32(v: u32) -> [u8; 4] {
     v.to_be_bytes()
@@ -106,4 +106,41 @@ fn an_lzma_block_is_decompressed_on_demand() {
         );
         assert_eq!(bundle.packed_block(index), Some(packed[index].as_slice()));
     }
+}
+
+/// A codec that cannot beat the bytes it read stores the chunk and labels the block `None`
+/// (LZMA included: pseudo-random data does not shrink).
+#[test]
+fn lzma_stores_chunks_it_cannot_shrink() {
+    let mut x: u32 = 0x1234_5678;
+    let chunk: Vec<u8> = (0..128 * 1024)
+        .map(|_| {
+            x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (x >> 24) as u8
+        })
+        .collect();
+    let (raw, _) = bundle_of(std::slice::from_ref(&chunk), Compression::Lzma);
+    let bundle = Bundle::from_vec_unparsed(raw).expect("open");
+
+    let options = WriteOptions {
+        compression: Compression::Lzma,
+        block_size: 0,
+        reuse_blocks: false,
+        ..WriteOptions::default()
+    };
+    let out = bundle.to_bytes(&options).expect("write");
+    let again = Bundle::from_vec_unparsed(out).expect("re-open");
+
+    let block = &again.blocks()[0];
+    assert_eq!(
+        block.flags & 0x3F,
+        0,
+        "a block that did not shrink is stored"
+    );
+    assert_eq!(block.compressed_size, chunk.len() as u32);
+    assert_eq!(
+        again.block_bytes(0).as_deref(),
+        Some(chunk.as_slice()),
+        "the stored bytes are the originals"
+    );
 }

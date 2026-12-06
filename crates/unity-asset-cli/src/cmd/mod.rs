@@ -1,6 +1,7 @@
 //! One module per subcommand.
 
 pub mod anims;
+pub mod bundle_delete;
 pub mod bundle_write;
 pub mod diff;
 pub mod extract;

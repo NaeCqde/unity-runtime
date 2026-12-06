@@ -24,6 +24,7 @@
 pub mod bundle;
 #[cfg(feature = "async")]
 mod bundle_async;
+pub mod bundle_delete;
 pub mod bundle_edit;
 pub mod bundle_table;
 pub mod bundle_write;

@@ -63,7 +63,7 @@ impl Default for WriteOptions {
     fn default() -> Self {
         WriteOptions {
             compression: Compression::Lz4,
-            block_size: DEFAULT_BLOCK_SIZE,
+            block_size: 0,
             preserve_node_order: true,
             reuse_blocks: true,
             info_flag_bits: None,
@@ -292,12 +292,15 @@ impl Bundle {
         let packed = compress_chunks_with(&chunks, options.compression, lzma)?;
         let mut stored_raw = 0;
         for ((n, chunk), bytes) in todo.into_iter().zip(packed) {
-            let (mode, bytes) = if options.compression.is_lz4() && bytes.len() >= chunk.len() {
-                stored_raw += 1;
-                (Compression::None, chunk.to_vec())
-            } else {
-                (options.compression, bytes)
-            };
+            // A codec that cannot beat the bytes it read wastes time and space: store the
+            // chunk and label the block `None`, for every codec (LZMA included).
+            let (mode, bytes) =
+                if options.compression != Compression::None && bytes.len() >= chunk.len() {
+                    stored_raw += 1;
+                    (Compression::None, chunk.to_vec())
+                } else {
+                    (options.compression, bytes)
+                };
             slots[n] = Some(Packed {
                 info: BlockInfo {
                     uncompressed_size: u32::try_from(chunk.len()).context("block size")?,

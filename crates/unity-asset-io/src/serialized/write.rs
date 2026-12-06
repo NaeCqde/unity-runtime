@@ -35,7 +35,7 @@ enum Pad {
 }
 
 struct Step {
-    pad: Pad,
+    pads: Vec<Pad>,
     index: usize,
 }
 
@@ -43,8 +43,31 @@ struct Plan {
     steps: Vec<Step>,
     starts: Vec<u64>,
     sizes: Vec<u32>,
-    tail: Range<usize>,
+    tail: Vec<Range<usize>>,
     data_len: usize,
+}
+
+/// The parts of `range` that are not covered by a removed object's extent.
+fn without_removed(range: Range<usize>, removed: &[(usize, usize)]) -> Vec<Range<usize>> {
+    let mut out = Vec::new();
+    let mut at = range.start;
+    for &(start, len) in removed {
+        let end = start.saturating_add(len);
+        if end <= at || start >= range.end {
+            continue;
+        }
+        if start > at {
+            out.push(at..start.min(range.end));
+        }
+        at = end.max(at);
+        if at >= range.end {
+            break;
+        }
+    }
+    if at < range.end {
+        out.push(at..range.end);
+    }
+    out
 }
 
 impl SerializedFile {
@@ -81,15 +104,19 @@ impl SerializedFile {
         };
         let data = self.raw().get(usize::try_from(self.data_offset)?..);
         for step in &plan.steps {
-            match &step.pad {
-                Pad::Copy(r) => w.bytes(data.and_then(|d| d.get(r.clone())).context("padding")?),
-                Pad::Zeros(n) => w.zeros(*n),
+            for pad in &step.pads {
+                match pad {
+                    Pad::Copy(r) => {
+                        w.bytes(data.and_then(|d| d.get(r.clone())).context("padding")?)
+                    }
+                    Pad::Zeros(n) => w.zeros(*n),
+                }
             }
             w.bytes(self.body(step.index, &bodies, data)?);
         }
-        if !plan.tail.is_empty() {
+        for range in &plan.tail {
             w.bytes(
-                data.and_then(|d| d.get(plan.tail.clone()))
+                data.and_then(|d| d.get(range.clone()))
                     .context("tail")?,
             );
         }
@@ -140,10 +167,21 @@ impl SerializedFile {
             steps: Vec::with_capacity(n),
             starts: vec![0; n],
             sizes: vec![0; n],
-            tail: 0..0,
+            tail: Vec::new(),
             data_len: 0,
         };
         let stored_len = self.raw().len().saturating_sub(self.data_offset as usize);
+        let mut removed: Vec<(usize, usize)> = self
+            .removed_extents
+            .iter()
+            .filter_map(|&(start, size)| {
+                Some((
+                    usize::try_from(start).ok()?,
+                    usize::try_from(size).ok()?,
+                ))
+            })
+            .collect();
+        removed.sort_unstable();
         let mut prev_end = 0u64;
         let mut cursor = 0u64;
         for &i in &order {
@@ -155,24 +193,30 @@ impl SerializedFile {
                 );
             }
             let gap = usize::try_from(prev_end)?..usize::try_from(start)?;
+            let kept = without_removed(gap.clone(), &removed);
+            let kept_len: usize = kept.iter().map(Range::len).sum();
             let shift = cursor as i64 - prev_end as i64;
-            let pad = if shift % OBJECT_ALIGN as i64 == 0 || start % OBJECT_ALIGN != 0 {
-                cursor += gap.len() as u64;
-                Pad::Copy(gap)
+            let removed_in_gap = i64::try_from(gap.len() - kept_len).unwrap_or(i64::MAX);
+            let pads = if start % OBJECT_ALIGN != 0
+                || (shift - removed_in_gap) % OBJECT_ALIGN as i64 == 0
+            {
+                cursor += kept_len as u64;
+                kept.into_iter().map(Pad::Copy).collect()
             } else {
                 let zeros = (cursor.next_multiple_of(OBJECT_ALIGN) - cursor) as usize;
                 cursor += zeros as u64;
-                Pad::Zeros(zeros)
+                vec![Pad::Zeros(zeros)]
             };
             plan.starts[i] = cursor;
             plan.sizes[i] = self.body_len(i, edits)?;
             cursor += u64::from(plan.sizes[i]);
             prev_end = start + u64::from(size);
-            plan.steps.push(Step { pad, index: i });
+            plan.steps.push(Step { pads, index: i });
         }
         let tail_start = usize::try_from(prev_end)?.min(stored_len);
-        plan.tail = tail_start..stored_len;
-        plan.data_len = cursor as usize + plan.tail.len();
+        plan.tail = without_removed(tail_start..stored_len, &removed);
+        let tail_len: usize = plan.tail.iter().map(Range::len).sum();
+        plan.data_len = cursor as usize + tail_len;
         Ok(plan)
     }
 

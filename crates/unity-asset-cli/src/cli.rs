@@ -319,6 +319,27 @@ pub enum BundleCmd {
     /// Read, write and read again; report per-node and per-object equality (exit 1 on a
     /// difference).
     Roundtrip(BundleRoundtripArgs),
+    /// Delete objects from a bundle, nulling every reference to them.
+    Delete(BundleDeleteArgs),
+}
+
+/// The arguments of `unity-asset bundle delete`.
+#[derive(Args, Debug)]
+pub struct BundleDeleteArgs {
+    /// The input bundle.
+    pub input: PathBuf,
+    /// Path id to delete; repeat for more than one.
+    #[arg(long = "path-id", value_name = "ID", required = true)]
+    pub path_id: Vec<i64>,
+    /// SerializedFile to delete from (0 is the first).
+    #[arg(long, value_name = "INDEX")]
+    pub file: Option<usize>,
+    /// The bundle to write (default: `output.unity3d`).
+    #[arg(long, value_name = "FILE")]
+    pub out: Option<PathBuf>,
+    /// Block compression: none, lz4 or lzma.
+    #[arg(long, default_value = "lz4")]
+    pub compression: String,
 }
 
 /// The arguments of `unity-asset bundle write`.
@@ -331,6 +352,12 @@ pub struct BundleWriteArgs {
     /// Block compression: none, lz4 or lzma.
     #[arg(long, default_value = "lz4")]
     pub compression: String,
+    /// LZMA preset, 0 (fastest, largest) to 9 (slowest, smallest).
+    #[arg(long)]
+    pub preset: Option<u32>,
+    /// Uncompressed bytes per storage block; 0 stores the whole stream as one block.
+    #[arg(long, value_name = "BYTES")]
+    pub block_size: Option<usize>,
 }
 
 /// The arguments of `unity-asset bundle roundtrip`.

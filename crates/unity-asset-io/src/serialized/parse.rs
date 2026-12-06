@@ -126,6 +126,7 @@ pub(super) fn parse_header(node_name: &str, bytes: &[u8]) -> Result<SerializedFi
         data: Arc::new(Vec::new()),
         range: 0..0,
         extents,
+        removed_extents: Vec::new(),
         replaced: HashMap::new(),
     })
 }

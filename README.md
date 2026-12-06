@@ -68,6 +68,7 @@ Unity のアセットバンドル(UnityFS)と Unity プロジェクトのテキ�
 | `unity-asset extract <BUNDLE> [--out <DIR>]` | SerializedFile のノードとリソースノードを、マニフェストと一緒に書き出す(既定 `output/`) |
 | `unity-asset package <BUNDLE>` | バンドルを `.unitypackage` に戻す(既定 `output.unitypackage`)。`--assets-dir [DIR]` でプロジェクトツリーも書く(DIR を省くと `output`)。`--shader-map` / `--script-map` は同梱の表に合成する(同じ名前は指定した方が勝つ) |
 | `unity-asset bundle write <IN> <OUT>` | 読み直して再シリアライズし、再圧縮する。ノード表とハッシュを表示 |
+| `unity-asset bundle delete <IN> --path-id <ID>...` | オブジェクトを消し、それを指す PPtr を 0/0 にする。`--file` で対象の SerializedFile、`--out` で出力先(既定は `output.unity3d`)、`--compression` は none/lz4/lzma |
 | `unity-asset bundle roundtrip <BUNDLE>` | 書いて読み直し、ノードとオブジェクトが一致するか報告 |
 | `unity-asset retarget <IN> <OUT> --to <V>` | 別の Unity バージョンに変換する |
 | `unity-asset retarget check <BUNDLE> --at <V>` | 変換せず、対象バージョンと合わない箇所を報告する |
