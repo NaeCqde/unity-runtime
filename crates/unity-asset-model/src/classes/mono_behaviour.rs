@@ -5,7 +5,7 @@ use crate::fields::{get_bool, get_model, Model, Residual};
 use crate::object::Class;
 use crate::types::PPtr;
 use anyhow::Result;
-use unity_asset_io::Val;
+use unity_asset_io::{Reader, Val};
 
 /// A typed `MonoBehaviour`. The script-defined fields stay as a generic tree in `rest`.
 #[derive(Clone, Debug, PartialEq)]
@@ -33,6 +33,18 @@ impl MonoBehaviour {
     /// One script-defined field by name.
     pub fn field(&self, name: &str) -> Option<&Val> {
         self.rest.get(name)
+    }
+
+    /// `m_Script`'s path id, read from a body without a type tree.
+    ///
+    /// `m_Enabled` (one byte) is followed by three bytes of alignment before the pointer, so
+    /// `m_Script` sits at 16, not 13.
+    pub fn script_from_bytes(body: &[u8]) -> Result<i64> {
+        let mut r = Reader::new(body);
+        r.skip(12)?; // m_GameObject
+        r.skip(4)?; // m_Enabled and its three bytes of alignment
+        r.i32()?; // m_Script.m_FileID
+        r.i64() // m_Script.m_PathID
     }
 }
 
@@ -62,4 +74,46 @@ impl Model for MonoBehaviour {
 
 impl Class for MonoBehaviour {
     const CLASS_ID: i32 = ids::MONO_BEHAVIOUR;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fields::{i, obj};
+
+    #[test]
+    fn reads_the_script_of_a_body_without_a_tree() {
+        let mut b = Vec::new();
+        b.extend_from_slice(&[0u8; 12]); // m_GameObject
+        b.push(1); // m_Enabled
+        b.extend_from_slice(&[0u8; 3]); // alignment
+        b.extend_from_slice(&0i32.to_le_bytes()); // m_Script.m_FileID
+        b.extend_from_slice(&12345i64.to_le_bytes()); // m_Script.m_PathID
+        b.extend_from_slice(&[0xffu8; 8]); // the script-defined fields that follow
+        assert_eq!(MonoBehaviour::script_from_bytes(&b).expect("script"), 12345);
+    }
+
+    #[test]
+    fn a_truncated_body_is_an_error() {
+        assert!(MonoBehaviour::script_from_bytes(&[0u8; 15]).is_err());
+    }
+
+    #[test]
+    fn type_tree_path_still_reads_the_script() {
+        let v = obj(vec![
+            (
+                "m_GameObject",
+                obj(vec![("m_FileID", i(0)), ("m_PathID", i(0))]),
+            ),
+            ("m_Enabled", Val::Bool(true)),
+            (
+                "m_Script",
+                obj(vec![("m_FileID", i(0)), ("m_PathID", i(12345))]),
+            ),
+        ]);
+        let mb = MonoBehaviour::from_val(&v).expect("mono behaviour");
+        assert!(mb.enabled);
+        assert_eq!(mb.script.path_id, 12345);
+        assert!(mb.fields().is_empty());
+    }
 }

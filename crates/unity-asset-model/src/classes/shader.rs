@@ -10,6 +10,8 @@ use crate::fields::{
 };
 use crate::object::Class;
 use anyhow::{anyhow, Result};
+use unity_asset_codec::dxbc::{find_containers, Program};
+use unity_asset_io::compression::{self, Compression};
 use unity_asset_io::Val;
 
 /// One entry of `m_PropInfo.m_Props` (`SerializedProperty`).
@@ -203,7 +205,385 @@ impl Class for Shader {
     const CLASS_ID: i32 = ids::SHADER;
 }
 
+/// A nested shader program table: one row per entry, one value per pass/stage inside it.
+type Table = Vec<Vec<u32>>;
+
+/// The most bytes one segment may claim to decompress to, and the most all segments of a body
+/// may claim together. The tables are attacker-controlled, so a small body must not be able to
+/// ask for an unbounded allocation.
+const MAX_PROGRAM_BYTES: usize = 256 << 20;
+
+/// LZ4 cannot expand a block by more than about 256×: every input byte can add at most 255 bytes
+/// to a match length. A larger `decompressedLengths` entry is not a real block.
+const LZ4_MAX_RATIO: usize = 256;
+
+/// How far the fallback scan looks for the program tables. The known layouts put them right
+/// after `m_Name`, so this only bounds the work a malformed body can cause.
+const MAX_TABLE_SCAN: usize = 64 << 10;
+
+/// Where the program tables of a Shader body sit.
+struct Tables {
+    offsets: Table,
+    compressed: Table,
+    decompressed: Table,
+    /// Offset of the bytecode blob inside the body.
+    blob_start: usize,
+    /// `compressedBlob`'s byte length.
+    blob_len: usize,
+}
+
+fn u32_at(d: &[u8], at: usize) -> Option<u32> {
+    let b = d.get(at..at.checked_add(4)?)?;
+    Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+/// Read a nested `vector<vector<u32>>` at `at`: `(table, next offset)`.
+fn table_at(d: &[u8], at: usize) -> Option<(Table, usize)> {
+    let mut p = at;
+    let n = u32_at(d, p)? as usize;
+    p += 4;
+    if n > 32 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        let k = u32_at(d, p)? as usize;
+        p += 4;
+        if k > 64 || p + 4 * k > d.len() {
+            return None;
+        }
+        let mut row = Vec::with_capacity(k);
+        for j in 0..k {
+            row.push(u32_at(d, p + 4 * j)?);
+        }
+        p += 4 * k;
+        out.push(row);
+    }
+    Some((out, p))
+}
+
+/// The three tables and the bytecode blob starting at `at`, when they are consistent.
+fn tables_at(body: &[u8], at: usize) -> Option<Tables> {
+    let (offsets, p1) = table_at(body, at)?;
+    let (compressed, p2) = table_at(body, p1)?;
+    let (decompressed, p3) = table_at(body, p2)?;
+    if offsets.is_empty() || compressed.len() != offsets.len() {
+        return None;
+    }
+    if decompressed.len() != offsets.len() || offsets.iter().any(|row| row.is_empty()) {
+        return None;
+    }
+    let len = u32_at(body, p3)? as usize;
+    let blob_start = p3 + 4;
+    if len == 0 || blob_start.checked_add(len)? > body.len() {
+        return None;
+    }
+    // Every entry must point inside the bytecode; together they tile it exactly. Overlapping
+    // or repeated ranges would make the same bytes decompress many times, so they are not a
+    // table a writer produced.
+    let mut ranges = Vec::new();
+    let mut total = 0usize;
+    for (o, c) in offsets.iter().zip(&compressed) {
+        if o.len() != c.len() {
+            return None;
+        }
+        for (&off, &cl) in o.iter().zip(c) {
+            let start = off as usize;
+            let stop = start.checked_add(cl as usize)?;
+            if cl == 0 || stop > len {
+                return None;
+            }
+            total = total.checked_add(cl as usize)?;
+            ranges.push((start, stop));
+        }
+    }
+    if total != len {
+        return None;
+    }
+    ranges.sort_unstable();
+    let mut cursor = 0usize;
+    for (start, stop) in ranges {
+        if start != cursor {
+            return None;
+        }
+        cursor = stop;
+    }
+    if cursor != len {
+        return None;
+    }
+    Some(Tables {
+        offsets,
+        compressed,
+        decompressed,
+        blob_start,
+        blob_len: len,
+    })
+}
+
+/// Locate `offsets` / `compressedLengths` / `decompressedLengths` / `compressedBlob`.
+///
+/// The body is `m_Name` followed by the shader bytecode tables in a fixed order (`platforms` is
+/// present in newer versions only; the fields after the bytecode are ignored).
+fn find_tables(body: &[u8]) -> Option<Tables> {
+    let n = u32_at(body, 0)? as usize;
+    let base = (4 + n).div_ceil(4) * 4;
+    for skip_platforms in [4usize, 0] {
+        if let Some(t) = tables_at(body, base + skip_platforms) {
+            return Some(t);
+        }
+    }
+    // Fall back to a scan when the body layout differs from the known one. A body can be
+    // attacker-sized, so the scan is bounded rather than quadratic in its length.
+    let scan = body.len().min(MAX_TABLE_SCAN).saturating_sub(16);
+    (0..scan).find_map(|at| tables_at(body, at))
+}
+
+impl Tables {
+    /// The stored bytecode of the body.
+    fn blob<'a>(&self, body: &'a [u8]) -> &'a [u8] {
+        &body[self.blob_start..self.blob_start + self.blob_len]
+    }
+
+    /// Every decompressed segment: `(table row, bytes)` in table order.
+    fn segments(&self, body: &[u8]) -> Result<Vec<(usize, Vec<u8>)>> {
+        let blob = self.blob(body);
+        let mut out = Vec::new();
+        let mut total = 0usize;
+        for (row, offs) in self.offsets.iter().enumerate() {
+            for (stage, &off) in offs.iter().enumerate() {
+                let cl = *self
+                    .compressed
+                    .get(row)
+                    .and_then(|v| v.get(stage))
+                    .ok_or_else(|| anyhow!("missing compressedLengths[{row}][{stage}]"))?
+                    as usize;
+                let dl = *self
+                    .decompressed
+                    .get(row)
+                    .and_then(|v| v.get(stage))
+                    .ok_or_else(|| anyhow!("missing decompressedLengths[{row}][{stage}]"))?
+                    as usize;
+                // The lengths come from the file. Reject a block that could not be LZ4 at
+                // all and one that would allocate more than a program can reasonably hold,
+                // before `decompress` reserves the buffer.
+                if dl > MAX_PROGRAM_BYTES || dl > cl.saturating_mul(LZ4_MAX_RATIO) {
+                    return Err(anyhow!(
+                        "segment {row}/{stage}: implausible decompressed length {dl} for {cl} compressed bytes"
+                    ));
+                }
+                total = total
+                    .checked_add(dl)
+                    .filter(|&t| t <= MAX_PROGRAM_BYTES)
+                    .ok_or_else(|| {
+                        anyhow!(
+                            "Shader bytecode decompresses to more than {MAX_PROGRAM_BYTES} bytes"
+                        )
+                    })?;
+                let off = off as usize;
+                let stop = off
+                    .checked_add(cl)
+                    .ok_or_else(|| anyhow!("segment {row}/{stage} overflows"))?;
+                let src = blob
+                    .get(off..stop)
+                    .ok_or_else(|| anyhow!("segment {row}/{stage} outside the shader bytecode"))?;
+                let raw = match compression::decompress(src, dl, Compression::Lz4) {
+                    Ok(raw) => raw,
+                    // Some platforms store the segment uncompressed.
+                    Err(e) => {
+                        if cl == dl {
+                            src.to_vec()
+                        } else {
+                            return Err(anyhow!("segment {row}/{stage}: lz4: {e}"));
+                        }
+                    }
+                };
+                out.push((row, raw));
+            }
+        }
+        Ok(out)
+    }
+}
+
+impl Shader {
+    /// The compiled programs of a Shader body, as `(pass index, program)` in the order the
+    /// object's program tables list them. Each block is Unity's own LZ4-deflated sub-program.
+    ///
+    /// Layout assumed: `m_Name` (an aligned string), then `offsets`, `compressedLengths` and
+    /// `decompressedLengths` (each a `vector<vector<u32>>`, one row per entry, one value per
+    /// pass/stage) and finally `compressedBlob`'s byte length and its bytes. The three tables
+    /// must tile the blob exactly, which is what locates them in a body without a type tree.
+    ///
+    /// The index returned with each program is its row of the program tables (apu calls it the
+    /// platform index); each segment is then scanned for `DXBC` containers and their `SHDR`
+    /// chunks decoded, so one row can yield several programs. A body without program tables is
+    /// an error; a body whose segments hold no `SHDR` chunk yields no programs.
+    pub fn programs_from_bytes(body: &[u8]) -> Result<Vec<(usize, Program)>> {
+        let tables = find_tables(body)
+            .ok_or_else(|| anyhow!("Shader body has no compressed program tables"))?;
+        let mut out = Vec::new();
+        for (row, raw) in tables.segments(body)? {
+            for container in find_containers(&raw) {
+                let Some(shdr) = container.chunk(b"SHDR") else {
+                    continue;
+                };
+                out.push((row, Program::parse(shdr)?));
+            }
+        }
+        Ok(out)
+    }
+}
+
 /// Default values of a property as a float array value (for display and tests).
 pub fn def_value_val(p: &ShaderProp) -> Val {
     f32s_val(&p.def_value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fields::{i, obj};
+    use unity_asset_codec::dxbc::Opcode;
+
+    /// Unity "aligned string": `i32` length, bytes, pad to 4.
+    fn astr(s: &str, out: &mut Vec<u8>) {
+        out.extend_from_slice(&(s.len() as u32).to_le_bytes());
+        out.extend_from_slice(s.as_bytes());
+        while !out.len().is_multiple_of(4) {
+            out.push(0);
+        }
+    }
+
+    fn nested(rows: &[&[u32]]) -> Vec<u8> {
+        let mut v = Vec::new();
+        v.extend_from_slice(&(rows.len() as u32).to_le_bytes());
+        for r in rows {
+            v.extend_from_slice(&(r.len() as u32).to_le_bytes());
+            for x in *r {
+                v.extend_from_slice(&x.to_le_bytes());
+            }
+        }
+        v
+    }
+
+    /// The smallest DXBC container that holds one `SHDR` chunk: `version`, `length`, `ret`.
+    fn dxbc_container() -> Vec<u8> {
+        let mut shdr = Vec::new();
+        shdr.extend_from_slice(&0x40u32.to_le_bytes()); // SM4.0
+        shdr.extend_from_slice(&3u32.to_le_bytes()); // length in words
+        shdr.extend_from_slice(&0x0100_003eu32.to_le_bytes()); // `ret`, one word
+        let total = 44 + shdr.len();
+        let mut out = Vec::new();
+        out.extend_from_slice(b"DXBC");
+        out.extend_from_slice(&[0u8; 16]); // checksum
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&(total as u32).to_le_bytes());
+        out.extend_from_slice(&1u32.to_le_bytes()); // chunk count
+        out.extend_from_slice(&36u32.to_le_bytes()); // chunk offset
+        out.extend_from_slice(b"SHDR");
+        out.extend_from_slice(&(shdr.len() as u32).to_le_bytes());
+        out.extend_from_slice(&shdr);
+        out
+    }
+
+    /// A Shader body: `m_Name`, the three tables, then the deflated blob.
+    fn body(name: &str, blob: &[u8], packed: &[u8]) -> Vec<u8> {
+        let mut b = Vec::new();
+        astr(name, &mut b);
+        b.extend_from_slice(&nested(&[&[0u32]])); // offsets
+        b.extend_from_slice(&nested(&[&[packed.len() as u32]])); // compressedLengths
+        b.extend_from_slice(&nested(&[&[blob.len() as u32]])); // decompressedLengths
+        b.extend_from_slice(&(packed.len() as u32).to_le_bytes()); // compressedBlob
+        b.extend_from_slice(packed);
+        b
+    }
+
+    #[test]
+    fn reads_one_deflated_program() {
+        let blob = dxbc_container();
+        assert!(blob.starts_with(b"DXBC"));
+        let packed = compression::compress(&blob, Compression::Lz4).expect("deflate");
+        let body = body("Hidden/Test", &blob, &packed);
+
+        // The segment comes back as the container it was deflated from.
+        let tables = find_tables(&body).expect("program tables");
+        let segments = tables.segments(&body).expect("segments");
+        assert_eq!(segments.len(), 1);
+        assert_eq!(segments[0].0, 0);
+        assert!(segments[0].1.starts_with(b"DXBC"));
+        assert_eq!(segments[0].1, blob);
+
+        let programs = Shader::programs_from_bytes(&body).expect("programs");
+        assert_eq!(programs.len(), 1);
+        assert_eq!(programs[0].0, 0);
+        assert_eq!(programs[0].1.version, 0x40);
+        assert_eq!(programs[0].1.instructions.len(), 1);
+        assert_eq!(programs[0].1.instructions[0].opcode, Opcode::Ret);
+    }
+
+    #[test]
+    fn a_body_without_tables_is_an_error() {
+        assert!(Shader::programs_from_bytes(b"not a shader").is_err());
+        assert!(Shader::programs_from_bytes(&[]).is_err());
+    }
+
+    /// A body whose tables list the same byte range twice: every byte would decompress twice.
+    #[test]
+    fn overlapping_program_tables_are_rejected() {
+        let mut b = Vec::new();
+        astr("S", &mut b);
+        b.extend_from_slice(&nested(&[&[0u32], &[0u32]]));
+        b.extend_from_slice(&nested(&[&[8u32], &[8u32]]));
+        b.extend_from_slice(&nested(&[&[8u32], &[8u32]]));
+        b.extend_from_slice(&16u32.to_le_bytes());
+        b.extend_from_slice(&[0u8; 16]);
+        assert!(tables_at(&b, 8).is_none(), "{b:?}");
+        assert!(Shader::programs_from_bytes(&b).is_err());
+    }
+
+    /// A segment that claims to decompress to far more than an LZ4 block could: the length is
+    /// rejected before a buffer for it is allocated.
+    #[test]
+    fn an_implausible_decompressed_length_is_rejected() {
+        let mut b = Vec::new();
+        astr("S", &mut b);
+        b.extend_from_slice(&nested(&[&[0u32]]));
+        b.extend_from_slice(&nested(&[&[4u32]]));
+        b.extend_from_slice(&nested(&[&[1025u32]])); // > 4 bytes × LZ4_MAX_RATIO
+        b.extend_from_slice(&4u32.to_le_bytes());
+        b.extend_from_slice(&[0u8; 4]);
+        let tables = find_tables(&b).expect("program tables");
+        let error = tables.segments(&b).expect_err("the length is not LZ4");
+        assert!(error.to_string().contains("implausible"), "{error}");
+        assert!(Shader::programs_from_bytes(&b).is_err());
+    }
+
+    /// The same Shader as [`body`], as the type-tree reader would decode it.
+    #[test]
+    fn type_tree_path_still_reads_shaders() {
+        let v = obj(vec![
+            ("m_Name", Val::Str("Hidden/Test".into())),
+            (
+                "m_ParsedForm",
+                obj(vec![
+                    ("m_Name", Val::Str("Test".into())),
+                    ("m_CustomEditorName", Val::Str(String::new())),
+                    ("m_FallbackName", Val::Str(String::new())),
+                    ("m_KeywordNames", Val::Arr(vec![Val::Str("SHADOWS".into())])),
+                    ("m_PropInfo", obj(vec![("m_Props", Val::Arr(Vec::new()))])),
+                    ("m_SubShaders", Val::Arr(Vec::new())),
+                    ("m_Dependencies", Val::Arr(Vec::new())),
+                ]),
+            ),
+            ("m_ShaderIsBaked", Val::Bool(false)),
+            ("m_DefaultMaterialIndex", i(0)),
+        ]);
+        let s = Shader::from_val(&v).expect("shader");
+        assert_eq!(s.name, "Hidden/Test");
+        assert_eq!(s.parsed_form.name, "Test");
+        assert_eq!(s.parsed_form.keyword_names, vec!["SHADOWS".to_owned()]);
+        assert!(s.parsed_form.sub_shaders.is_empty());
+        // The fields the model does not type stay in `rest`, in file order.
+        let kept: Vec<&str> = s.rest.extra().iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(kept, vec!["m_ShaderIsBaked", "m_DefaultMaterialIndex"]);
+    }
 }

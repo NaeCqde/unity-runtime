@@ -11,6 +11,7 @@ members = [
     "crates/unity-asset-textures",
     "crates/unity-asset-retarget",
     "crates/unity-asset-rig",
+    "crates/unity-asset-vrc",
     "crates/unity-asset-restore",
     "crates/unity-asset-cli",
 ]

@@ -45,6 +45,11 @@ impl<'p, 'a> Linker<'p, 'a> {
         }
     }
 
+    /// Whether asset `item` is a `.prefab`.
+    pub fn is_prefab(&self, item: usize) -> bool {
+        matches!(self.plan.items[item].kind, crate::plan::Kind::Prefab)
+    }
+
     /// Whether the pointer `v` (seen from `file`) targets an object stored in asset `item`.
     pub fn owned_by(&self, item: usize, file: usize, v: &Val) -> bool {
         target(self.resolver, file, v)
@@ -62,25 +67,30 @@ impl<'p, 'a> Linker<'p, 'a> {
         let Some(o) = target(self.resolver, file, &ptr_val(f, p)) else {
             return self.drop_ref(from, "unresolvable");
         };
-        if let Some(ow) = self.plan.owner.get(&(o.file_index, o.path_id())) {
-            if ow.item == item {
-                self.stats.local += 1;
-                return Node::file_ref(ow.local_id);
-            }
-            let to = self.plan.items[ow.item].guid;
-            self.stats.cross_asset += 1;
-            *self
-                .stats
-                .edges
-                .entry((self.plan.items[item].guid, to))
-                .or_default() += 1;
-            return Node::asset_ref(ow.local_id, to.as_str(), ow.kind);
-        }
         match o.class_id() {
-            115 => self.script(&o),
-            48 => self.shader(&o),
-            _ => self.drop_ref(from, &o.class_name()),
+            115 => self.script(item, &o),
+            48 => self.shader(item, &o),
+            _ => match self.owned_ref(item, &o) {
+                Some(n) => n,
+                None => self.drop_ref(from, &o.class_name()),
+            },
         }
+    }
+
+    fn owned_ref(&mut self, item: usize, o: &Object<'_>) -> Option<Node> {
+        let ow = self.plan.owner.get(&(o.file_index, o.path_id()))?;
+        if ow.item == item {
+            self.stats.local += 1;
+            return Some(Node::file_ref(ow.local_id));
+        }
+        let to = self.plan.items[ow.item].guid;
+        self.stats.cross_asset += 1;
+        *self
+            .stats
+            .edges
+            .entry((self.plan.items[item].guid, to))
+            .or_default() += 1;
+        Some(Node::asset_ref(ow.local_id, to.as_str(), ow.kind))
     }
 
     fn drop_ref(&mut self, from: &str, to: &str) -> Node {
@@ -92,7 +102,7 @@ impl<'p, 'a> Linker<'p, 'a> {
         Node::file_ref(0)
     }
 
-    fn script(&mut self, o: &Object<'_>) -> Node {
+    fn script(&mut self, item: usize, o: &Object<'_>) -> Node {
         let text = |v: &Val, k: &str| v.get(k).and_then(Val::as_str).unwrap_or("").to_owned();
         let v = o.read().unwrap_or(Val::Obj(Vec::new()));
         let (asm, ns, class) = (
@@ -120,6 +130,9 @@ impl<'p, 'a> Linker<'p, 'a> {
                 Node::asset_ref(r.file_id, r.guid.as_str(), 3)
             }
             None => {
+                if let Some(n) = self.owned_ref(item, o) {
+                    return n;
+                }
                 *self.unresolved.entry((asm, ns, class)).or_default() += 1;
                 self.stats.dropped += 1;
                 Node::file_ref(0)
@@ -127,7 +140,7 @@ impl<'p, 'a> Linker<'p, 'a> {
         }
     }
 
-    fn shader(&mut self, o: &Object<'_>) -> Node {
+    fn shader(&mut self, item: usize, o: &Object<'_>) -> Node {
         // Compiled shaders keep `m_Name` empty; the shader's own name is in `m_ParsedForm`.
         let parsed = o
             .read()
@@ -153,6 +166,9 @@ impl<'p, 'a> Linker<'p, 'a> {
                 Node::asset_ref(r.file_id, r.guid.as_str(), 3)
             }
             None => {
+                if let Some(n) = self.owned_ref(item, o) {
+                    return n;
+                }
                 self.missing.entry(o.path_id()).or_insert((name, 0)).1 += 1;
                 self.stats.dropped += 1;
                 Node::file_ref(0)

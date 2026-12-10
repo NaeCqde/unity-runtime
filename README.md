@@ -44,6 +44,7 @@ Unity のアセットバンドル(UnityFS)と Unity プロジェクトのテキ�
 | `unity-asset-codec` | DXBC シェーダバイトコードとメッシュバッファの補助 |
 | `unity-asset-retarget` | 2019.4 と 2022.3 の相互変換、および一致検査 |
 | `unity-asset-rig` | humanoid のボーン名と `m_TOS` をシーングラフのノードに解決する |
+| `unity-asset-vrc` | VRChat のエクスプレッションメニュー(`VRCExpressionsMenu`)をバンドルの中から読み、コントロールを 1 つ切り出す |
 | `unity-asset-restore` | バンドルを `.unitypackage` に書き出す(プレハブ、マテリアル、テクスチャ、クリップ、メッシュ、GUID の配線)。API は feature `export` の後ろにあり、既定では無効 |
 | `unity-asset-cli` | `unity-asset` バイナリ |
 

@@ -60,6 +60,7 @@ re-serialized with only the edited values replaced.
 | `unity-asset-codec` | Helpers for DXBC shader bytecode and mesh buffers |
 | `unity-asset-retarget` | Converting between 2019.4 and 2022.3, and checking the result |
 | `unity-asset-rig` | resolves humanoid bone names and `m_TOS` to scene graph nodes |
+| `unity-asset-vrc` | reads VRChat expressions menus (`VRCExpressionsMenu`) out of a bundle and cuts one control out |
 | `unity-asset-restore` | exports a bundle as a `.unitypackage`: prefabs, materials, textures, clips, meshes, with GUID wiring |
 | `unity-asset-cli` | the `unity-asset` binary |
 

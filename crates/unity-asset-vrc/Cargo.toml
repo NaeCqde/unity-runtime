@@ -1,0 +1,11 @@
+[package]
+name = "unity-asset-vrc"
+description = "VRChat expressions menus (VRCExpressionsMenu) read and edited inside an avatar bundle"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+unity-asset-io = { path = "../unity-asset-io" }

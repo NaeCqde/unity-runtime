@@ -95,7 +95,7 @@ pub fn document(
         val = shape::reshape(&val, layout, &mut Vec::new());
     }
     let class = o.class_name();
-    if o.class_id() == 1 {
+    if o.class_id() == 1 && linker.is_prefab(item) {
         for (f, p) in prune_components(&mut val, linker, item, o.file_index) {
             // Record the loss through the normal path so it is counted and reported.
             let _ = linker.node(item, &class, o.file_index, f, p);

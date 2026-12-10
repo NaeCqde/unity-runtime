@@ -9,7 +9,7 @@ use crate::math::Vec2;
 use crate::object::Class;
 use crate::types::{Color, PPtr};
 use anyhow::{anyhow, Result};
-use unity_asset_io::Val;
+use unity_asset_io::{Reader, Val};
 
 /// A texture slot of a material (`UnityTexEnv`).
 #[derive(Clone, Debug, PartialEq)]
@@ -62,6 +62,105 @@ const MODELLED: &[&str] = &[
     "m_CustomRenderQueue",
     "m_SavedProperties",
 ];
+
+/// A `PPtr`: `m_FileID` then `m_PathID`.
+fn pptr(r: &mut Reader<'_>) -> Result<PPtr> {
+    Ok(PPtr {
+        file_id: r.i32()?,
+        path_id: r.i64()?,
+    })
+}
+
+/// A `string[]`: `i32` count, then that many aligned strings.
+fn strings(r: &mut Reader<'_>) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    for _ in 0..r.count()? {
+        out.push(r.aligned_string()?);
+    }
+    Ok(out)
+}
+
+impl Material {
+    /// Parse a Material body by Unity's fixed field order, for a bundle that carries no type
+    /// tree (a VRChat upload). The properties land in [`PropertySheet`] as `…::Value` entries.
+    ///
+    /// The result is partial: [`Material::rest`] is empty (without a type tree there is no field
+    /// order to recover) and [`Material::shader`] is the `m_Shader` reference itself, not a
+    /// parsed shader object. Walked fields, in order: `m_Name`, `m_Shader`,
+    /// `m_ValidKeywords`, `m_InvalidKeywords` (skipped), `m_LightmapFlags`,
+    /// `m_EnableInstancingVariants` and `m_DoubleSidedGI` (skipped), `m_CustomRenderQueue`,
+    /// `m_StringTagMap` and `m_DisabledShaderPasses` (skipped), then `m_SavedProperties`
+    /// (`m_TexEnvs`, `m_Ints`, `m_Floats`, `m_Colors`).
+    pub fn from_bytes(body: &[u8]) -> Result<Material> {
+        let mut r = Reader::new(body);
+        let name = r.aligned_string()?; // m_Name
+        let shader = pptr(&mut r)?; // m_Shader
+        let valid_keywords = strings(&mut r)?; // m_ValidKeywords
+        strings(&mut r)?; // m_InvalidKeywords
+        let lightmap_flags = r.u32()?; // m_LightmapFlags
+        r.u8()?; // m_EnableInstancingVariants (one byte, no padding of its own)
+        r.u8()?; // m_DoubleSidedGI
+        r.align(4);
+        let custom_render_queue = r.i32()?; // m_CustomRenderQueue
+        for _ in 0..r.count()? {
+            // m_StringTagMap
+            r.aligned_string()?;
+            r.aligned_string()?;
+        }
+        strings(&mut r)?; // m_DisabledShaderPasses
+
+        // m_SavedProperties
+        let mut saved = PropertySheet::default();
+        for _ in 0..r.count()? {
+            // m_TexEnvs
+            let key = r.aligned_string()?;
+            let texture = pptr(&mut r)?;
+            let scale = Vec2::new(r.f32()?, r.f32()?);
+            let offset = Vec2::new(r.f32()?, r.f32()?);
+            saved.tex_envs.push((
+                key,
+                TexEnv {
+                    texture,
+                    scale,
+                    offset,
+                },
+            ));
+        }
+        for _ in 0..r.count()? {
+            // m_Ints
+            let key = r.aligned_string()?;
+            saved.ints.push((key, r.i32()?));
+        }
+        for _ in 0..r.count()? {
+            // m_Floats
+            let key = r.aligned_string()?;
+            saved.floats.push((key, r.f32()?));
+        }
+        for _ in 0..r.count()? {
+            // m_Colors
+            let key = r.aligned_string()?;
+            saved.colors.push((
+                key,
+                Color {
+                    r: r.f32()?,
+                    g: r.f32()?,
+                    b: r.f32()?,
+                    a: r.f32()?,
+                },
+            ));
+        }
+
+        Ok(Material {
+            name,
+            shader,
+            valid_keywords,
+            lightmap_flags,
+            custom_render_queue,
+            saved,
+            rest: Residual::default(),
+        })
+    }
+}
 
 impl Model for TexEnv {
     fn from_val(v: &Val) -> Result<Self> {
@@ -178,4 +277,164 @@ impl Model for Material {
 
 impl Class for Material {
     const CLASS_ID: i32 = ids::MATERIAL;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fields::{i, obj, u};
+
+    /// Unity "aligned string": `i32` length, bytes, pad to 4.
+    fn astr(s: &str, out: &mut Vec<u8>) {
+        out.extend_from_slice(&(s.len() as u32).to_le_bytes());
+        out.extend_from_slice(s.as_bytes());
+        while !out.len().is_multiple_of(4) {
+            out.push(0);
+        }
+    }
+
+    fn f32s(vals: &[f32], out: &mut Vec<u8>) {
+        for v in vals {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+
+    /// A Material body in Unity's fixed field order: the shape a bundle without a type tree
+    /// carries.
+    fn body() -> Vec<u8> {
+        let mut b = Vec::new();
+        astr("mat", &mut b); // m_Name
+        b.extend_from_slice(&0i32.to_le_bytes()); // m_Shader.m_FileID
+        b.extend_from_slice(&7i64.to_le_bytes()); // m_Shader.m_PathID
+        b.extend_from_slice(&1u32.to_le_bytes()); // m_ValidKeywords
+        astr("SHADOWS", &mut b);
+        b.extend_from_slice(&0u32.to_le_bytes()); // m_InvalidKeywords
+        b.extend_from_slice(&337u32.to_le_bytes()); // m_LightmapFlags
+        b.push(1); // m_EnableInstancingVariants
+        b.push(0); // m_DoubleSidedGI
+        b.extend_from_slice(&[0, 0]); // alignment to 4
+        b.extend_from_slice(&(-1i32).to_le_bytes()); // m_CustomRenderQueue
+        b.extend_from_slice(&0u32.to_le_bytes()); // m_StringTagMap
+        b.extend_from_slice(&0u32.to_le_bytes()); // m_DisabledShaderPasses
+                                                  // m_SavedProperties
+        b.extend_from_slice(&1u32.to_le_bytes()); // m_TexEnvs
+        astr("_MainTex", &mut b);
+        b.extend_from_slice(&0i32.to_le_bytes()); // m_Texture.m_FileID
+        b.extend_from_slice(&42i64.to_le_bytes()); // m_Texture.m_PathID
+        f32s(&[1.0, 2.0], &mut b); // m_Scale
+        f32s(&[0.5, 0.25], &mut b); // m_Offset
+        b.extend_from_slice(&1u32.to_le_bytes()); // m_Ints
+        astr("_ZWrite", &mut b);
+        b.extend_from_slice(&1i32.to_le_bytes());
+        b.extend_from_slice(&1u32.to_le_bytes()); // m_Floats
+        astr("_Cutoff", &mut b);
+        f32s(&[0.5], &mut b);
+        b.extend_from_slice(&1u32.to_le_bytes()); // m_Colors
+        astr("_Color", &mut b);
+        f32s(&[1.0, 0.5, 0.25, 1.0], &mut b);
+        b
+    }
+
+    fn pptr_val(file_id: i64, path_id: i64) -> Val {
+        obj(vec![("m_FileID", i(file_id)), ("m_PathID", i(path_id))])
+    }
+
+    fn vec2_val(x: f32, y: f32) -> Val {
+        obj(vec![("x", Val::F32(x)), ("y", Val::F32(y))])
+    }
+
+    fn named(items: Vec<(&str, Val)>) -> Val {
+        Val::Arr(
+            items
+                .into_iter()
+                .map(|(k, v)| obj(vec![("first", Val::Str(k.to_owned())), ("second", v)]))
+                .collect(),
+        )
+    }
+
+    /// The same Material as [`body`], as the type-tree reader would decode it.
+    fn value() -> Val {
+        obj(vec![
+            ("m_Name", Val::Str("mat".into())),
+            ("m_Shader", pptr_val(0, 7)),
+            (
+                "m_ValidKeywords",
+                Val::Arr(vec![Val::Str("SHADOWS".into())]),
+            ),
+            ("m_LightmapFlags", u(337u32)),
+            ("m_CustomRenderQueue", i(-1)),
+            (
+                "m_SavedProperties",
+                obj(vec![
+                    (
+                        "m_TexEnvs",
+                        named(vec![(
+                            "_MainTex",
+                            obj(vec![
+                                ("m_Texture", pptr_val(0, 42)),
+                                ("m_Scale", vec2_val(1.0, 2.0)),
+                                ("m_Offset", vec2_val(0.5, 0.25)),
+                            ]),
+                        )]),
+                    ),
+                    ("m_Ints", named(vec![("_ZWrite", i(1))])),
+                    ("m_Floats", named(vec![("_Cutoff", Val::F32(0.5))])),
+                    (
+                        "m_Colors",
+                        named(vec![(
+                            "_Color",
+                            obj(vec![
+                                ("r", Val::F32(1.0)),
+                                ("g", Val::F32(0.5)),
+                                ("b", Val::F32(0.25)),
+                                ("a", Val::F32(1.0)),
+                            ]),
+                        )]),
+                    ),
+                ]),
+            ),
+        ])
+    }
+
+    fn assert_typed(m: &Material) {
+        assert_eq!(m.name, "mat");
+        assert_eq!(m.shader.path_id, 7);
+        assert_eq!(m.valid_keywords, vec!["SHADOWS".to_owned()]);
+        assert_eq!(m.lightmap_flags, 337);
+        assert_eq!(m.custom_render_queue, -1);
+        let tex = m.saved.tex_env("_MainTex").expect("_MainTex");
+        assert_eq!(tex.texture.path_id, 42);
+        assert_eq!(tex.scale, Vec2::new(1.0, 2.0));
+        assert_eq!(tex.offset, Vec2::new(0.5, 0.25));
+        assert_eq!(m.saved.int("_ZWrite"), Some(1));
+        assert_eq!(m.saved.float("_Cutoff"), Some(0.5));
+        assert_eq!(
+            m.saved.color("_Color"),
+            Some(Color {
+                r: 1.0,
+                g: 0.5,
+                b: 0.25,
+                a: 1.0,
+            })
+        );
+    }
+
+    #[test]
+    fn reads_a_body_without_a_tree() {
+        let m = Material::from_bytes(&body()).expect("material");
+        assert_typed(&m);
+        // A body without a type tree has no unmodelled fields to keep.
+        assert!(m.rest.extra().is_empty());
+    }
+
+    #[test]
+    fn type_tree_path_still_reads_materials() {
+        let m = Material::from_val(&value()).expect("material");
+        assert_typed(&m);
+        // The two paths agree on everything the raw walk fills in.
+        assert_eq!(
+            m.saved,
+            Material::from_bytes(&body()).expect("material").saved
+        );
+    }
 }

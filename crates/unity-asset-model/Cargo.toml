@@ -10,5 +10,6 @@ publish.workspace = true
 anyhow.workspace = true
 png.workspace = true
 serde_json.workspace = true
+unity-asset-codec = { path = "../unity-asset-codec" }
 unity-asset-io = { path = "../unity-asset-io" }
 unity-asset-textures = { path = "../unity-asset-textures" }

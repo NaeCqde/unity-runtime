@@ -1875,3 +1875,55 @@ fn a_named_pipe_is_accepted_as_input() {
     assert_eq!(parsed["byteIdentical"], true);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn package_keep_rejected_flag_exports_otherwise_rejected_objects() {
+    let bundle = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../unity-asset-retarget/tests/data/lz4/2022.bundle");
+    if !bundle.is_file() {
+        eprintln!("skipping: {} is missing", bundle.display());
+        return;
+    }
+    let dir = temp_dir("package-keep-rejected");
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let default_pkg = dir.join("default.unitypackage");
+    let kept_pkg = dir.join("kept.unitypackage");
+
+    let bundle_str = bundle.to_str().expect("utf-8 bundle path");
+    let default_doc = json_of(&[
+        "package",
+        "--json",
+        bundle_str,
+        "--out",
+        default_pkg.to_str().expect("utf-8"),
+    ]);
+    let kept_doc = json_of(&[
+        "package",
+        "--json",
+        "--keep-rejected",
+        bundle_str,
+        "--out",
+        kept_pkg.to_str().expect("utf-8"),
+    ]);
+
+    assert!(
+        default_doc["totals"]["rejected"].as_u64().unwrap_or(0) > 0,
+        "default package should reject unsupported objects"
+    );
+    assert_eq!(kept_doc["totals"]["rejected"].as_u64(), Some(0));
+    assert_eq!(
+        kept_doc["totals"]["objects"],
+        default_doc["totals"]["objects"]
+    );
+    assert!(
+        kept_doc["assets"]
+            .as_array()
+            .expect("assets")
+            .iter()
+            .any(|a| a["note"]
+                .as_str()
+                .is_some_and(|n| n.starts_with("kept raw:"))),
+        "kept package should include raw assets with 'kept raw:' notes"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

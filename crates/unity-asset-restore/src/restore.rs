@@ -17,6 +17,9 @@ pub struct Options {
     pub shaders: RefMap,
     /// Script identity (`Assembly:Namespace.Class`, `Namespace.Class` or `Class`) → `.cs` asset.
     pub scripts: RefMap,
+    /// Export objects that would otherwise be rejected as raw Unity YAML `.asset` files
+    /// (and keep unknown-class components inside prefabs) instead of dropping them.
+    pub keep_rejected: bool,
 }
 
 /// The package and the manifest.
@@ -30,7 +33,7 @@ pub struct Exported {
 /// Export `bundle`; `bundle_name` names the `Assets/<bundle name>` folder and seeds the GUIDs.
 pub fn export(bundle: &Bundle, bundle_name: &str, opts: &Options) -> Result<Exported> {
     let resolver = Resolver::new(bundle);
-    let plan = Plan::build(&resolver, bundle_name);
+    let plan = Plan::build_with_options(&resolver, bundle_name, opts.keep_rejected);
     let mut linker = link::Linker::new(&resolver, &plan, &opts.shaders, &opts.scripts);
     let mut package = Package::new();
     let mut report = Report {
@@ -59,7 +62,7 @@ pub fn export(bundle: &Bundle, bundle_name: &str, opts: &Options) -> Result<Expo
             class: item.class.clone(),
             bytes: bytes.len(),
             objects: item.members.len(),
-            note: item.note.map(str::to_owned),
+            note: item.note.clone(),
         });
         package.add_asset(
             item.guid,

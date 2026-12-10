@@ -106,6 +106,7 @@ async fn run(cmd: Cmd, json: bool) -> Result<ExitCode> {
             assets_dir,
             shader_map,
             script_map,
+            keep_rejected,
         } => {
             cmd::package::run(
                 &bundle,
@@ -113,6 +114,7 @@ async fn run(cmd: Cmd, json: bool) -> Result<ExitCode> {
                 assets_dir.as_deref(),
                 shader_map.as_deref(),
                 script_map.as_deref(),
+                keep_rejected,
                 json,
             )
             .await?

@@ -578,6 +578,7 @@ dependencies = [
  "anyhow",
  "png",
  "serde_json",
+ "unity-asset-codec",
  "unity-asset-io",
  "unity-asset-textures",
 ]
@@ -632,6 +633,14 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "texture2ddecoder",
+]
+
+[[package]]
+name = "unity-asset-vrc"
+version = "0.3.0"
+dependencies = [
+ "anyhow",
+ "unity-asset-io",
 ]
 
 [[package]]

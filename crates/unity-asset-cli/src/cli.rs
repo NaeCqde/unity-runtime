@@ -133,6 +133,10 @@ pub enum Cmd {
         /// table (a name both spell takes the GUID from this file).
         #[arg(long)]
         script_map: Option<PathBuf>,
+        /// Export objects that would otherwise be rejected as raw Unity YAML `.asset` files
+        /// (and keep unknown-class components inside prefabs) instead of dropping them.
+        #[arg(long)]
+        keep_rejected: bool,
     },
     /// Build `shader-map.json` and `script-map.json` from a project's `Assets` folder, a
     /// `.unitypackage`, or a `.zip`.

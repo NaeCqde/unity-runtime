@@ -159,6 +159,13 @@ impl SerializedFile {
         self.enable_type_tree
     }
 
+    /// `true` when the file's numbers are little-endian (everything but old console builds).
+    /// The endianness is not in the type tree, so a reader of raw buffers (vertex or index
+    /// data inside a `Mesh`) has to ask for it here.
+    pub fn is_little_endian(&self) -> bool {
+        !self.big_endian
+    }
+
     /// The type table.
     pub fn types(&self) -> &[SerializedType] {
         &self.types

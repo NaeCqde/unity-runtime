@@ -58,7 +58,7 @@ pub struct Item {
     /// Bundle objects stored in it, in document order.
     pub members: Vec<(usize, i64)>,
     /// Remark about reduced fidelity.
-    pub note: Option<&'static str>,
+    pub note: Option<String>,
 }
 
 /// Where a bundle object ended up.
@@ -129,6 +129,22 @@ fn skip_reason(class_id: i32) -> Option<&'static str> {
     })
 }
 
+fn raw_main_id(class_id: i32, path_id: i64) -> i64 {
+    if class_id > 0 {
+        i64::from(class_id) * 100_000
+    } else if path_id != 0 {
+        path_id
+    } else {
+        100_000
+    }
+}
+
+struct BuildCtx<'a> {
+    base: &'a str,
+    bundle_name: &'a str,
+    keep_rejected: bool,
+}
+
 impl Plan {
     fn reject(&mut self, o: &Object<'_>, reason: impl Into<String>) {
         self.rejected.insert(
@@ -143,11 +159,58 @@ impl Plan {
         );
     }
 
+    fn add_raw(
+        &mut self,
+        o: &Object<'_>,
+        names: &mut PathAllocator,
+        base: &str,
+        bundle_name: &str,
+        why: String,
+    ) {
+        if let Err(e) = o.read() {
+            self.reject(o, format!("{why} (and unreadable as raw YAML: {e:#})"));
+            return;
+        }
+        let id = o.path_id();
+        let class_id = o.class_id();
+        let class = o.class_name();
+        let name = o.name().unwrap_or_default();
+        let main_id = raw_main_id(class_id, id);
+        let guid = derive_guid(bundle_name, &class, &id.to_string());
+        let folder = format!("{base}/{}", crate::names::sanitize(&class));
+        let item = Item {
+            kind: Kind::Native { main_id },
+            class,
+            class_id,
+            ext: "asset",
+            guid,
+            pathname: names.alloc(&folder, &name, id, "asset"),
+            members: vec![(o.file_index, id)],
+            note: Some(format!("kept raw: {why}")),
+        };
+        self.push(item, &[(o.file_index, id, main_id)], 2);
+    }
+
     /// Plan the export of every object of the bundle.
     pub fn build(resolver: &Resolver<'_>, bundle_name: &str) -> Plan {
+        Self::build_with_options(resolver, bundle_name, false)
+    }
+
+    /// Plan the export of every object of the bundle, optionally exporting otherwise-rejected
+    /// readable objects as raw Unity YAML `.asset` files.
+    pub fn build_with_options(
+        resolver: &Resolver<'_>,
+        bundle_name: &str,
+        keep_rejected: bool,
+    ) -> Plan {
         let mut plan = Plan::default();
         let mut names = PathAllocator::default();
         let base = format!("Assets/{}", crate::names::sanitize(bundle_name));
+        let ctx = BuildCtx {
+            base: &base,
+            bundle_name,
+            keep_rejected,
+        };
         let mut seen = BTreeSet::new();
         // 1. prefabs from the roots
         for (fi, file) in resolver.bundle().files().iter().enumerate() {
@@ -156,7 +219,7 @@ impl Plan {
                     continue;
                 };
                 if prefab::is_root(&root) {
-                    plan.add_prefab(resolver, root, &mut seen, &mut names, &base, bundle_name);
+                    plan.add_prefab(resolver, root, &mut seen, &mut names, &ctx);
                 }
             }
         }
@@ -171,7 +234,7 @@ impl Plan {
                 {
                     continue;
                 }
-                plan.add_other(resolver, &o, &mut names, &base, bundle_name);
+                plan.add_other(resolver, &o, &mut names, &ctx);
             }
         }
         plan.folders.extend(
@@ -204,22 +267,39 @@ impl Plan {
         root: Object<'_>,
         seen: &mut BTreeSet<(usize, i64)>,
         names: &mut PathAllocator,
-        base: &str,
-        bundle_name: &str,
+        ctx: &BuildCtx<'_>,
     ) {
         if seen.contains(&(root.file_index, root.path_id())) {
             return;
         }
         let m = match prefab::collect(resolver, root, seen) {
             Ok(m) => m,
-            Err(e) => return self.reject(&root, format!("prefab root unreadable: {e:#}")),
+            Err(e) => {
+                let why = format!("prefab root unreadable: {e:#}");
+                if ctx.keep_rejected {
+                    self.add_raw(&root, names, ctx.base, ctx.bundle_name, why);
+                } else {
+                    self.reject(&root, why);
+                }
+                return;
+            }
         };
-        for (o, why) in &m.skipped {
-            self.reject(o, why.clone());
-        }
-        let (readable, broken): (Vec<_>, Vec<_>) = m.objects.iter().partition(|o| o.read().is_ok());
+        let (mut readable, broken): (Vec<_>, Vec<_>) =
+            m.objects.iter().partition(|o| o.read().is_ok());
         for o in broken {
             self.reject(o, "object does not parse with its type tree");
+        }
+        for (o, why) in &m.skipped {
+            if ctx.keep_rejected {
+                match o.read() {
+                    Ok(_) => readable.push(o),
+                    Err(e) => {
+                        self.reject(o, format!("{why} (and unreadable as raw YAML: {e:#})"));
+                    }
+                }
+            } else {
+                self.reject(o, why.clone());
+            }
         }
         let members: Vec<(usize, i64)> = readable
             .iter()
@@ -231,8 +311,13 @@ impl Plan {
             class: "Prefab".into(),
             class_id: GAME_OBJECT,
             ext: "prefab",
-            guid: derive_guid(bundle_name, "Prefab", &root.path_id().to_string()),
-            pathname: names.alloc(&format!("{base}/Prefab"), &m.name, root.path_id(), "prefab"),
+            guid: derive_guid(ctx.bundle_name, "Prefab", &root.path_id().to_string()),
+            pathname: names.alloc(
+                &format!("{}/Prefab", ctx.base),
+                &m.name,
+                root.path_id(),
+                "prefab",
+            ),
             members,
             note: None,
         };
@@ -244,15 +329,14 @@ impl Plan {
         resolver: &Resolver<'_>,
         o: &Object<'_>,
         names: &mut PathAllocator,
-        base: &str,
-        bundle_name: &str,
+        ctx: &BuildCtx<'_>,
     ) {
         if o.class_id() == CUBEMAP {
-            return self.add_cubemap(resolver, o, names, base, bundle_name);
+            return self.add_cubemap(resolver, o, names, ctx);
         }
         let id = o.path_id();
         let class = o.class_name();
-        let guid = derive_guid(bundle_name, &class, &id.to_string());
+        let guid = derive_guid(ctx.bundle_name, &class, &id.to_string());
         let (kind, ext, class_id, note, local, ty) = if o.class_id() == 28 {
             match texture::build(resolver, o) {
                 Ok(t) => (
@@ -266,7 +350,13 @@ impl Plan {
                     2_800_000,
                     3,
                 ),
-                Err(e) => return self.reject(o, format!("texture not exported: {e:#}")),
+                Err(e) => {
+                    let why = format!("texture not exported: {e:#}");
+                    if ctx.keep_rejected {
+                        return self.add_raw(o, names, ctx.base, ctx.bundle_name, why);
+                    }
+                    return self.reject(o, why);
+                }
             }
         } else if o.class_id() == AUDIO_CLIP {
             match audio::build(resolver, o) {
@@ -277,18 +367,24 @@ impl Plan {
                     },
                     c.ext,
                     AUDIO_CLIP,
-                    c.note,
+                    c.note.map(str::to_owned),
                     AUDIO_FILE_ID,
                     3,
                 ),
-                Err(e) => return self.reject(o, format!("audio not extracted: {e:#}")),
+                Err(e) => {
+                    let why = format!("audio not extracted: {e:#}");
+                    if ctx.keep_rejected {
+                        return self.add_raw(o, names, ctx.base, ctx.bundle_name, why);
+                    }
+                    return self.reject(o, why);
+                }
             }
         } else if let Some(n) = native(o.class_id()) {
             (
                 Kind::Native { main_id: n.main_id },
                 n.ext,
                 o.class_id(),
-                n.note,
+                n.note.map(str::to_owned),
                 n.main_id,
                 2,
             )
@@ -314,12 +410,15 @@ impl Plan {
                 }
                 None => "component outside any exported prefab".to_owned(),
             };
+            if ctx.keep_rejected {
+                return self.add_raw(o, names, ctx.base, ctx.bundle_name, why);
+            }
             return self.reject(o, why);
         };
         let name = o.name().unwrap_or_default();
         // `class` comes from the bundle's type tree, so it is attacker-controlled: keep it
         // out of the pathname except as a single sanitised segment.
-        let folder = format!("{base}/{}", crate::names::sanitize(&class));
+        let folder = format!("{}/{}", ctx.base, crate::names::sanitize(&class));
         let item = Item {
             kind,
             class: class.clone(),
@@ -335,21 +434,26 @@ impl Plan {
 
     /// A `Cubemap` cannot be written as one asset: its six faces become PNGs (with a
     /// `TextureImporter` meta) and a `.json` beside them, and the cubemap itself is
-    /// reported as rejected with the new reason.
+    /// reported as rejected (or kept as a raw `.asset` when `keep_rejected` is enabled).
     fn add_cubemap(
         &mut self,
         resolver: &Resolver<'_>,
         o: &Object<'_>,
         names: &mut PathAllocator,
-        base: &str,
-        bundle_name: &str,
+        ctx: &BuildCtx<'_>,
     ) {
         let id = o.path_id();
         let name = o.name().unwrap_or_default();
-        let dir = format!("{base}/Cubemap");
+        let dir = format!("{}/Cubemap", ctx.base);
         let faces = match cubemap::build(resolver, o) {
             Ok(f) => f,
-            Err(e) => return self.reject(o, format!("cubemap faces not written: {e:#}")),
+            Err(e) => {
+                let why = format!("cubemap faces not written: {e:#}");
+                if ctx.keep_rejected {
+                    return self.add_raw(o, names, ctx.base, ctx.bundle_name, why);
+                }
+                return self.reject(o, why);
+            }
         };
         let import = TextureImport {
             srgb: faces.srgb,
@@ -359,7 +463,7 @@ impl Plan {
         let mut files = Vec::with_capacity(faces.pngs.len());
         for (i, png) in faces.pngs.iter().enumerate() {
             let face = cubemap::FACES[i];
-            let guid = derive_guid(bundle_name, "Cubemap", &format!("{id}/{face}"));
+            let guid = derive_guid(ctx.bundle_name, "Cubemap", &format!("{id}/{face}"));
             let pathname = names.alloc(&dir, &format!("{name}_{face}"), id, "png");
             self.push(
                 Item {
@@ -373,7 +477,7 @@ impl Plan {
                     guid,
                     pathname: pathname.clone(),
                     members: Vec::new(),
-                    note: Some(CUBEMAP_FACE),
+                    note: Some(CUBEMAP_FACE.to_owned()),
                 },
                 &[],
                 3,
@@ -381,7 +485,7 @@ impl Plan {
             files.push(pathname);
         }
         let json = cubemap::describe(o, &faces, &files);
-        let guid = derive_guid(bundle_name, "Cubemap", &format!("{id}/faces.json"));
+        let guid = derive_guid(ctx.bundle_name, "Cubemap", &format!("{id}/faces.json"));
         let pathname = names.alloc(&dir, &name, id, "json");
         self.push(
             Item {
@@ -395,17 +499,19 @@ impl Plan {
                 guid,
                 pathname: pathname.clone(),
                 members: Vec::new(),
-                note: Some("face order and size of a Cubemap"),
+                note: Some("face order and size of a Cubemap".to_owned()),
             },
             &[],
             3,
         );
-        self.reject(
-            o,
-            format!(
-                "Cubemap: 6 faces written as PNG in {dir}/, described by {pathname}; Unity cannot import a Cubemap from images, so the Cubemap asset has to be created again in Unity"
-            ),
+        let reason = format!(
+            "Cubemap: 6 faces written as PNG in {dir}/, described by {pathname}; Unity cannot import a Cubemap from images, so the Cubemap asset has to be created again in Unity"
         );
+        if ctx.keep_rejected {
+            self.add_raw(o, names, ctx.base, ctx.bundle_name, reason);
+        } else {
+            self.reject(o, reason);
+        }
     }
 
     /// A MonoBehaviour without a GameObject is a ScriptableObject asset.

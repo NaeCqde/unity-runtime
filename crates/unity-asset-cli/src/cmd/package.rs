@@ -63,6 +63,7 @@ pub async fn run(
     assets_dir: Option<&Path>,
     shader_map: Option<&Path>,
     script_map: Option<&Path>,
+    keep_rejected: bool,
     json: bool,
 ) -> Result<()> {
     if out.is_some_and(|p| p.as_os_str() == "-") {
@@ -84,7 +85,15 @@ pub async fn run(
     if let Some(p) = script_map {
         scripts.extend(ref_map(p, SCRIPT_FILE_ID)?);
     }
-    let exported = unity_asset_restore::export(b, &name, &Options { shaders, scripts })?;
+    let exported = unity_asset_restore::export(
+        b,
+        &name,
+        &Options {
+            shaders,
+            scripts,
+            keep_rejected,
+        },
+    )?;
 
     let bytes = exported.package.to_bytes()?;
     let default = PathBuf::from(format!("{name}.unitypackage"));
