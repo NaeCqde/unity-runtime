@@ -2,6 +2,7 @@
 
 ## 次の版
 
+- ブロック表を圧縮しても小さくならないときの扱いを呼び手が選べるようにした(`WriteOptions::stored_table`)。既定の `StoredTable::Allow` は生のまま(フラグの 0 番ビット)書き、大きくなることはないしエラーにもならない。`StoredTable::Never` は圧縮したバイトをそのまま書き、大きくなったらエラーにする。stored の表を拒む相手( VRChat のアップロードスキャンは拒む) は `Never` を指定する。以前は VRChat の都合が `unity-asset-io` の既定動作として埋め込まれていた
 - 低レベルのオブジェクト操作を足した(`unity-asset-io` の `bundle_low`): `iter_objects`(全オブジェクトを (file, entry) で列挙)、`object_refs`、`object_entry`、`read_object`、`class_of`、`name_of`、`objects_named`(名前で探す)、`rename_object`(`m_Name` を書き換える)、`references_of`(そのオブジェクトを指しているオブジェクト)、`pointers_of`(そのオブジェクトが持つ PPtr)。削除や付け替えの前に「誰が指しているか」を見るためのもの
 - `unity-asset bundle delete <IN> --path-id <ID>...` を足した。行を消す前に全オブジェクトを型ツリーで読み、消すオブジェクトを指す PPtr を `m_FileID = 0` / `m_PathID = 0` に書き換える(Unity の「無し」の書き方)。参照を持っていたオブジェクトだけを書き戻すので、他のオブジェクトのバイトは変わらない。消したオブジェクトの行と本文は落とすが、`.resS` は削らない
 - 書き込む値を `--replace FILE_ID,PATH_ID` で変えられる(既定は `0,0`)。ライブラリ側は `Bundle::delete_objects_with(targets, Option<Replacement>)`

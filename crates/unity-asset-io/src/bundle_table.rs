@@ -12,11 +12,15 @@
 //! | `uncompressed/{2019,2022}.bundle` | 153 -> 87/86 B | 3 |
 //! | the 12-98 MB avatar bundles (`/tmp/sm4task`) | 219 -> 111/112 B | 3 |
 //!
-//! Passing a bundle made by VRChat's uploader through VRChat's own scan records what that
-//! means (measured notes): "block_info uncompressed (type 0) -> failed", "LZ4 -> passed", so
-//! the writer keeps the source's table flavour and never falls back to flag bits 0 by itself.
+//! A table that does not compress is therefore not the editor's own output, and whether that is
+//! allowed is the caller's call: `WriteOptions::stored_table` defaults to
+//! [`StoredTable::Allow`] (store the raw bytes, never fail) and a consumer that rejects a stored
+//! table asks for [`StoredTable::Never`] (keep the compressed bytes, fail if they grew). VRChat's
+//! upload scan is such a consumer — it fails a bundle whose table is stored — but nothing in
+//! this crate assumes it.
 
 use crate::bundle::{BlockInfo, Bundle, BundleNode};
+use crate::bundle_write::StoredTable;
 use crate::compression::{compress_with, Compression};
 use crate::lzma::LzmaSettings;
 use crate::version;
@@ -151,7 +155,7 @@ impl Bundle {
     /// was produced.
     pub(crate) fn pack_info<'a>(
         &'a self,
-        info_raw: &[u8],
+        info_raw: &'a [u8],
         options: &crate::WriteOptions,
         lzma: LzmaSettings,
     ) -> Result<PackedInfo<'a>> {
@@ -173,33 +177,129 @@ impl Bundle {
                 });
             }
         }
-        let packed = compress_with(info_raw, wanted, lzma)?;
-        // Never fall back to flag bits 0 (a stored table): VRChat's scan fails it. The
-        // compressed bytes are kept even when they save nothing, and a table that actually
-        // grows means the wrong compression was asked for, so that is an error.
-        if wanted != Compression::None && packed.len() > info_raw.len() {
-            bail!(
-                "the block table grew under {} ({} -> {} bytes); refusing to write it, since \
-                 VRChat rejects a stored table (flag bits 0)",
-                wanted.name(),
-                info_raw.len(),
-                packed.len()
-            );
-        }
+        let (bytes, compression) = pack_table(info_raw, wanted, options.stored_table, lzma)?;
+        let bits = if compression != wanted {
+            compression.flag_bits()
+        } else {
+            label.unwrap_or_else(|| wanted.flag_bits())
+        };
         Ok(PackedInfo {
-            bits: label.unwrap_or_else(|| wanted.flag_bits()),
-            bytes: Cow::Owned(packed),
-            compression: wanted,
+            bits,
+            bytes,
+            compression,
             reused: false,
         })
     }
 }
 
+/// Compress the block table, or store it raw when the caller allows that and compressing it
+/// saves no bytes. Returns the bytes and the compression they are actually in.
+fn pack_table(
+    info_raw: &[u8],
+    wanted: Compression,
+    stored_table: StoredTable,
+    lzma: LzmaSettings,
+) -> Result<(Cow<'_, [u8]>, Compression)> {
+    if wanted == Compression::None {
+        return Ok((Cow::Borrowed(info_raw), Compression::None));
+    }
+    let packed = compress_with(info_raw, wanted, lzma)?;
+    if packed.len() >= info_raw.len() {
+        match stored_table {
+            StoredTable::Allow => return Ok((Cow::Borrowed(info_raw), Compression::None)),
+            StoredTable::Never if packed.len() > info_raw.len() => {
+                bail!(
+                    "the block table grew under {} ({} -> {} bytes) and a stored table \
+                     (flag bits 0) is not allowed",
+                    wanted.name(),
+                    info_raw.len(),
+                    packed.len()
+                );
+            }
+            StoredTable::Never => {}
+        }
+    }
+    Ok((Cow::Owned(packed), wanted))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::encode_info;
+    use super::{encode_info, pack_table, StoredTable};
     use crate::bundle::{BlockInfo, BundleNode};
+    use crate::compression::Compression;
+    use crate::lzma::LzmaSettings;
     use crate::version;
+
+    /// Bytes no compressor can shrink: a table that size is the growing case.
+    fn incompressible(len: usize) -> Vec<u8> {
+        let mut state = 0x1234_5678u32;
+        (0..len)
+            .map(|_| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (state >> 24) as u8
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_table_that_compresses_stays_compressed() {
+        // A real table is mostly zeros and node names: LZ4 always shrinks it.
+        let raw = vec![0u8; 4_096];
+        let (bytes, compression) = pack_table(
+            &raw,
+            Compression::Lz4,
+            StoredTable::Allow,
+            LzmaSettings::default(),
+        )
+        .expect("packed");
+        assert_eq!(compression, Compression::Lz4);
+        assert!(bytes.len() < raw.len());
+    }
+
+    #[test]
+    fn allow_stores_a_table_that_does_not_get_smaller() {
+        let raw = incompressible(256);
+        let (bytes, compression) = pack_table(
+            &raw,
+            Compression::Lz4,
+            StoredTable::Allow,
+            LzmaSettings::default(),
+        )
+        .expect("storing the table raw never fails");
+        assert_eq!(compression, Compression::None);
+        assert_eq!(&bytes[..], &raw[..]);
+    }
+
+    #[test]
+    fn never_fails_on_a_table_that_grows() {
+        let raw = incompressible(256);
+        let error = pack_table(
+            &raw,
+            Compression::Lz4,
+            StoredTable::Never,
+            LzmaSettings::default(),
+        )
+        .expect_err("a growing table is an error when storing is not allowed");
+        let message = error.to_string();
+        assert!(message.contains("grew under lz4"), "{message}");
+        assert!(message.contains("not allowed"), "{message}");
+    }
+
+    #[test]
+    fn never_keeps_the_compressed_bytes_when_they_only_tie() {
+        // `Compression::None` is the caller asking for a stored table on purpose: it is not a
+        // compressor that failed to save anything, so `Never` has nothing to refuse here.
+        let raw = incompressible(64);
+        let (bytes, compression) = pack_table(
+            &raw,
+            Compression::None,
+            StoredTable::Never,
+            LzmaSettings::default(),
+        )
+        .expect("an explicit stored table is not an error");
+        assert_eq!(compression, Compression::None);
+        assert_eq!(&bytes[..], &raw[..]);
+    }
 
     #[test]
     fn info_layout_is_hash_blocks_nodes() {

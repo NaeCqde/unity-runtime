@@ -22,7 +22,7 @@ Unity のアセットバンドル(UnityFS)と Unity プロジェクトのテキ�
 ## 書き出せるもの
 
 - **バンドルの再パック**: 読み込んだ `Bundle` を再シリアライズし、指定した圧縮(無圧縮、LZ4、LZMA)で書き戻します。変更した値だけを差し替える `Bundle::edit` もあります。
-- **SerializedFile と UnityFS の書き手**: `Bundle::to_bytes` / `Bundle::write` と `WriteOptions`。ノードのバイト列は元のバンドルと同じになります。
+- **SerializedFile と UnityFS の書き手**: `Bundle::to_bytes` / `Bundle::write` と `WriteOptions`。ノードのバイト列は元のバンドルと同じになります。ブロック表が圧縮で小さくならないときの扱いは `WriteOptions::stored_table` で選べます(既定の `StoredTable::Allow` は生のまま書く、`Never` は圧縮したまま書いて大きくなったらエラー)。
 - **テキストアセット**: 読んだファイルをそのまま書き戻します(`text → TextAsset → text` がバイト一致)。1 つのフィールドを書き換えて保存することもできます。
 - **バージョン変換の結果**: 2019.4 と 2022.3 の相互変換(`unity-asset retarget`)。
 - **`.unitypackage`**: 内容だけから決まる決定的なバイト列を書き出します(GUID 順、固定の mtime、uid/gid 0)。

@@ -36,7 +36,9 @@ message.
 - **Repacking bundles**: a loaded `Bundle` is re-serialized and written back with the compression you
   choose (none, LZ4, LZMA). `Bundle::edit` replaces only the values you changed.
 - **SerializedFile and UnityFS writers**: `Bundle::to_bytes` / `Bundle::write` and `WriteOptions`.
-  Node bytes come out identical to the original bundle.
+  Node bytes come out identical to the original bundle. What to do when the block table does not
+  compress is `WriteOptions::stored_table`: `StoredTable::Allow` (the default) stores it raw,
+  `StoredTable::Never` keeps the compressed bytes and fails if they grew.
 - **Text assets**: a file read is written back as is (`text → TextAsset → text` is byte identical).
   A single field can be changed and saved.
 - **Version conversion results**: 2019.4 and 2022.3, in both directions (`unity-asset retarget`).

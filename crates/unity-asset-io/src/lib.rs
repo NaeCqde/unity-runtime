@@ -48,7 +48,7 @@ pub mod writer;
 pub use bundle::{BlockInfo, Bundle, BundleHeader, BundleNode};
 pub use bundle_edit::{Change, Edit};
 pub use bundle_table::WriteReport;
-pub use bundle_write::WriteOptions;
+pub use bundle_write::{StoredTable, WriteOptions};
 pub use compression::Compression;
 pub use lzma::LzmaSettings;
 pub use reader::Reader;

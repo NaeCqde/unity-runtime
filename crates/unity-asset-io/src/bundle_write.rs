@@ -22,6 +22,19 @@ const FLAG_INFO_PADDED: u32 = 0x200;
 /// Unity's LZ4 chunk size.
 pub const DEFAULT_BLOCK_SIZE: usize = 128 * 1024;
 
+/// What to write when compressing the block table saves no bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StoredTable {
+    /// Store the table raw (flag bits 0) when the compressed bytes are not smaller. Nothing is
+    /// lost: the stored table is never longer than the compressed one, and the write succeeds.
+    #[default]
+    Allow,
+    /// Never write a stored table. The compressed bytes are kept even when they save nothing,
+    /// and a table that actually grows is an error. A consumer that rejects a stored table
+    /// (VRChat's upload scan does) needs this.
+    Never,
+}
+
 /// How a bundle is written.
 #[derive(Clone, Debug)]
 pub struct WriteOptions {
@@ -45,9 +58,17 @@ pub struct WriteOptions {
     pub info_flag_bits: Option<u32>,
     /// Compress the block table with this format instead of keeping the source's flavour.
     /// Unity LZ4-compresses the table even when the storage blocks are stored (its header
-    /// flags keep the low bits `0x3`), and VRChat rejects a stored table, so `None` never
-    /// means "store it raw" — that needs `Some(Compression::None)` on purpose.
+    /// flags keep the low bits `0x3`). `None` keeps the writer's choice; a caller that wants
+    /// the table stored raw asks for `Some(Compression::None)` on purpose. What happens when
+    /// the chosen compression saves nothing is [`WriteOptions::stored_table`]'s decision.
     pub info_compression: Option<Compression>,
+    /// Whether the table may be written uncompressed when compressing it saves no bytes.
+    ///
+    /// `Allow` (the default) writes the raw bytes with flag bits 0 instead: a table that does
+    /// not get smaller costs nothing to store, and nothing fails. `Never` keeps the compressed
+    /// bytes even when they save nothing and fails when they are larger, which a caller whose
+    /// consumer rejects a stored table (VRChat's upload scan does) asks for.
+    pub stored_table: StoredTable,
     /// LZMA preset and dictionary size for blocks and for an LZMA-compressed table.
     pub lzma: LzmaSettings,
     /// Take the dictionary size from the source bundle's first LZMA block instead of
@@ -68,6 +89,7 @@ impl Default for WriteOptions {
             reuse_blocks: true,
             info_flag_bits: None,
             info_compression: None,
+            stored_table: StoredTable::default(),
             lzma: LzmaSettings::default(),
             inherit_lzma_dict: true,
             stream_hash: None,
