@@ -53,6 +53,8 @@ jobs:
             - uses: actions/checkout@v4
             - uses: dtolnay/rust-toolchain@stable
             - uses: Swatinem/rust-cache@v2
+              with:
+                  save-if: ${{ github.ref == 'refs/heads/main' }}  # only main writes the cache: every other branch of this repository restores what main saved
             - name: Test
               run: cargo test --locked
             - name: Build
@@ -89,6 +91,7 @@ jobs:
             - uses: Swatinem/rust-cache@v2
               with:
                   key: ${{ matrix.platform.os-name }}
+                  save-if: ${{ github.ref == 'refs/heads/main' }}  # only main writes the cache: every other branch of this repository restores what main saved
             - name: Build
               run: cargo build --locked --release
 
