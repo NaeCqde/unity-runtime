@@ -73,8 +73,40 @@ pub fn strip(bundle: &mut Bundle, class_ids: &[i32]) -> Result<Vec<ClassStrip>> 
     Ok(out)
 }
 
+/// Keep only the first `keep` objects of every file and drop the rest; report how many went.
+///
+/// This is the halving tool: a cause that is not one class is found by cutting the bundle in
+/// half and seeing which half still fails. References to the dropped objects are left as they
+/// were and dangle, exactly as in `strip`.
+pub fn keep_first(bundle: &mut Bundle, keep: usize) -> Result<usize> {
+    let mut removed = 0;
+    for file in 0..bundle.files().len() {
+        let objects = bundle.files()[file].objects();
+        if objects.len() <= keep {
+            continue;
+        }
+        let ids: Vec<i64> = objects[keep..]
+            .iter()
+            .map(|object| object.path_id)
+            .collect();
+        if let Some(serialized) = bundle.file_mut(file) {
+            removed += serialized.remove(&ids);
+        }
+    }
+    if removed == 0 {
+        bail!(
+            "nothing to keep: every file holds {keep} object(s) or fewer",
+            keep = keep
+        );
+    }
+    Ok(removed)
+}
+
 /// Run `unity-asset strip`.
 pub async fn run(args: &cli::StripArgs, json: bool) -> Result<()> {
+    if args.class.is_empty() && args.keep_first.is_none() {
+        bail!("nothing to do: give --class and/or --keep-first");
+    }
     let input = Input::open_async(&args.input).await?;
     let class_ids: Vec<i32> = args
         .class
@@ -87,8 +119,16 @@ pub async fn run(args: &cli::StripArgs, json: bool) -> Result<()> {
             args.input.display()
         );
     };
-    let stripped = strip(&mut bundle, &class_ids)?;
-    let removed: usize = stripped.iter().map(|entry| entry.removed).sum();
+    let stripped = if class_ids.is_empty() {
+        Vec::new()
+    } else {
+        strip(&mut bundle, &class_ids)?
+    };
+    let kept_removed = match args.keep_first {
+        Some(keep) => keep_first(&mut bundle, keep)?,
+        None => 0,
+    };
+    let removed: usize = stripped.iter().map(|entry| entry.removed).sum::<usize>() + kept_removed;
     let objects_after: usize = bundle.files().iter().map(|file| file.objects().len()).sum();
     let options = WriteOptions {
         compression: Compression::Lz4,
@@ -103,6 +143,7 @@ pub async fn run(args: &cli::StripArgs, json: bool) -> Result<()> {
             "input": args.input.display().to_string(),
             "output": args.output.display().to_string(),
             "removed": removed,
+            "keptFirst": args.keep_first,
             "classes": stripped.iter().map(|entry| json!({
                 "classId": entry.class_id,
                 "class": entry.class,
@@ -120,6 +161,9 @@ pub async fn run(args: &cli::StripArgs, json: bool) -> Result<()> {
         .map(|entry| format!("{} {}", entry.class, entry.removed))
         .collect();
     eprintln!("stripped {removed} object(s): {}", per_class.join(", "));
+    if let Some(keep) = args.keep_first {
+        eprintln!("kept the first {keep} object(s) of every file and dropped {kept_removed}");
+    }
     eprintln!("references to the stripped objects are left as they were and now dangle");
     eprintln!(
         "wrote {}: {objects_after} object(s), {} bytes (lz4)",

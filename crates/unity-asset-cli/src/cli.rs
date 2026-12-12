@@ -362,8 +362,13 @@ pub struct StripArgs {
     /// The bundle to write.
     pub output: PathBuf,
     /// Class to strip (id or name, e.g. `48` or `Shader`); repeat for more than one.
-    #[arg(long = "class", value_name = "NAME|ID", required = true)]
+    #[arg(long = "class", value_name = "NAME|ID")]
     pub class: Vec<String>,
+    /// Keep only the first N objects of every file and drop the rest. Use with `--class` to
+    /// narrow a search: half the bundle at a time, which is how a cause that is not one class
+    /// is found.
+    #[arg(long = "keep-first", value_name = "N")]
+    pub keep_first: Option<usize>,
 }
 
 /// The arguments of `unity-asset bundle write`.
@@ -407,7 +412,7 @@ pub enum RetargetAction {
 pub struct RetargetCheckArgs {
     /// The bundle to inspect.
     pub bundle: PathBuf,
-    /// Version the bundle must match: 2019.4 or 2022.3.
+    /// Version the bundle must match: 2019.4, 2022.3 or 6000.0.
     #[arg(long)]
     pub at: String,
 }
@@ -421,7 +426,7 @@ pub struct RetargetConvertArgs {
     pub input: Option<PathBuf>,
     /// The converted bundle to write.
     pub output: Option<PathBuf>,
-    /// Target version: 2019.4 or 2022.3.
+    /// Target version: 2019.4, 2022.3 or 6000.0 (adjacent steps only).
     #[arg(long)]
     pub to: Option<String>,
     /// Overwrite an existing output file.
@@ -468,7 +473,7 @@ impl RetargetConvertArgs {
                 Ok((input.clone(), output.clone(), to.clone()))
             }
             _ => Err(crate::error::missing_arguments(
-                "unity-asset retarget <input> <output> --to 2019.4|2022.3",
+                "unity-asset retarget <input> <output> --to 2019.4|2022.3|6000.0",
             )),
         }
     }
