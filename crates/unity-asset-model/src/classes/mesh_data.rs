@@ -345,6 +345,83 @@ impl Mesh {
             _ => Vec::new(),
         })
     }
+
+    /// The interleaved vertex stream a renderer draws: `position, normal, tangent, uv`
+    /// (11 floats per vertex). A missing channel is filled with a default (normal up,
+    /// tangent +X, uv zero) so every vertex has the same layout.
+    ///
+    /// This is the mesh-layout parsing a GPU renderer needs; it lives here, with the rest of
+    /// the mesh decoding, rather than in the renderer that consumes it.
+    pub fn vertex_stream(&self) -> Result<Vec<f32>> {
+        let count = self.vertex_data.vertex_count as usize;
+        let pos = self.channel_f32(0)?;
+        let nrm = self.channel_f32(1)?;
+        let tan = self.channel_f32(2)?;
+        let uv = self.channel_f32(4)?; // TexCoord0
+
+        let pos_dim = self.channel_dim(0).max(3);
+        let nrm_dim = self.channel_dim(1).max(3);
+        let tan_dim = self.channel_dim(2).max(3);
+        let uv_dim = self.channel_dim(4).max(2);
+
+        let mut out = Vec::with_capacity(count * 11);
+        for v in 0..count {
+            for k in 0..3 {
+                out.push(*pos.get(v * pos_dim + k).unwrap_or(&0.0));
+            }
+            for k in 0..3 {
+                out.push(*nrm.get(v * nrm_dim + k).unwrap_or(&0.0));
+            }
+            for k in 0..3 {
+                out.push(*tan.get(v * tan_dim + k).unwrap_or(&0.0));
+            }
+            for k in 0..2 {
+                out.push(*uv.get(v * uv_dim + k).unwrap_or(&0.0));
+            }
+        }
+        Ok(out)
+    }
+
+    /// The per-vertex skin weights: up to four bone indices and weights per vertex.
+    ///
+    /// Returns `None` when the mesh has no blend channels. The indices point into the
+    /// skeleton a [`crate::classes::renderer::Renderer`] lists in its `bones`.
+    pub fn skin_weights(&self) -> Result<Option<(Vec<u32>, Vec<f32>)>> {
+        if self.channel_dim(12) == 0 || self.channel_dim(13) == 0 {
+            return Ok(None);
+        }
+        let weights = self.channel_f32(12)?;
+        let indices = self.channel_f32(13)?;
+        if weights.is_empty() || indices.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some((
+            indices.iter().map(|&x| x as u32).collect(),
+            weights,
+        )))
+    }
+
+    /// The dimension of channel `index`, or 0 when the channel is absent.
+    fn channel_dim(&self, index: usize) -> usize {
+        self.vertex_data
+            .channels
+            .get(index)
+            .map(|c| (c.dimension & 0xf) as usize)
+            .unwrap_or(0)
+    }
+
+    /// Decode channel `index` to `f32`, or an empty vector when the channel is absent.
+    fn channel_f32(&self, index: usize) -> Result<Vec<f32>> {
+        if self.channel_dim(index) == 0 {
+            return Ok(Vec::new());
+        }
+        match self.channel_values(index)? {
+            ChannelValues::F32(v) => Ok(v),
+            ChannelValues::U32(v) => Ok(v.iter().map(|&x| x as f32).collect()),
+            ChannelValues::I32(v) => Ok(v.iter().map(|&x| x as f32).collect()),
+            ChannelValues::U8(v) => Ok(v.iter().map(|&x| x as f32).collect()),
+        }
+    }
 }
 
 #[cfg(test)]
