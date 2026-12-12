@@ -126,6 +126,7 @@ async fn run(cmd: Cmd, json: bool) -> Result<ExitCode> {
                 cmd::bundle_write::roundtrip(&args.input, &args.compression, json).await?
             }
         },
+        Cmd::Strip(args) => cmd::strip::run(&args, json).await?,
         Cmd::Retarget { convert, action } => match action {
             Some(cli::RetargetAction::Check(args)) => {
                 cmd::retarget_check::run(&args.bundle, &args.at, json).await?
@@ -260,6 +261,7 @@ fn command_name(cmd: &Cmd) -> String {
             cli::BundleCmd::Delete(_) => "bundle delete".to_owned(),
             cli::BundleCmd::Roundtrip(_) => "bundle roundtrip".to_owned(),
         },
+        Cmd::Strip(_) => "strip".to_owned(),
         Cmd::Retarget { action, .. } => match action {
             Some(cli::RetargetAction::Check(_)) => "retarget check".to_owned(),
             None => "retarget".to_owned(),

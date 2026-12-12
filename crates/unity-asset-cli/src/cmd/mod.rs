@@ -20,6 +20,7 @@ pub mod retarget;
 pub mod retarget_check;
 pub mod scene;
 pub mod set;
+pub mod strip;
 pub mod textures;
 pub mod tree;
 pub mod usage;

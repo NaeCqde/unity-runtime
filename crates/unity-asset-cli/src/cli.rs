@@ -161,6 +161,11 @@ pub enum Cmd {
         #[command(subcommand)]
         cmd: BundleCmd,
     },
+    /// Write a bundle without the objects of the given classes.
+    ///
+    /// The objects that referenced the stripped ones keep their bytes and their references,
+    /// which are now dangling; the strip reports that they are lost instead of fixing them.
+    Strip(StripArgs),
     /// Convert a bundle to another Unity version (`retarget`), or report mismatches
     /// (`retarget check`).
     ///
@@ -347,6 +352,18 @@ pub struct BundleDeleteArgs {
     /// Block compression: none, lz4 or lzma.
     #[arg(long, default_value = "lz4")]
     pub compression: String,
+}
+
+/// The arguments of `unity-asset strip`.
+#[derive(Args, Debug)]
+pub struct StripArgs {
+    /// The input bundle.
+    pub input: PathBuf,
+    /// The bundle to write.
+    pub output: PathBuf,
+    /// Class to strip (id or name, e.g. `48` or `Shader`); repeat for more than one.
+    #[arg(long = "class", value_name = "NAME|ID", required = true)]
+    pub class: Vec<String>,
 }
 
 /// The arguments of `unity-asset bundle write`.
