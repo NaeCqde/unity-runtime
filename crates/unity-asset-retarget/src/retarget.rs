@@ -7,12 +7,11 @@
 //! there is no in-place mode, `--force` only overwrites an existing *output*.
 
 use crate::check::{self, CheckSummary};
-use crate::convert::convert;
+use crate::convert::convert_step;
 use crate::report::{Builder, Container, Head, Report};
-use crate::rule::Dir;
 use crate::rules;
 use crate::trees;
-use crate::version::{self, Version};
+use crate::version::{self, Step, Version};
 use anyhow::{bail, Context, Result};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -33,11 +32,13 @@ pub fn retarget(input: &Path, output: &Path, options: &Options) -> Result<Report
     let mut bundle = Bundle::open(input).with_context(|| format!("reading {}", input.display()))?;
     let from = version::identify(&bundle)?;
     let to = options.to;
-    let dir = if from == Version::V2019 {
-        Dir::Up
+    // Adjacent steps only: a jump over the middle version is refused by `Step::between`.
+    let step = if from == to {
+        None
     } else {
-        Dir::Down
+        Some(Step::between(from, to)?)
     };
+    let dir = step.and_then(Step::dir);
     let mut builder = Builder::new(
         from,
         to,
@@ -53,8 +54,8 @@ pub fn retarget(input: &Path, output: &Path, options: &Options) -> Result<Report
     let before = head(&bundle);
     let files = bundle.files().len();
     let mut edits = Vec::new();
-    if from != to {
-        collect(&bundle, dir, to, &mut builder, &mut edits)?;
+    if let Some(step) = step {
+        collect(&bundle, step, to, &mut builder, &mut edits)?;
         replace_trees(&mut bundle, to, &mut builder)?;
         set_headers(&mut bundle, to)?;
         bundle
@@ -78,7 +79,7 @@ pub fn retarget(input: &Path, output: &Path, options: &Options) -> Result<Report
 /// Read every object, convert its value and queue the re-encoded body.
 fn collect(
     bundle: &Bundle,
-    dir: Dir,
+    step: Step,
     to: Version,
     builder: &mut Builder,
     edits: &mut Vec<Edit>,
@@ -89,7 +90,7 @@ fn collect(
                 .read_object(obj)
                 .with_context(|| format!("reading object {} of file {fi}", obj.path_id))?;
             let original = value.clone();
-            let conversion = convert(obj.class_id, dir, &mut value).with_context(|| {
+            let conversion = convert_step(obj.class_id, step, &mut value).with_context(|| {
                 format!(
                     "converting {} (class {}) object {}",
                     file.class_name(obj.class_id),
@@ -100,23 +101,41 @@ fn collect(
             let changed = !value.identical(&original);
             builder.object(obj.class_id, changed);
             builder.absorb(obj.class_id, &conversion);
-            if rules::for_class(obj.class_id).is_some() {
-                // Re-encode even when no field changed: the body must match the new tree.
-                edits.push(Edit::value(fi, obj.path_id, value));
-            } else if rules::unconvertible(obj.class_id).is_some() {
-                // No value mapping exists, but the body must still be laid out with the
-                // target tree or the file cannot be read at all.
-                let tree = trees::tree(to, obj.class_id)?;
-                let conformed = crate::rebuild::conform(&tree, &original);
+            let name = file.class_name(obj.class_id);
+            if step.dir().is_some() {
+                // 2019.4 ↔ 2022.3: the rule table says which bodies to re-encode.
+                if rules::for_class(obj.class_id).is_some() {
+                    // Re-encode even when no field changed: the body must match the new tree.
+                    edits.push(Edit::value(fi, obj.path_id, value));
+                } else if rules::unconvertible(obj.class_id).is_some() {
+                    // No value mapping exists, but the body must still be laid out with the
+                    // target tree or the file cannot be read at all.
+                    let tree = trees::tree(to, obj.class_id)?;
+                    let conformed = crate::rebuild::conform(&tree, &original);
+                    builder.warn(format!(
+                        "{name} (class {}) object {}: re-encoded against the {} tree; fields that \
+                         do not exist there are dropped",
+                        obj.class_id,
+                        obj.path_id,
+                        to.label()
+                    ));
+                    edits.push(Edit::value(fi, obj.path_id, conformed));
+                } else if !trees::has(to, obj.class_id) {
+                    builder.warn(format!(
+                        "{name} (class {}): no measured {} type tree; the object keeps its bytes",
+                        obj.class_id,
+                        to.label()
+                    ));
+                }
+            } else if !trees::has(to, obj.class_id) {
+                // 6000.0 has no value rules: the values are carried over, so a body only needs
+                // re-encoding when the target tree differs — and without a measured tree it
+                // cannot be, which the check then reports as unknown.
                 builder.warn(format!(
-                    "{} (class {}) object {}: re-encoded against the {} tree; fields that \
-                     do not exist there are dropped",
-                    file.class_name(obj.class_id),
+                    "{name} (class {}): no measured {} type tree; the object keeps its bytes",
                     obj.class_id,
-                    obj.path_id,
                     to.label()
                 ));
-                edits.push(Edit::value(fi, obj.path_id, conformed));
             }
         }
     }
@@ -168,11 +187,14 @@ fn replaced_count(bundle: &Bundle, to: Version, from: Version) -> usize {
     if from == to {
         return 0;
     }
+    // The 2019.4 ↔ 2022.3 steps rewrite a type table entry only when a value rule exists;
+    // with no rule table (the 6000.0 steps) every class with a target tree is replaced.
+    let value_rules = Step::between(from, to).ok().and_then(|s| s.dir()).is_some();
     bundle
         .files()
         .iter()
         .flat_map(|f| f.types())
-        .filter(|t| rules::unconvertible(t.class_id).is_none())
+        .filter(|t| !value_rules || rules::unconvertible(t.class_id).is_none())
         .filter(|t| trees::has(to, t.class_id))
         .count()
 }
@@ -305,17 +327,14 @@ pub fn write_output(input: &Path, output: &Path, bytes: &[u8], force: bool) -> R
 
 /// A retarget of a bundle already in memory, for tests: returns the bytes and the report.
 pub fn retarget_bytes(input: &Path, from: Version, to: Version) -> Result<(Vec<u8>, Report)> {
+    let step = Step::between(from, to)?;
     let mut bundle = Bundle::open(input)?;
-    let dir = if from == Version::V2019 {
-        Dir::Up
-    } else {
-        Dir::Down
-    };
+    let dir = step.dir();
     let mut builder = Builder::new(from, to, &input.display().to_string(), "(memory)");
     let before = head(&bundle);
     let files = bundle.files().len();
     let mut edits = Vec::new();
-    collect(&bundle, dir, to, &mut builder, &mut edits)?;
+    collect(&bundle, step, to, &mut builder, &mut edits)?;
     replace_trees(&mut bundle, to, &mut builder)?;
     set_headers(&mut bundle, to)?;
     let types = replaced_count(&bundle, to, from);

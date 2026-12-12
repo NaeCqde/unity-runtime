@@ -41,7 +41,8 @@ message.
   `StoredTable::Never` keeps the compressed bytes and fails if they grew.
 - **Text assets**: a file read is written back as is (`text → TextAsset → text` is byte identical).
   A single field can be changed and saved.
-- **Version conversion results**: 2019.4 and 2022.3, in both directions (`unity-asset retarget`).
+- **Version conversion results**: 2019.4 and 2022.3 in both directions, and 2022.3 to 6000.0
+  (`unity-asset retarget`).
 - **`.unitypackage`**: bytes determined only by the content (GUID order, fixed mtime, uid/gid 0).
 - **Images and meshes**: textures to PNG, meshes to neutral JSON and OBJ/MTL.
 
@@ -60,15 +61,16 @@ re-serialized with only the edited values replaced.
 | `unity-asset` | Reading and writing text assets as a sequence of documents. Field editing and `diff` live here |
 | `unity-asset-package` | Reading and writing `.unitypackage`. Handles tar and gzip itself |
 | `unity-asset-codec` | Helpers for DXBC shader bytecode and mesh buffers |
-| `unity-asset-retarget` | Converting between 2019.4 and 2022.3, and checking the result |
+| `unity-asset-retarget` | Converting between 2019.4 and 2022.3, from 2022.3 to 6000.0, and checking the result |
 | `unity-asset-rig` | resolves humanoid bone names and `m_TOS` to scene graph nodes |
-| `unity-asset-vrc` | reads VRChat expressions menus (`VRCExpressionsMenu`) out of a bundle and cuts one control out |
 | `unity-asset-restore` | exports a bundle as a `.unitypackage`: prefabs, materials, textures, clips, meshes, with GUID wiring |
 | `unity-asset-cli` | the `unity-asset` binary |
 
 The tables `unity-asset-restore` reads live in `data/` at the root of this repository: `shader-map.json`
 (299 entries) and `script-map.json` (35 entries). VRChat's own rows are not here; they live in
 `vrchat-toolkit`'s `data/`, and its `vrchat-toolkit-restore` layers them on top.
+
+VRChat's expressions menus (`VRCExpressionsMenu`) are VRChat-only code, so the crate that reads them moved to `vrchat-toolkit`'s `vrchat-toolkit-vrc`.
 
 `unity-asset-io` stays a pure parser. It depends neither on the texture decoder nor on code that knows a
 particular product. Knowing what a class means starts at `unity-asset-model`.
@@ -243,7 +245,8 @@ anything differs, the exit code is 1.
 
 ## Converting Unity versions
 
-`unity-asset-retarget` converts bundles between 2019.4 and 2022.3. A per-class-ID rule table is written in
+`unity-asset-retarget` converts bundles between 2019.4 and 2022.3, and from 2022.3 to 6000.0 (a
+single step; 2019.4 straight to 6000.0 is refused). A per-class-ID rule table is written in
 the 2019 to 2022 direction and applied both ways. A conversion rebuilds values, type trees,
 SerializedFile headers and the UnityFS container in that order, and encodes with the target version's
 type tree.
@@ -257,6 +260,24 @@ type tree.
 - Dropped items can be kept as Markdown with `--report <PATH>`. The same content is available as JSON.
 - `unity-asset retarget check` lists objects, `serializedVersion` values and container headers that do not
   match the version, without converting.
+
+### Converting to 6000.0
+
+Only what a real Unity 6 bundle showed is implemented. The real file was a 200.2 MiB `.vrca` whose
+container header says `5.x.x` / `6000.0.67f1-DWR` (UnityFS v8). The targets you can pick are `2019.4`,
+`2022.3` and `6000.0`.
+
+- The 6000.0 type trees are the 20 classes taken from that bundle, in
+  `crates/unity-asset-retarget/data/trees/6000/*.bin` (the same format as 2019 / 2022). Rebuild them with
+  `cargo run -p unity-asset-retarget --example gen_trees6 -- <bundle> data/trees/6000`.
+- That bundle's SerializedFile header says `2022.3.22f1`, and both its trees and its bodies were written
+  by a 2022.3 editor (the container was repacked by 6000.0). No value change could be measured, so a
+  6000.0 conversion rewrites the SerializedFile `unityVersion` and the container header only: values are
+  carried over and the type trees are replaced with the measured ones.
+- For a class with no measured tree (the script types such as `MonoBehaviour`), `check` names it as
+  **unknown** and the conversion keeps that object's bytes and prints one warning. It never passes
+  silently.
+- `check` splits the classes it could read into matching / fixable by conversion / unknown, with counts.
 
 ## Tests
 
@@ -272,6 +293,11 @@ There are 313 tests: unit tests per crate, plus integration tests that use real 
   broken input is handled.
 - `crates/unity-asset-retarget/tests/data/uncompressed/{2019,2022}.bundle` check the conversion round trip
   and that the input is not modified.
+- `crates/unity-asset-io/tests/data/unity6-hana-types.vrca` (106 KiB) is metadata only, trimmed from a real
+  Unity 6 bundle (200.2 MiB, UnityFS v8, header `6000.0.67f1-DWR`) by dropping every object and resource
+  node. `tests/unity6_real.rs` and `crates/unity-asset-retarget/tests/unity6.rs` check its SerializedFile
+  version 22 header, its 42 type trees and that a rewrite is byte identical. Rebuild it with
+  `cargo run -p unity-asset-io --example make_unity6_fixture -- <bundle> <out>`.
 - The real samples are expected in `/tmp/sm4task` (`sample_a.bundle`, `sample_b.bundle`,
   `reference_b.bundle`). Where they are missing, those tests print one line and are skipped.
 

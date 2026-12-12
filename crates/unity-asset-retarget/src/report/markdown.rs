@@ -52,6 +52,18 @@ impl Report {
             let _ = writeln!(out);
         }
 
+        if self.rules.is_empty() && self.from != self.to {
+            let _ = writeln!(out, "## Rule table ({} -> {})\n", self.from, self.to);
+            let _ = writeln!(
+                out,
+                "No value rule was measured for this step: every class measured in a real {} \
+                 bundle has a type tree byte-identical to its {} one, and its objects \
+                 re-encode to the same bytes. Only the engine string, the SerializedFile \
+                 version and the container header change. Classes without a measured tree \
+                 are listed under warnings and under `unknown` in the check.\n",
+                self.to, self.from
+            );
+        }
         let _ = writeln!(out, "## Rule table ({} -> {})\n", self.from, self.to);
         let _ = writeln!(out, "`hits` = objects the rule touched in this run, `lost` = objects where it actually discarded or changed a value.\n");
         let mut class: i32 = -1;

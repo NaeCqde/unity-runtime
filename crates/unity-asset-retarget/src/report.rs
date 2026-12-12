@@ -181,9 +181,11 @@ impl Builder {
     }
 
     /// Finish the report: build the direction's rule table with the hit counts.
+    ///
+    /// `dir` is `None` for the 2022.3 ↔ 6000.0 step, which has no measured value rule.
     pub fn finish(
         mut self,
-        dir: Dir,
+        dir: Option<Dir>,
         container: Container,
         files: usize,
         types_replaced: usize,
@@ -204,20 +206,23 @@ impl Builder {
                 self.warn(text);
             }
         }
-        self.report.rules = rule_rows(dir)
-            .into_iter()
-            .map(|mut row| {
-                let key_base = row.class_id;
-                // Rules of a class are matched by their index in the class table.
-                if let Some((index, _)) = rule_index(key_base, &row) {
-                    if let Some((hits, lost)) = self.hits.get(&(key_base, index)) {
-                        row.hits = *hits;
-                        row.lost_hits = *lost;
-                    }
+        self.report.rules = match dir {
+            Some(dir) => rule_rows(Some(dir)),
+            None => Vec::new(),
+        }
+        .into_iter()
+        .map(|mut row| {
+            let key_base = row.class_id;
+            // Rules of a class are matched by their index in the class table.
+            if let Some((index, _)) = rule_index(key_base, &row) {
+                if let Some((hits, lost)) = self.hits.get(&(key_base, index)) {
+                    row.hits = *hits;
+                    row.lost_hits = *lost;
                 }
-                row
-            })
-            .collect();
+            }
+            row
+        })
+        .collect();
         self.report
     }
 
@@ -250,8 +255,9 @@ fn kind_of(op: Op) -> &'static str {
 }
 
 /// The full rule table of `dir`, without hit counts.
-pub fn rule_rows(dir: Dir) -> Vec<RuleRow> {
+pub fn rule_rows(dir: Option<Dir>) -> Vec<RuleRow> {
     let mut rows = Vec::new();
+    let Some(dir) = dir else { return rows };
     for class in rules::ALL {
         for rule in class.rules {
             rows.push(row_of(class, rule, dir));

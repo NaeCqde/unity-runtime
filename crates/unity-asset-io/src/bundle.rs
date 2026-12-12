@@ -182,6 +182,21 @@ impl Bundle {
         &self.files
     }
 
+    /// Drop the directory nodes the callback gives `true` for, so their bytes are not written
+    /// again (for example the `.resS` / `.resource` streams of a file whose objects are gone).
+    ///
+    /// Only loose resource nodes may be dropped: a SerializedFile node keeps its place so
+    /// [`Bundle::files`] stays aligned with the directory. Returns how many nodes went.
+    pub fn remove_resource_nodes<F>(&mut self, mut drop: F) -> usize
+    where
+        F: FnMut(&BundleNode) -> bool,
+    {
+        let resources = |nodes: &[BundleNode]| nodes.iter().filter(|n| !n.is_serialized()).count();
+        let before = resources(&self.nodes);
+        self.nodes.retain(|n| n.is_serialized() || !drop(n));
+        before - resources(&self.nodes)
+    }
+
     /// The raw bytes of a directory node.
     pub fn node_bytes(&self, node: &BundleNode) -> Option<&[u8]> {
         self.data.get(node_range(node, self.data.len()).ok()?)

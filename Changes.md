@@ -2,6 +2,12 @@
 
 ## 次の版
 
+- VRChat 専用だった `crates/unity-asset-vrc` を `vrchat-toolkit` の `crates/vrchat-toolkit-vrc` に移した(`unity-asset` に VRChat 専用コードを入れない方針)。ワークスペースの `members` から外し、README のクレート一覧からも消した。中身は変えていない
+
+- `unity-asset retarget --to 6000.0` と `unity-asset retarget check --at 6000.0` を足した。選べる変換先は `2019.4`、`2022.3`、`6000.0` だけで、6000.0 は 2022.3 からの 1 段だけ(2019.4 からは拒否)。判定は変換元と変換先の組(`Step::Up` / `Down` / `Up6` / `Down6`)で持つようにした
+- 実物の Unity 6 バンドル(200.2 MiB の `.vrca`、UnityFS v8、ヘッダ `6000.0.67f1-DWR`、42 クラス、5143 オブジェクト)から型ツリーを 20 クラス取り出し、`crates/unity-asset-retarget/data/trees/6000/*.bin` に置いた。取り出しは `examples/gen_trees6.rs`。そのバンドルの SerializedFile は `2022.3.22f1` の編集機が書いたものだったので、値の変化は測れず、6000.0 への変換では `unityVersion` とコンテナのヘッダ、型ツリーだけを書き換え、値をそのまま持ち越す
+- `retarget check` は、解析できたクラスを「一致 / 変換で直せる / 不明」に分けて数と名前を出すようにした。ツリーを測っていないクラス(`MonoBehaviour` などのスクリプト型)は不明として名指しし、変換はそのオブジェクトのバイトを警告 1 行付きでそのまま残す(黙って通さない)
+- 実物の Unity 6 バンドルからオブジェクトと資源ノードを落としたメタデータだけのフィクスチャ(106 KiB)を `crates/unity-asset-io/tests/data/unity6-hana-types.vrca` に置いた。SerializedFile version 22 のヘッダ、42 個の型ツリー(`Hash128` + 長さ付きツリー)、書き戻しのバイト一致を確かめる。作り直しは `examples/make_unity6_fixture.rs`。200 MiB の元ファイルはリポジトリに入れない
 - ブロック表を圧縮しても小さくならないときの扱いを呼び手が選べるようにした(`WriteOptions::stored_table`)。既定の `StoredTable::Allow` は生のまま(フラグの 0 番ビット)書き、大きくなることはないしエラーにもならない。`StoredTable::Never` は圧縮したバイトをそのまま書き、大きくなったらエラーにする。stored の表を拒む相手( VRChat のアップロードスキャンは拒む) は `Never` を指定する。以前は VRChat の都合が `unity-asset-io` の既定動作として埋め込まれていた
 - 低レベルのオブジェクト操作を足した(`unity-asset-io` の `bundle_low`): `iter_objects`(全オブジェクトを (file, entry) で列挙)、`object_refs`、`object_entry`、`read_object`、`class_of`、`name_of`、`objects_named`(名前で探す)、`rename_object`(`m_Name` を書き換える)、`references_of`(そのオブジェクトを指しているオブジェクト)、`pointers_of`(そのオブジェクトが持つ PPtr)。削除や付け替えの前に「誰が指しているか」を見るためのもの
 - `unity-asset bundle delete <IN> --path-id <ID>...` を足した。行を消す前に全オブジェクトを型ツリーで読み、消すオブジェクトを指す PPtr を `m_FileID = 0` / `m_PathID = 0` に書き換える(Unity の「無し」の書き方)。参照を持っていたオブジェクトだけを書き戻すので、他のオブジェクトのバイトは変わらない。消したオブジェクトの行と本文は落とすが、`.resS` は削らない

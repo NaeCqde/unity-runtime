@@ -20,22 +20,32 @@ pub async fn run(bundle: &Path, at: &str, json: bool) -> Result<()> {
 }
 
 fn print_text(path: &Path, summary: &CheckSummary) {
+    let status = if !summary.problems.is_empty() {
+        "DOES NOT MATCH"
+    } else if summary.unknown.is_empty() {
+        "matches"
+    } else {
+        "matches where measured (unknown classes below)"
+    };
     eprintln!(
-        "{} against {}: {} ({} objects encoded, {} classes skipped)",
+        "{} against {}: {} ({} objects encoded, {} objects in {} unknown class(es))",
         path.display(),
         summary.at,
-        if summary.ok {
-            "matches"
-        } else {
-            "DOES NOT MATCH"
-        },
+        status,
         summary.checked,
-        summary.skipped
+        summary.skipped,
+        summary.unknown.len()
     );
     for problem in &summary.problems {
         eprintln!(
             "  {} (class {}, path id {}): {}",
             problem.class, problem.class_id, problem.path_id, problem.problem
+        );
+    }
+    for unknown in &summary.unknown {
+        eprintln!(
+            "  unknown {} (class {}, {} object(s)): {}",
+            unknown.class, unknown.class_id, unknown.objects, unknown.reason
         );
     }
 }

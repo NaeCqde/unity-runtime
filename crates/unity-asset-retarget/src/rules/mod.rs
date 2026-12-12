@@ -10,6 +10,7 @@ mod shader;
 mod sprite;
 mod texture2d;
 mod transform;
+pub mod unity6;
 mod yaml_only;
 
 use crate::rule::{ClassRules, Op, Rule, YamlOnly};
@@ -34,6 +35,15 @@ const fn mesh_renderer() -> ClassRules {
 
 const fn skinned() -> ClassRules {
     renderer::SKINNED_MESH_RENDERER
+}
+
+/// The name of `class_id` for reports: the table's name, else Unity's class name.
+pub fn name_or(class_id: i32) -> &'static str {
+    for_class(class_id)
+        .map(|c| c.name)
+        .or_else(|| unconvertible(class_id).map(|u| u.name))
+        .or_else(|| unity_asset_io::class_ids::class_name(class_id))
+        .unwrap_or("(unmeasured)")
 }
 
 /// The rules of `class_id`, if the table converts it.

@@ -12,7 +12,7 @@ pub struct Args<'a> {
     pub input: &'a Path,
     /// Where the converted bundle goes.
     pub output: &'a Path,
-    /// `2019.4` or `2022.3`.
+    /// `2019.4`, `2022.3` or `6000.0` (one step along the chain).
     pub to: &'a str,
     /// Overwrite an existing output file.
     pub force: bool,
@@ -142,13 +142,26 @@ fn print_text(report: &unity_asset_retarget::report::Report, size: u64) {
     }
     if let Some(check) = &report.self_check {
         eprintln!(
-            "self-check against {}: {} ({} objects encoded, {} skipped, {} problem(s))",
+            "self-check against {}: {} ({} objects encoded, {} skipped, {} problem(s), {} unknown class(es))",
             report.to,
-            if check.ok { "clean" } else { "MISMATCH" },
+            if !check.problems.is_empty() {
+                "MISMATCH"
+            } else if check.unknown.is_empty() {
+                "clean"
+            } else {
+                "not fully proven"
+            },
             check.checked,
             check.skipped,
-            check.problems.len()
+            check.problems.len(),
+            check.unknown.len()
         );
+        for unknown in &check.unknown {
+            eprintln!(
+                "  unknown: {} (class {}, {} object(s)): {}",
+                unknown.class, unknown.class_id, unknown.objects, unknown.reason
+            );
+        }
     }
     if report.lossy() {
         eprintln!("result: converted with losses (see the list above)");

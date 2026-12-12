@@ -636,14 +636,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "unity-asset-vrc"
-version = "0.3.0"
-dependencies = [
- "anyhow",
- "unity-asset-io",
-]
-
-[[package]]
 name = "unity-asset-yaml"
 version = "0.3.0"
 dependencies = [

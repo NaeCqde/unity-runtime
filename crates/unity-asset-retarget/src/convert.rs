@@ -11,6 +11,7 @@ use crate::custom;
 use crate::lit::Lit;
 use crate::rule::{Dir, IntKind, Op, Rule};
 use crate::rules;
+use crate::version::Step;
 use anyhow::Result;
 use unity_asset_io::Val;
 
@@ -95,6 +96,29 @@ pub fn dir_label(dir: Dir) -> &'static str {
         Dir::Up => "2019.4 -> 2022.3",
         Dir::Down => "2022.3 -> 2019.4",
     }
+}
+
+/// Convert one object along `step`.
+///
+/// The 2019.4 ↔ 2022.3 steps apply the rule table. The 6000.0 steps have no value rule:
+/// every class measured in a real 6000.0 bundle has a type tree byte-identical to its
+/// 2022.3 one (see [`crate::rules::unity6`]), so the values are carried over unchanged and
+/// a class whose 6000.0 delta is not measured is reported instead of silently accepted.
+pub fn convert_step(class_id: i32, step: Step, value: &mut Val) -> Result<Conversion> {
+    let Some(dir) = step.dir() else {
+        let mut out = Conversion::default();
+        if rules::unity6::delta(class_id) != Some(rules::unity6::Delta::Unchanged) {
+            out.warnings.push(format!(
+                "{} (class {}): the {} delta of this class is not measured; its values are \
+                 copied unchanged",
+                rules::name_or(class_id),
+                class_id,
+                step.label()
+            ));
+        }
+        return Ok(out);
+    };
+    convert(class_id, dir, value)
 }
 
 fn apply_rule(

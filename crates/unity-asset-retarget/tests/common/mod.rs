@@ -15,6 +15,8 @@ pub fn fixture(variant: &str, version: Version) -> PathBuf {
     let name = match version {
         Version::V2019 => "2019.bundle",
         Version::V2022 => "2022.bundle",
+        // There is one Unity 6 fixture, and it is metadata only (`tests/unity6.rs`).
+        Version::V6000 => panic!("no 6000.0 bundle fixture: use the metadata fixture"),
     };
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/data")
