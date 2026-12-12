@@ -1,0 +1,20 @@
+[package]
+name = "unity-render-cli"
+description = "The unity-render binary: loads any Unity input into a render scene and draws it with the wgpu renderer, in a window or to a PNG"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "unity-render"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+env_logger.workspace = true
+pollster.workspace = true
+unity-render-core = { path = "../unity-render-core" }
+unity-render-gpu = { path = "../unity-render-gpu" }
+winit.workspace = true
