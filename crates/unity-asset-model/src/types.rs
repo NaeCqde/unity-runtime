@@ -2,7 +2,7 @@
 //! matrices, colours, bounds and `PPtr`.
 
 use crate::fields::{get_f32, get_model, obj, Model};
-use crate::math::{Mat4, Quat, Vec2, Vec3};
+use crate::math::{Mat4, Quat, Vec2, Vec3, Vec4};
 use anyhow::{anyhow, Result};
 use unity_asset_io::Val;
 
@@ -29,6 +29,19 @@ pub struct Color {
     pub b: f32,
     /// Alpha.
     pub a: f32,
+}
+
+/// A 2D rectangle (`Rectf`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Rect {
+    /// X origin.
+    pub x: f32,
+    /// Y origin.
+    pub y: f32,
+    /// Width.
+    pub width: f32,
+    /// Height.
+    pub height: f32,
 }
 
 /// An axis-aligned box as centre + half extents (`AABB`).
@@ -98,6 +111,25 @@ impl Model for Vec3 {
     }
 }
 
+impl Model for Vec4 {
+    fn from_val(v: &Val) -> Result<Vec4> {
+        Ok(Vec4::new(
+            get_f32(v, "x")?,
+            get_f32(v, "y")?,
+            get_f32(v, "z")?,
+            get_f32(v, "w")?,
+        ))
+    }
+    fn to_val(&self) -> Val {
+        obj(vec![
+            ("x", Val::F32(self.x)),
+            ("y", Val::F32(self.y)),
+            ("z", Val::F32(self.z)),
+            ("w", Val::F32(self.w)),
+        ])
+    }
+}
+
 impl Model for Quat {
     fn from_val(v: &Val) -> Result<Quat> {
         Ok(Quat::new(
@@ -132,6 +164,25 @@ impl Model for Color {
             ("g", Val::F32(self.g)),
             ("b", Val::F32(self.b)),
             ("a", Val::F32(self.a)),
+        ])
+    }
+}
+
+impl Model for Rect {
+    fn from_val(v: &Val) -> Result<Rect> {
+        Ok(Rect {
+            x: get_f32(v, "x")?,
+            y: get_f32(v, "y")?,
+            width: get_f32(v, "width")?,
+            height: get_f32(v, "height")?,
+        })
+    }
+    fn to_val(&self) -> Val {
+        obj(vec![
+            ("x", Val::F32(self.x)),
+            ("y", Val::F32(self.y)),
+            ("width", Val::F32(self.width)),
+            ("height", Val::F32(self.height)),
         ])
     }
 }
@@ -196,5 +247,28 @@ pub fn opt_pptr(v: &Val, name: &str) -> Result<Option<PPtr>> {
     match v.get(name) {
         Some(p) => Ok(Some(PPtr::from_val(p)?)),
         None => Ok(None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vec4_and_rect_round_trip() {
+        let v4 = Vec4::new(1.5, -2.5, 3.0, 4.25);
+        let val = v4.to_val();
+        assert_eq!(Vec4::from_val(&val).expect("Vec4"), v4);
+        assert!(val.identical(&Vec4::from_val(&val).unwrap().to_val()));
+
+        let rect = Rect {
+            x: 10.0,
+            y: 20.0,
+            width: 320.0,
+            height: 240.0,
+        };
+        let rval = rect.to_val();
+        assert_eq!(Rect::from_val(&rval).expect("Rect"), rect);
+        assert!(rval.identical(&Rect::from_val(&rval).unwrap().to_val()));
     }
 }

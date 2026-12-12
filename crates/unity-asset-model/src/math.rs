@@ -26,6 +26,19 @@ pub struct Vec3 {
     pub z: f32,
 }
 
+/// A 4-component vector.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Vec4 {
+    /// X component.
+    pub x: f32,
+    /// Y component.
+    pub y: f32,
+    /// Z component.
+    pub z: f32,
+    /// W component.
+    pub w: f32,
+}
+
 /// A rotation quaternion (`x, y, z, w`, Unity order).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Quat {
@@ -80,6 +93,21 @@ impl Vec3 {
             .abs()
             .max((self.y - o.y).abs())
             .max((self.z - o.z).abs())
+    }
+}
+
+impl Vec4 {
+    /// The zero vector.
+    pub const ZERO: Vec4 = Vec4::new(0.0, 0.0, 0.0, 0.0);
+
+    /// Build a vector.
+    pub const fn new(x: f32, y: f32, z: f32, w: f32) -> Vec4 {
+        Vec4 { x, y, z, w }
+    }
+
+    /// The components as an array.
+    pub fn to_array(self) -> [f32; 4] {
+        [self.x, self.y, self.z, self.w]
     }
 }
 
@@ -347,5 +375,12 @@ mod tests {
         let b = Mat4::from_trs(Vec3::ZERO, Quat::IDENTITY, Vec3::new(2.0, 2.0, 2.0));
         let p = a.mul(&b).transform_point(Vec3::new(1.0, 0.0, 0.0));
         assert!((p.x - 3.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn vec4_basics() {
+        assert_eq!(super::Vec4::ZERO.to_array(), [0.0, 0.0, 0.0, 0.0]);
+        let v = super::Vec4::new(1.0, 2.0, 3.0, 4.0);
+        assert_eq!(v.to_array(), [1.0, 2.0, 3.0, 4.0]);
     }
 }

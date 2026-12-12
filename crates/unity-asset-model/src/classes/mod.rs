@@ -5,16 +5,22 @@ pub mod animation_clip;
 pub mod animation_curves;
 pub mod animator;
 pub mod avatar;
+pub mod canvas;
+pub mod font;
 pub mod game_object;
 pub mod material;
 pub mod mesh;
 pub mod mesh_data;
 pub mod mesh_shapes;
 pub mod mono_behaviour;
+pub mod mono_script;
+pub mod rect_transform;
 pub mod renderer;
 pub mod shader;
+pub mod sprite;
 pub mod texture;
 pub mod transform;
+pub mod ugui;
 
 /// Unity class ids used by the model layer.
 pub mod ids {
@@ -44,8 +50,20 @@ pub mod ids {
     pub const ANIMATOR: i32 = 95;
     /// `MonoBehaviour`.
     pub const MONO_BEHAVIOUR: i32 = 114;
+    /// `MonoScript`.
+    pub const MONO_SCRIPT: i32 = 115;
+    /// `Font`.
+    pub const FONT: i32 = 128;
     /// `SkinnedMeshRenderer`.
     pub const SKINNED_MESH_RENDERER: i32 = 137;
+    /// `Sprite`.
+    pub const SPRITE: i32 = 213;
+    /// `CanvasRenderer`.
+    pub const CANVAS_RENDERER: i32 = 222;
+    /// `Canvas`.
+    pub const CANVAS: i32 = 223;
     /// `RectTransform`.
     pub const RECT_TRANSFORM: i32 = 224;
+    /// `CanvasGroup`.
+    pub const CANVAS_GROUP: i32 = 225;
 }

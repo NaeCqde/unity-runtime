@@ -395,10 +395,7 @@ impl Mesh {
         if weights.is_empty() || indices.is_empty() {
             return Ok(None);
         }
-        Ok(Some((
-            indices.iter().map(|&x| x as u32).collect(),
-            weights,
-        )))
+        Ok(Some((indices.iter().map(|&x| x as u32).collect(), weights)))
     }
 
     /// The dimension of channel `index`, or 0 when the channel is absent.

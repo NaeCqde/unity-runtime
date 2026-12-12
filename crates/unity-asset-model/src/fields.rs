@@ -60,6 +60,13 @@ impl Residual {
     pub fn get(&self, name: &str) -> Option<&Val> {
         self.extra.iter().find(|(n, _)| n == name).map(|(_, v)| v)
     }
+
+    /// Whether a modelled field should be emitted during [`Self::assemble`]:
+    /// `true` when the residual is empty (newly constructed value) or `name` was present in
+    /// the original struct.
+    pub fn should_emit(&self, name: &str) -> bool {
+        self.order.is_empty() || self.order.iter().any(|n| n == name)
+    }
 }
 
 /// A required field.
@@ -74,6 +81,17 @@ pub fn get_f32(v: &Val, name: &str) -> Result<f32> {
         .ok_or_else(|| anyhow!("field `{name}` is not a number"))
 }
 
+/// An optional `float` field (`None` when absent).
+pub fn opt_f32(v: &Val, name: &str) -> Result<Option<f32>> {
+    match v.get(name) {
+        Some(val) => val
+            .as_f32()
+            .map(Some)
+            .ok_or_else(|| anyhow!("field `{name}` is not a number")),
+        None => Ok(None),
+    }
+}
+
 /// A required signed integer field.
 pub fn get_i64(v: &Val, name: &str) -> Result<i64> {
     field(v, name)?
@@ -84,6 +102,17 @@ pub fn get_i64(v: &Val, name: &str) -> Result<i64> {
 /// A required integer field as `i32`.
 pub fn get_i32(v: &Val, name: &str) -> Result<i32> {
     Ok(get_i64(v, name)? as i32)
+}
+
+/// An optional integer field as `i32` (`None` when absent).
+pub fn opt_i32(v: &Val, name: &str) -> Result<Option<i32>> {
+    match v.get(name) {
+        Some(val) => val
+            .as_i64()
+            .map(|n| Some(n as i32))
+            .ok_or_else(|| anyhow!("field `{name}` is not an integer")),
+        None => Ok(None),
+    }
 }
 
 /// A required integer field as `u32`.
@@ -103,12 +132,34 @@ pub fn get_bool(v: &Val, name: &str) -> Result<bool> {
         .ok_or_else(|| anyhow!("field `{name}` is not a bool"))
 }
 
+/// An optional `bool` field (`None` when absent).
+pub fn opt_bool(v: &Val, name: &str) -> Result<Option<bool>> {
+    match v.get(name) {
+        Some(val) => val
+            .as_bool()
+            .map(Some)
+            .ok_or_else(|| anyhow!("field `{name}` is not a bool")),
+        None => Ok(None),
+    }
+}
+
 /// A required string field.
 pub fn get_string(v: &Val, name: &str) -> Result<String> {
     field(v, name)?
         .as_str()
         .map(str::to_owned)
         .ok_or_else(|| anyhow!("field `{name}` is not a string"))
+}
+
+/// An optional string field (`None` when absent).
+pub fn opt_string(v: &Val, name: &str) -> Result<Option<String>> {
+    match v.get(name) {
+        Some(val) => val
+            .as_str()
+            .map(|s| Some(s.to_owned()))
+            .ok_or_else(|| anyhow!("field `{name}` is not a string")),
+        None => Ok(None),
+    }
 }
 
 /// A required byte-vector field.
@@ -120,9 +171,27 @@ pub fn get_bytes(v: &Val, name: &str) -> Result<Vec<u8>> {
     }
 }
 
+/// An optional byte-vector field (`None` when absent).
+pub fn opt_bytes(v: &Val, name: &str) -> Result<Option<Vec<u8>>> {
+    match v.get(name) {
+        Some(_) => get_bytes(v, name).map(Some),
+        None => Ok(None),
+    }
+}
+
 /// A required nested struct, via its [`Model`] impl.
 pub fn get_model<T: Model>(v: &Val, name: &str) -> Result<T> {
     T::from_val(field(v, name)?).with_context(|| format!("in field `{name}`"))
+}
+
+/// An optional nested struct (`None` when absent).
+pub fn opt_model<T: Model>(v: &Val, name: &str) -> Result<Option<T>> {
+    match v.get(name) {
+        Some(val) => T::from_val(val)
+            .with_context(|| format!("in field `{name}`"))
+            .map(Some),
+        None => Ok(None),
+    }
 }
 
 fn items<'a>(v: &'a Val, name: &str) -> Result<&'a [Val]> {
