@@ -19,6 +19,8 @@
 //!
 //! - [`model`] — the [`RenderScene`] and its parts: [`RenderMesh`], [`SubMesh`], [`Material`],
 //!   [`Texture`], [`Bone`], [`Animation`].
+//! - [`math`] — column-major 4x4 matrix and quaternion helpers shared by the camera, skinning and
+//!   the loaders.
 //! - [`load`] — the input dispatch and the per-format loaders (bundle, unitypackage, scene, project).
 //! - [`anim`] — evaluating animation-clip curves into bone transforms at a time `t`.
 //! - [`skin`] — the bone palette (`inverse bind pose × bone matrix`) and the skinned vertex output.
@@ -27,7 +29,9 @@
 pub mod anim;
 pub mod camera;
 pub mod load;
+pub mod math;
 pub mod model;
 pub mod skin;
 
+pub use math::Mat4;
 pub use model::{Animation, Bone, Material, RenderMesh, RenderScene, SubMesh, Texture};

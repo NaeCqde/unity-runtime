@@ -4,10 +4,69 @@
 //! of the [`unity-render-gpu`] renderer. It holds the drawable meshes with their vertices,
 //! submeshes and materials, the bone hierarchy, the animation clips and the camera framing.
 
+/// A whole render scene: every drawable mesh, the materials and textures they reference, and the
+/// scene name. This is the single output of the loaders and the single input of the renderer.
+#[derive(Debug, Clone, Default)]
+pub struct RenderScene {
+    /// The drawable meshes, each with its own vertex stream, submeshes, bones and clips.
+    pub meshes: Vec<RenderMesh>,
+    /// The scene's materials, indexed by [`SubMesh::material`].
+    pub materials: Vec<Material>,
+    /// The scene's textures, indexed by the [`Material`] texture slots.
+    pub textures: Vec<Texture>,
+    /// A human-readable name for the scene, taken from the input file or archive.
+    pub name: String,
+}
+
+impl RenderScene {
+    /// The scene's axis-aligned bounding box as `min, max`, over every mesh's bind-pose vertices.
+    ///
+    /// Skinned meshes contribute their vertices in bind space (the bind-pose palette is the
+    /// identity, so the bind-pose positions are the drawn positions); static meshes contribute the
+    /// world-space positions the loader baked in. Returns the default box when the scene is empty.
+    pub fn bounds(&self) -> ([f32; 3], [f32; 3]) {
+        let mut min = [f32::MAX; 3];
+        let mut max = [f32::MIN; 3];
+        let mut any = false;
+        for mesh in &self.meshes {
+            let mut v = [0.0f32; 3];
+            for chunk in mesh.vertex_data.chunks_exact(11) {
+                v[0] = chunk[0];
+                v[1] = chunk[1];
+                v[2] = chunk[2];
+                for k in 0..3 {
+                    min[k] = min[k].min(v[k]);
+                    max[k] = max[k].max(v[k]);
+                }
+                any = true;
+            }
+        }
+        if !any {
+            return ([0.0; 3], [0.0; 3]);
+        }
+        (min, max)
+    }
+
+    /// Whether the scene has at least one drawable mesh with indices.
+    pub fn is_empty(&self) -> bool {
+        self.meshes.is_empty()
+    }
+}
+
+/// Per-vertex skinning data for a skinned mesh: up to four bone indices and weights per vertex.
+#[derive(Debug, Clone, Default)]
+pub struct SkinWeights {
+    /// Four bone indices per vertex, into the mesh's [`RenderMesh::bones`].
+    pub indices: Vec<u32>,
+    /// Four bone weights per vertex, summing to one for a normalised skin.
+    pub weights: Vec<f32>,
+}
+
 /// One drawable object in the scene.
 #[derive(Debug, Clone, Default)]
 pub struct RenderMesh {
-    /// The vertices, in the mesh's local space, as a flat `position, normal, tangent, uv` stream.
+    /// The vertices, in the mesh's local space, as a flat `position, normal, tangent, uv` stream
+    /// (11 floats per vertex).
     pub vertex_data: Vec<f32>,
     /// The vertex count (the number of vertices, not the number of floats).
     pub vertex_count: u32,
@@ -17,6 +76,8 @@ pub struct RenderMesh {
     pub submeshes: Vec<SubMesh>,
     /// The bone hierarchy this mesh is skinned to, if it is skinned.
     pub bones: Vec<Bone>,
+    /// The per-vertex skinning weights and bone indices, if the mesh is skinned.
+    pub skin: Option<SkinWeights>,
     /// The animation clips that drive `bones`, if any.
     pub animations: Vec<Animation>,
     /// The bind-pose bone matrices (the inverse of the bind-pose bone transforms), used by
