@@ -28,10 +28,25 @@
 
 pub mod anim;
 pub mod camera;
+pub mod culling;
 pub mod load;
 pub mod math;
 pub mod model;
+pub mod primitives;
 pub mod skin;
+pub mod ugui;
+pub mod ui;
 
+pub use camera::{CameraPreset, View};
+pub use culling::{BoundingSphere, Frustum, LodSettings};
 pub use math::Mat4;
-pub use model::{Animation, Bone, Material, RenderMesh, RenderScene, SubMesh, Texture};
+pub use model::{Animation, Bone, Material, RenderLayer, RenderMesh, RenderScene, SubMesh, Texture};
+pub use primitives::Primitive;
+pub use ugui::{
+    CanvasGroupData, CanvasRenderMode, CanvasScalerConfig, GlyphAtlas, RectTransformData,
+    ResolvedNode, ScreenMatchMode, UguiCanvas, UguiEvent, UguiFillMethod, UguiFont, UguiGraphic,
+    UguiGridLayout, UguiImage, UguiImageType, UguiInteractionState, UguiLayout, UguiLayoutElement,
+    UguiLayoutGroup, UguiLinearLayout, UguiMask, UguiNode, UguiRawImage, UguiScene, UguiSelectable,
+    UguiSelectableKind, UguiSprite, UguiText, UguiTextAlignment, UiScaleMode,
+};
+pub use ui::{UiDrawCommand, UiDrawList, UiTexture, UiVertex};

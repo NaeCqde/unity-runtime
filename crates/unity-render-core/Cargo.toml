@@ -8,7 +8,38 @@ publish.workspace = true
 
 [dependencies]
 anyhow.workspace = true
-unity-asset-io.workspace = true
-unity-asset-model.workspace = true
-unity-asset-textures.workspace = true
-unity-asset-package.workspace = true
+fontdue = { workspace = true, optional = true }
+unity-asset-io = { workspace = true, optional = true }
+unity-asset-model = { workspace = true, optional = true }
+unity-asset-textures = { workspace = true, optional = true }
+
+[features]
+# Everything a desktop build wants. A consumer that only reads one input format, or that cannot
+# afford the texture decoders, turns this off and picks what it needs:
+#
+#   unity-render-core = { version = "...", default-features = false, features = ["bundle"] }
+#
+# Every feature only adds parsing code (and its dependencies); the render-scene model, the
+# animation evaluation, the skinning maths, the camera and the uGUI layout/tessellation engine are
+# always compiled.
+default = ["bundle", "textures", "animation", "fs", "fonts"]
+
+# UnityFS bundles: `.bundle`, `.assets` and `.vrca`. Pulls in the Unity reader (unity-asset).
+bundle = ["dep:unity-asset-io", "dep:unity-asset-model"]
+
+# Decoding the textures the materials point at (BC/ETC/ASTC/... to RGBA8). Without it a material
+# keeps its tint colour and the renderer draws untextured surfaces, and the texture decoders are
+# not linked at all.
+textures = ["bundle", "dep:unity-asset-textures"]
+
+# Evaluating animation clips into bone transforms. Without it a scene carries no clips, so the
+# viewer shows the bind pose and no time is spent walking the clip curve data.
+animation = ["bundle"]
+
+# Reading from the filesystem: `load::load_any(path)`. Turn it off for a build that only ever
+# hands in bytes (`load::load_bytes`), such as a WebAssembly module.
+fs = []
+
+# TrueType/OpenType glyph rasterization for uGUI `Text` via `fontdue`. Without it, `GlyphAtlas`
+# falls back to the built-in 8x8 ASCII bitmap font with zero extra dependencies.
+fonts = ["dep:fontdue"]

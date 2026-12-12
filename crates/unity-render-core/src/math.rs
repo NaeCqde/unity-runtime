@@ -86,15 +86,34 @@ impl Mat4 {
     }
 
     /// A right-handed perspective projection for a vertical field of view `fov_y` (radians),
-    /// `aspect` = width/height, and the given near/far planes. Maps to the `-1..1` clip box.
+    /// `aspect` = width/height, and the given near/far planes.
+    ///
+    /// Depth maps to `0..1`, the convention of every modern graphics API (and of the renderer);
+    /// it is not the `-1..1` box of old OpenGL.
     pub fn perspective(fov_y: f32, aspect: f32, near: f32, far: f32) -> Self {
         let f = 1.0 / (fov_y * 0.5).tan();
         let mut m = [0.0f32; 16];
         m[0] = f / aspect;
         m[5] = f;
-        m[10] = (far + near) / (near - far);
+        m[10] = far / (near - far);
         m[11] = -1.0;
-        m[14] = (2.0 * far * near) / (near - far);
+        m[14] = (far * near) / (near - far);
+        Mat4(m)
+    }
+
+    /// A right-handed orthographic projection, with depth mapped to `0..1`.
+    ///
+    /// The shadow pass uses this: the sun has no perspective, so its depth map is an orthographic
+    /// box around the whole scene.
+    pub fn orthographic(left: f32, right: f32, bottom: f32, top: f32, near: f32, far: f32) -> Self {
+        let mut m = [0.0f32; 16];
+        m[0] = 2.0 / (right - left);
+        m[5] = 2.0 / (top - bottom);
+        m[10] = 1.0 / (near - far);
+        m[12] = -(right + left) / (right - left);
+        m[13] = -(top + bottom) / (top - bottom);
+        m[14] = near / (near - far);
+        m[15] = 1.0;
         Mat4(m)
     }
 
@@ -323,7 +342,7 @@ fn quat_from_matrix(r: [[f32; 3]; 3]) -> [f32; 4] {
             0.25 * s,
         ]
     } else if r[0][0] > r[1][1] && r[0][0] > r[2][2] {
-        let s = ((1.0 + r[0][0] - r[1][1] - r[2][2]).sqrt() * 2.0);
+        let s = (1.0 + r[0][0] - r[1][1] - r[2][2]).sqrt() * 2.0;
         [
             0.25 * s,
             (r[0][1] + r[1][0]) / s,
@@ -331,7 +350,7 @@ fn quat_from_matrix(r: [[f32; 3]; 3]) -> [f32; 4] {
             (r[2][1] - r[1][2]) / s,
         ]
     } else if r[1][1] > r[2][2] {
-        let s = ((1.0 + r[1][1] - r[0][0] - r[2][2]).sqrt() * 2.0);
+        let s = (1.0 + r[1][1] - r[0][0] - r[2][2]).sqrt() * 2.0;
         [
             (r[0][1] + r[1][0]) / s,
             0.25 * s,
@@ -339,7 +358,7 @@ fn quat_from_matrix(r: [[f32; 3]; 3]) -> [f32; 4] {
             (r[0][2] - r[2][0]) / s,
         ]
     } else {
-        let s = ((1.0 + r[2][2] - r[0][0] - r[1][1]).sqrt() * 2.0);
+        let s = (1.0 + r[2][2] - r[0][0] - r[1][1]).sqrt() * 2.0;
         [
             (r[0][2] + r[2][0]) / s,
             (r[1][2] + r[2][1]) / s,

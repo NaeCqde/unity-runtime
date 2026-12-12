@@ -1,27 +1,4381 @@
-//! The wgpu device, the pipeline, the per-frame draw and the offscreen PNG path.
+//! The wgpu renderer: upload a render scene once, then draw it per frame.
+//!
+//! # Architecture
+//!
+//! - **Dual shaders**: [`ShaderMode::Pbr`] (metallic-roughness GGX, normal/mask/emission maps) and
+//!   [`ShaderMode::Lite`] (Lambert + Blinn-Phong) share the same bind-group layouts and vertex
+//!   formats, so switching at runtime requires no re-upload.
+//! - **GPU instancing**: static meshes that share geometry and material slots upload their vertex
+//!   and index buffers once and draw all visible instances in a single instanced draw call per
+//!   LOD bucket via a per-instance `mat4x4<f32>` vertex buffer (`VertexStepMode::Instance`).
+//! - **Frustum culling & distance LOD**: each static instance (and skinned mesh) is tested against
+//!   the view frustum every frame, and large static meshes automatically generate spatial-clustered
+//!   LOD1/LOD2 index ranges sharing the original vertex buffer.
 
-use unity_render_core::model::RenderScene;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::ops::Range;
+#[cfg(any(feature = "png", feature = "gif"))]
+use std::path::Path;
 
-/// A configured renderer that draws a [`RenderScene`] to a surface or to a PNG.
+use anyhow::{bail, Result};
+use bytemuck::{Pod, Zeroable};
+use unity_render_core::anim;
+use unity_render_core::camera::{Camera, View};
+use unity_render_core::culling::{
+    select_lod, simplify_indices, vertical_projection_scale, BoundingSphere, Frustum, LodSettings,
+};
+use unity_render_core::math::{self, Mat4};
+use unity_render_core::model::{Material, RenderLayer, RenderScene, Surface};
+use unity_render_core::skin;
+use unity_render_core::ugui::{
+    GlyphAtlas, UguiEvent, UguiInteractionState, UguiLayout, UguiScene,
+};
+use unity_render_core::ui::{UiDrawList, UiTexture};
+use wgpu::util::DeviceExt;
+
+use crate::shaders::{self, ShaderMode};
+
+/// The format the offscreen path draws into: sRGB, so the shader works in linear and the hardware
+/// converts on write.
+pub const OFFSCREEN_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
+/// The depth format.
+const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+/// The shadow map's size.
+pub const SHADOW_SIZE: u32 = 1024;
+/// The stride of the core's interleaved vertex stream: `position, normal, tangent, uv`.
+const VERTEX_STRIDE: u64 = 11 * 4;
+/// Textures at least this large (in either axis) get mipmaps.
+const MIP_MIN_SIZE: u32 = 64;
+/// Minimum triangle count of a static submesh before generating automatic LOD1/LOD2 index buffers.
+const LOD_MIN_TRIANGLES: usize = 192;
+/// The key light's direction, pointing at the surface.
+const LIGHT_DIR: [f32; 3] = [-0.4, -0.9, -0.3];
+
+/// Foveated rendering configuration applied exclusively to [`RenderLayer::World`].
+///
+/// 3D world-space UI ([`RenderLayer::Ui`]) and 2D screen-space overlays ([`UiDrawList`]) are
+/// always rendered at full native resolution so UI text and thin lines are never degraded.
+///
+/// Works on both desktop and VR (set `center` per eye from eye-tracking data for dynamic
+/// foveated rendering, or leave at `[0.5, 0.5]` for fixed foveated rendering).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FoveationConfig {
+    /// Whether foveated rendering is active for [`RenderLayer::World`].
+    pub enabled: bool,
+    /// Peripheral (outer) resolution scale for the world pass, clamped to `0.2..=1.0`.
+    pub outer_scale: f32,
+    /// Radius of the native-resolution inner fovea region, in half-viewport-height units
+    /// (`0.0..=1.0`, e.g. `0.35`). Set to `0.0` to render the entire world at `outer_scale` in a
+    /// single pass while keeping all UI at native resolution.
+    pub inner_radius: f32,
+    /// Radial transition width between the inner full-resolution fovea and the outer periphery.
+    pub feather: f32,
+    /// Gaze / fovea centre in normalized screen UV (`[0.0..1.0, 0.0..1.0]`, `[0.5, 0.5]` = centre).
+    pub center: [f32; 2],
+}
+
+impl Default for FoveationConfig {
+    fn default() -> Self {
+        Self::disabled()
+    }
+}
+
+impl FoveationConfig {
+    /// Disabled: the 3D world renders directly at native resolution in a single pass.
+    pub const fn disabled() -> Self {
+        Self {
+            enabled: false,
+            outer_scale: 1.0,
+            inner_radius: 0.35,
+            feather: 0.08,
+            center: [0.5, 0.5],
+        }
+    }
+
+    /// Balanced fixed foveated rendering (50% peripheral scale, crisp central fovea).
+    pub const fn balanced() -> Self {
+        Self {
+            enabled: true,
+            outer_scale: 0.5,
+            inner_radius: 0.38,
+            feather: 0.08,
+            center: [0.5, 0.5],
+        }
+    }
+
+    /// Aggressive foveated rendering for low-spec GPUs or high-resolution VR headsets.
+    pub const fn aggressive() -> Self {
+        Self {
+            enabled: true,
+            outer_scale: 0.35,
+            inner_radius: 0.28,
+            feather: 0.06,
+            center: [0.5, 0.5],
+        }
+    }
+
+    /// Uniform resolution scaling of `RenderLayer::World` only (no inner refinement pass), while
+    /// all 3D and 2D UI remains at 100% native resolution.
+    pub fn world_scale(scale: f32) -> Self {
+        let clamped = scale.clamp(0.2, 1.0);
+        Self {
+            enabled: clamped < 0.999,
+            outer_scale: clamped,
+            inner_radius: 0.0,
+            feather: 0.0,
+            center: [0.5, 0.5],
+        }
+    }
+
+    /// Parse a CLI preset (`off`, `balanced`, `aggressive`, or a float world scale like `0.5`).
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.to_ascii_lowercase().as_str() {
+            "off" | "none" | "disabled" | "false" => Some(Self::disabled()),
+            "on" | "balanced" | "medium" | "default" => Some(Self::balanced()),
+            "aggressive" | "high" | "fast" => Some(Self::aggressive()),
+            other => other
+                .parse::<f32>()
+                .ok()
+                .filter(|v| v.is_finite() && *v >= 0.2 && *v <= 1.0)
+                .map(Self::world_scale),
+        }
+    }
+
+    /// Whether foveation actually downscales the world pass.
+    pub fn is_active(&self) -> bool {
+        self.enabled && self.outer_scale < 0.999
+    }
+}
+
+/// Per-frame culling, instancing, LOD and UI counters recorded by [`Renderer`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FrameStats {
+    /// Total mesh instances in the scene (static instances + skinned meshes).
+    pub total_instances: u32,
+    /// Instances that survived frustum and distance culling and were submitted to the GPU.
+    pub drawn_instances: u32,
+    /// Instances rejected by the view frustum.
+    pub frustum_culled: u32,
+    /// Instances rejected because their projected screen size fell below `min_screen_fraction`.
+    pub distance_culled: u32,
+    /// Number of `draw_indexed` calls issued across world + UI passes.
+    pub draw_calls: u32,
+    /// Total triangles submitted across world + UI passes (summed across instances).
+    pub triangles: u32,
+    /// Number of static world instances drawn at `[LOD0, LOD1, LOD2]`.
+    pub lod_counts: [u32; 3],
+    /// Number of 3D world-space UI (`RenderLayer::Ui`) instances drawn at native resolution.
+    pub ui_3d_instances: u32,
+    /// Number of 2D screen-space UI (`UiDrawList`) draw calls issued at native resolution.
+    pub ui_2d_draw_calls: u32,
+}
+
+/// The per-frame constants: the view, the light and the shadow map.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct Globals {
+    view_proj: [f32; 16],
+    light_view: [f32; 16],
+    cam_pos: [f32; 4],
+    light_dir: [f32; 4],
+    /// `x` = ambient, `y` = key, `z` = ground ambient, `w` = unused.
+    params: [f32; 4],
+    /// `x` = shadow texel size, `y` = depth bias, `z` = shadows on, `w` = unused.
+    shadow: [f32; 4],
+}
+
+/// Per-material uniform constants (shared across every instance that uses the material).
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct MaterialUniform {
+    tint: [f32; 4],
+    /// `x` = cutout, `y` = cutoff, `z` = metallic, `w` = smoothness.
+    params: [f32; 4],
+    /// `rgb` = HDR emission colour, `w` = transparent.
+    emission: [f32; 4],
+    /// `x` = unlit (1 bypasses lighting and shadows), `yzw` = unused.
+    flags: [f32; 4],
+}
+
+/// Uniform parameters for the foveated composite pass (`foveate_composite.wgsl`).
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct FoveateParams {
+    center_radius_feather: [f32; 4],
+    fovea_rect: [f32; 4],
+    flags: [f32; 4],
+}
+
+/// Uniform parameters for the 2D screen-space UI overlay pass (`ui_2d.wgsl`).
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct Ui2dUniform {
+    inv_viewport: [f32; 4],
+}
+
+/// GPU vertex layout matching [`unity_render_core::ui::UiVertex`].
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct Ui2dVertexGpu {
+    position: [f32; 2],
+    uv: [f32; 2],
+    color: [f32; 4],
+}
+
+/// Cached offscreen intermediate targets used by foveated rendering of [`RenderLayer::World`].
+struct FoveateTargets {
+    format: wgpu::TextureFormat,
+    outer_size: (u32, u32),
+    inner_size: (u32, u32),
+    _outer_color: wgpu::Texture,
+    outer_color_view: wgpu::TextureView,
+    _outer_depth: wgpu::Texture,
+    outer_depth_view: wgpu::TextureView,
+    _inner_color: wgpu::Texture,
+    inner_color_view: wgpu::TextureView,
+    _inner_depth: wgpu::Texture,
+    inner_depth_view: wgpu::TextureView,
+    bind_group: wgpu::BindGroup,
+}
+
+/// The four colour pipelines of one `(target format, shader mode)` pair.
+struct ColorPipelines {
+    static_opaque: wgpu::RenderPipeline,
+    static_blend: wgpu::RenderPipeline,
+    skinned_opaque: wgpu::RenderPipeline,
+    skinned_blend: wgpu::RenderPipeline,
+}
+
+/// A 2D UI texture owned by [`Renderer`] that supports zero-leak in-place dynamic updates.
+struct GpuUiTexture {
+    texture: wgpu::Texture,
+    _view: wgpu::TextureView,
+    group: wgpu::BindGroup,
+    width: u32,
+    height: u32,
+    srgb: bool,
+}
+
+/// The uploader and the pipelines: create one and reuse it for every scene.
 pub struct Renderer {
-    _private: (),
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    draw_layout: wgpu::BindGroupLayout,
+    bones_layout: wgpu::BindGroupLayout,
+    shadow_layout: wgpu::BindGroupLayout,
+    pipeline_layout: wgpu::PipelineLayout,
+    pbr_module: wgpu::ShaderModule,
+    lite_module: wgpu::ShaderModule,
+    static_buffers: Vec<wgpu::VertexBufferLayout<'static>>,
+    skinned_buffers: Vec<wgpu::VertexBufferLayout<'static>>,
+    /// Colour pipelines cached by `(target format, shader mode)`.
+    pipelines: RefCell<HashMap<(wgpu::TextureFormat, ShaderMode), ColorPipelines>>,
+    shadow_static: wgpu::RenderPipeline,
+    shadow_skinned: wgpu::RenderPipeline,
+    sampler: wgpu::Sampler,
+    shadow_sampler: wgpu::Sampler,
+    dummy_bones: wgpu::BindGroup,
+    globals_buffer: wgpu::Buffer,
+    globals_group: wgpu::BindGroup,
+    shadow_globals_buffer: wgpu::Buffer,
+    shadow_globals_group: wgpu::BindGroup,
+    /// Dynamic GPU vertex buffer carrying per-instance `mat4x4<f32>` model matrices.
+    instance_buffer: RefCell<wgpu::Buffer>,
+    instance_capacity: Cell<usize>,
+    /// CPU scratch space reused across frames.
+    instance_scratch: RefCell<Vec<[f32; 16]>>,
+    palette: RefCell<Vec<[f32; 16]>>,
+    palette_flat: RefCell<Vec<f32>>,
+    /// Runtime-switchable shading model (`Pbr` or `Lite`).
+    shader_mode: Cell<ShaderMode>,
+    /// Runtime-switchable frustum culling and distance LOD settings.
+    lod_settings: Cell<LodSettings>,
+    /// Runtime-switchable foveated rendering config (applied to `RenderLayer::World` only).
+    foveation: Cell<FoveationConfig>,
+    /// Whether ScreenSpace uGUI canvases are rendered automatically during draw passes.
+    ugui_enabled: Cell<bool>,
+    /// Stats recorded by the most recent draw call(s).
+    last_stats: Cell<FrameStats>,
+    // --- Foveated composite resources ---
+    clamp_sampler: wgpu::Sampler,
+    foveate_layout: wgpu::BindGroupLayout,
+    foveate_pipeline_layout: wgpu::PipelineLayout,
+    foveate_module: wgpu::ShaderModule,
+    foveate_pipelines: RefCell<HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>>,
+    foveate_params_buffer: wgpu::Buffer,
+    foveate_targets: RefCell<Option<FoveateTargets>>,
+    // --- Full-resolution 2D UI overlay resources ---
+    ui_2d_tex_layout: wgpu::BindGroupLayout,
+    ui_2d_pipeline_layout: wgpu::PipelineLayout,
+    ui_2d_module: wgpu::ShaderModule,
+    ui_2d_pipelines: RefCell<HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>>,
+    ui_2d_uniform_buffer: wgpu::Buffer,
+    ui_2d_uniform_group: wgpu::BindGroup,
+    ui_2d_vertex_buffer: RefCell<wgpu::Buffer>,
+    ui_2d_vertex_capacity: Cell<usize>,
+    ui_2d_index_buffer: RefCell<wgpu::Buffer>,
+    ui_2d_index_capacity: Cell<usize>,
+    ui_2d_vertex_scratch: RefCell<Vec<Ui2dVertexGpu>>,
+    _ui_white_view: wgpu::TextureView,
+    ui_white_group: wgpu::BindGroup,
+    ui_textures: RefCell<Vec<GpuUiTexture>>,
 }
 
 impl Renderer {
-    /// Create a renderer on the best available adapter, falling back to a CPU software adapter.
-    pub fn new() -> anyhow::Result<Self> {
-        todo!("enumerate adapters, prefer hardware, fall back to CPU; create device and pipeline")
+    /// Open a GPU device with no window, for the offscreen path.
+    pub fn new() -> Result<Self> {
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let adapter = request_adapter(&instance, None)?;
+        Self::build(adapter)
     }
 
-    /// Draw `scene` to an offscreen surface and return the pixels as 8-bit RGBA.
-    pub fn render_to_pixels(&self, scene: &RenderScene, t: f32, width: u32, height: u32) -> Vec<u8> {
-        let _ = (scene, t, width, height);
-        todo!("draw the scene offscreen and read the pixels back")
+    /// Open a GPU device for a window, and create the surface it draws into.
+    pub fn for_surface(
+        target: impl Into<wgpu::SurfaceTarget<'static>>,
+    ) -> Result<(Self, wgpu::Surface<'static>, wgpu::SurfaceConfiguration)> {
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let surface = instance.create_surface(target)?;
+        let adapter = request_adapter(&instance, Some(&surface))?;
+        let caps = surface.get_capabilities(&adapter);
+        let format = caps
+            .formats
+            .iter()
+            .copied()
+            .find(|f| f.has_srgb_suffix())
+            .or_else(|| caps.formats.first().copied())
+            .ok_or_else(|| anyhow::anyhow!("the surface offers no texture format"))?;
+        let present_mode = if caps.present_modes.contains(&wgpu::PresentMode::Mailbox) {
+            wgpu::PresentMode::Mailbox
+        } else if caps.present_modes.contains(&wgpu::PresentMode::Immediate) {
+            wgpu::PresentMode::Immediate
+        } else {
+            wgpu::PresentMode::Fifo
+        };
+        let config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format,
+            color_space: Default::default(),
+            width: 1,
+            height: 1,
+            present_mode,
+            desired_maximum_frame_latency: 2,
+            alpha_mode: caps
+                .alpha_modes
+                .first()
+                .copied()
+                .unwrap_or(wgpu::CompositeAlphaMode::Opaque),
+            view_formats: vec![],
+        };
+        let renderer = Self::build(adapter)?;
+        Ok((renderer, surface, config))
     }
 
-    /// Draw `scene` to an offscreen surface and write a PNG to `path`.
-    pub fn render_to_png(&self, scene: &RenderScene, t: f32, width: u32, height: u32, path: &std::path::Path) -> anyhow::Result<()> {
-        let _ = (scene, t, width, height, path);
-        todo!("render_to_pixels then encode a PNG")
+    /// Resize and reconfigure a window surface. A zero size (a minimised window) is ignored.
+    pub fn configure_surface(
+        &self,
+        surface: &wgpu::Surface<'_>,
+        config: &mut wgpu::SurfaceConfiguration,
+        width: u32,
+        height: u32,
+    ) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        config.width = width;
+        config.height = height;
+        surface.configure(&self.device, config);
+    }
+
+    /// Current shading model ([`ShaderMode::Pbr`] or [`ShaderMode::Lite`]).
+    pub fn shader_mode(&self) -> ShaderMode {
+        self.shader_mode.get()
+    }
+
+    /// Switch between [`ShaderMode::Pbr`] and [`ShaderMode::Lite`] at runtime.
+    pub fn set_shader_mode(&self, mode: ShaderMode) {
+        self.shader_mode.set(mode);
+    }
+
+    /// Current frustum culling and distance LOD settings.
+    pub fn lod_settings(&self) -> LodSettings {
+        self.lod_settings.get()
+    }
+
+    /// Update frustum culling and distance LOD settings at runtime.
+    pub fn set_lod_settings(&self, settings: LodSettings) {
+        self.lod_settings.set(settings);
+    }
+
+    /// Current foveated rendering configuration (applied to [`RenderLayer::World`] only).
+    pub fn foveation(&self) -> FoveationConfig {
+        self.foveation.get()
+    }
+
+    /// Update foveated rendering settings at runtime (zero re-upload; takes effect next frame).
+    pub fn set_foveation(&self, config: FoveationConfig) {
+        self.foveation.set(config);
+    }
+
+    /// Whether ScreenSpace uGUI canvases are rendered automatically during draw passes.
+    pub fn ugui_enabled(&self) -> bool {
+        self.ugui_enabled.get()
+    }
+
+    /// Enable or disable ScreenSpace uGUI canvas rendering at runtime.
+    pub fn set_ugui_enabled(&self, enabled: bool) {
+        self.ugui_enabled.set(enabled);
+    }
+
+    fn create_ui_texture_raw(
+        &self,
+        width: u32,
+        height: u32,
+        srgb: bool,
+        rgba: &[u8],
+    ) -> GpuUiTexture {
+        let (width, height) = (width.max(1), height.max(1));
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("ui 2d texture"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: if srgb {
+                wgpu::TextureFormat::Rgba8UnormSrgb
+            } else {
+                wgpu::TextureFormat::Rgba8Unorm
+            },
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        self.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            rgba,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(width * 4),
+                rows_per_image: Some(height),
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let group = self.ui_texture_group(&view);
+        GpuUiTexture {
+            texture,
+            _view: view,
+            group,
+            width,
+            height,
+            srgb,
+        }
+    }
+
+    /// Upload a custom RGBA8 texture for use in 2D [`UiDrawList`] overlays (icons, font atlases,
+    /// HUD panels). Returns a [`UiTexture::Custom`] handle valid for the lifetime of this renderer.
+    pub fn upload_ui_texture(&self, texture: &unity_render_core::Texture) -> UiTexture {
+        self.upload_ui_texture_bytes(texture.width, texture.height, texture.srgb, &texture.data)
+    }
+
+    /// Upload raw RGBA8 bytes as a single-mip 2D UI texture, returning a [`UiTexture::Custom`]
+    /// handle that can later be updated in-place via [`Self::update_ui_texture_bytes`].
+    pub fn upload_ui_texture_bytes(
+        &self,
+        width: u32,
+        height: u32,
+        srgb: bool,
+        rgba: &[u8],
+    ) -> UiTexture {
+        let gpu = self.create_ui_texture_raw(width, height, srgb, rgba);
+        let mut list = self.ui_textures.borrow_mut();
+        let id = list.len() as u32;
+        list.push(gpu);
+        UiTexture::Custom(id)
+    }
+
+    /// Update an existing [`UiTexture::Custom`] slot in-place.
+    ///
+    /// When `(width, height, srgb)` match the existing GPU texture, pixel data is uploaded via
+    /// `queue.write_texture` with zero texture reallocation; otherwise the slot is replaced
+    /// in-place, dropping the previous GPU texture cleanly.
+    pub fn update_ui_texture_bytes(
+        &self,
+        handle: UiTexture,
+        width: u32,
+        height: u32,
+        srgb: bool,
+        rgba: &[u8],
+    ) -> bool {
+        let UiTexture::Custom(id) = handle else {
+            return false;
+        };
+        let mut list = self.ui_textures.borrow_mut();
+        let Some(entry) = list.get_mut(id as usize) else {
+            return false;
+        };
+        let (w, h) = (width.max(1), height.max(1));
+        if entry.width == w && entry.height == h && entry.srgb == srgb {
+            self.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &entry.texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                rgba,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(w * 4),
+                    rows_per_image: Some(h),
+                },
+                wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+            );
+        } else {
+            *entry = self.create_ui_texture_raw(w, h, srgb, rgba);
+        }
+        true
+    }
+
+    /// Culling, instancing, LOD and UI counters from the last frame.
+    pub fn last_stats(&self) -> FrameStats {
+        self.last_stats.get()
+    }
+
+    fn build(adapter: wgpu::Adapter) -> Result<Self> {
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("unity-render"),
+            required_features: wgpu::Features::empty(),
+            required_limits: adapter.limits(),
+            ..Default::default()
+        }))?;
+
+        let uniform_entry =
+            |binding: u32, visibility: wgpu::ShaderStages| wgpu::BindGroupLayoutEntry {
+                binding,
+                visibility,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            };
+        let texture_entry = |binding: u32| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        };
+        let globals_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("globals"),
+            entries: &[uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT)],
+        });
+        let draw_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("material"),
+            entries: &[
+                uniform_entry(0, wgpu::ShaderStages::FRAGMENT),
+                texture_entry(1),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                texture_entry(3),
+                texture_entry(4),
+                texture_entry(5),
+            ],
+        });
+        let bones_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("bones"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+        let shadow_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("shadow"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
+                    count: None,
+                },
+            ],
+        });
+
+        let compile_shader = |label: &str, src: &str| -> Result<wgpu::ShaderModule> {
+            let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some(label),
+                source: wgpu::ShaderSource::Wgsl(src.into()),
+            });
+            if let Some(error) = pollster::block_on(scope.pop()) {
+                let info = pollster::block_on(module.get_compilation_info());
+                bail!("shader `{label}` failed to compile: {error}\n{info:#?}");
+            }
+            Ok(module)
+        };
+        let pbr_module = compile_shader("pbr", shaders::PBR)?;
+        let lite_module = compile_shader("lite", shaders::LITE)?;
+        let foveate_module = compile_shader("foveate_composite", shaders::FOVEATE_COMPOSITE)?;
+        let ui_2d_module = compile_shader("ui_2d", shaders::UI_2D)?;
+
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("unity-render"),
+            bind_group_layouts: &[
+                Some(&globals_layout),
+                Some(&draw_layout),
+                Some(&bones_layout),
+                Some(&shadow_layout),
+            ],
+            immediate_size: 0,
+        });
+
+        let vertex_layout = wgpu::VertexBufferLayout {
+            array_stride: VERTEX_STRIDE,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &[
+                wgpu::VertexAttribute {
+                    format: wgpu::VertexFormat::Float32x3,
+                    offset: 0,
+                    shader_location: 0,
+                },
+                wgpu::VertexAttribute {
+                    format: wgpu::VertexFormat::Float32x3,
+                    offset: 12,
+                    shader_location: 1,
+                },
+                wgpu::VertexAttribute {
+                    format: wgpu::VertexFormat::Float32x3,
+                    offset: 24,
+                    shader_location: 2,
+                },
+                wgpu::VertexAttribute {
+                    format: wgpu::VertexFormat::Float32x2,
+                    offset: 36,
+                    shader_location: 3,
+                },
+            ],
+        };
+        let instance_layout = wgpu::VertexBufferLayout {
+            array_stride: 64,
+            step_mode: wgpu::VertexStepMode::Instance,
+            attributes: &[
+                wgpu::VertexAttribute {
+                    format: wgpu::VertexFormat::Float32x4,
+                    offset: 0,
+                    shader_location: 6,
+                },
+                wgpu::VertexAttribute {
+                    format: wgpu::VertexFormat::Float32x4,
+                    offset: 16,
+                    shader_location: 7,
+                },
+                wgpu::VertexAttribute {
+                    format: wgpu::VertexFormat::Float32x4,
+                    offset: 32,
+                    shader_location: 8,
+                },
+                wgpu::VertexAttribute {
+                    format: wgpu::VertexFormat::Float32x4,
+                    offset: 48,
+                    shader_location: 9,
+                },
+            ],
+        };
+
+        let static_buffers: Vec<wgpu::VertexBufferLayout<'static>> =
+            vec![vertex_layout.clone(), instance_layout.clone()];
+        let skinned_buffers: Vec<wgpu::VertexBufferLayout<'static>> = vec![
+            vertex_layout,
+            wgpu::VertexBufferLayout {
+                array_stride: 16,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &[wgpu::VertexAttribute {
+                    format: wgpu::VertexFormat::Uint32x4,
+                    offset: 0,
+                    shader_location: 4,
+                }],
+            },
+            wgpu::VertexBufferLayout {
+                array_stride: 16,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &[wgpu::VertexAttribute {
+                    format: wgpu::VertexFormat::Float32x4,
+                    offset: 0,
+                    shader_location: 5,
+                }],
+            },
+            instance_layout,
+        ];
+
+        let shadow_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("shadow"),
+            bind_group_layouts: &[
+                Some(&globals_layout),
+                Some(&draw_layout),
+                Some(&bones_layout),
+            ],
+            immediate_size: 0,
+        });
+
+        let shadow_pipeline =
+            |label: &str, vertex: &str, layouts: &[wgpu::VertexBufferLayout<'static>]| {
+                let buffers: Vec<Option<wgpu::VertexBufferLayout>> =
+                    layouts.iter().cloned().map(Some).collect();
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some(label),
+                    layout: Some(&shadow_pipeline_layout),
+                    vertex: wgpu::VertexState {
+                        module: &pbr_module,
+                        entry_point: Some(vertex),
+                        compilation_options: Default::default(),
+                        buffers: &buffers,
+                    },
+                    fragment: None,
+                    primitive: wgpu::PrimitiveState {
+                        topology: wgpu::PrimitiveTopology::TriangleList,
+                        cull_mode: None,
+                        ..Default::default()
+                    },
+                    depth_stencil: Some(wgpu::DepthStencilState {
+                        format: DEPTH_FORMAT,
+                        depth_write_enabled: Some(true),
+                        depth_compare: Some(wgpu::CompareFunction::Less),
+                        stencil: wgpu::StencilState::default(),
+                        bias: wgpu::DepthBiasState {
+                            constant: 2,
+                            slope_scale: 2.0,
+                            clamp: 0.0,
+                        },
+                    }),
+                    multisample: wgpu::MultisampleState::default(),
+                    multiview_mask: None,
+                    cache: None,
+                })
+            };
+        let shadow_static =
+            shadow_pipeline("shadow static", shaders::STATIC_VERTEX, &static_buffers);
+        let shadow_skinned =
+            shadow_pipeline("shadow skinned", shaders::SKINNED_VERTEX, &skinned_buffers);
+
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("base"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            address_mode_w: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            ..Default::default()
+        });
+        let shadow_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("shadow"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            compare: Some(wgpu::CompareFunction::LessEqual),
+            ..Default::default()
+        });
+
+        let dummy_bones_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("bones dummy"),
+            size: 64,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+        let dummy_bones = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("bones dummy"),
+            layout: &bones_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: dummy_bones_buf.as_entire_binding(),
+            }],
+        });
+
+        let globals_bytes = std::mem::size_of::<Globals>() as u64;
+        let globals_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("globals"),
+            size: globals_bytes,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let globals_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("globals"),
+            layout: &globals_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: globals_buffer.as_entire_binding(),
+            }],
+        });
+        let shadow_globals_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("shadow globals"),
+            contents: bytemuck::bytes_of(&Globals {
+                view_proj: IDENTITY,
+                light_view: IDENTITY,
+                cam_pos: [0.0; 4],
+                light_dir: [LIGHT_DIR[0], LIGHT_DIR[1], LIGHT_DIR[2], 0.0],
+                params: [0.0; 4],
+                shadow: [0.0; 4],
+            }),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let shadow_globals_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("shadow globals"),
+            layout: &globals_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: shadow_globals_buffer.as_entire_binding(),
+            }],
+        });
+
+        let initial_cap = 256usize;
+        let instance_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("instances"),
+            size: (initial_cap * 64) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        // --- Foveated composite resources ---
+        let clamp_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("clamp linear"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            ..Default::default()
+        });
+        let depth_tex_entry = |binding: u32| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Depth,
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        };
+        let foveate_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("foveate composite"),
+            entries: &[
+                uniform_entry(0, wgpu::ShaderStages::FRAGMENT),
+                texture_entry(1),
+                depth_tex_entry(2),
+                texture_entry(3),
+                depth_tex_entry(4),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let foveate_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("foveate composite"),
+                bind_group_layouts: &[Some(&foveate_layout)],
+                immediate_size: 0,
+            });
+        let foveate_params_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("foveate params"),
+            size: std::mem::size_of::<FoveateParams>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        // --- Full-resolution 2D UI overlay resources ---
+        let ui_2d_uniform_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("ui 2d uniform"),
+                entries: &[uniform_entry(0, wgpu::ShaderStages::VERTEX)],
+            });
+        let ui_2d_tex_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("ui 2d texture"),
+                entries: &[
+                    texture_entry(0),
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    },
+                ],
+            });
+        let ui_2d_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("ui 2d"),
+                bind_group_layouts: &[Some(&ui_2d_uniform_layout), Some(&ui_2d_tex_layout)],
+                immediate_size: 0,
+            });
+        let ui_2d_uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ui 2d uniform"),
+            size: std::mem::size_of::<Ui2dUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let ui_2d_uniform_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("ui 2d uniform"),
+            layout: &ui_2d_uniform_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: ui_2d_uniform_buffer.as_entire_binding(),
+            }],
+        });
+        let ui_v_cap = 256usize;
+        let ui_2d_vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ui 2d vertices"),
+            size: (ui_v_cap * std::mem::size_of::<Ui2dVertexGpu>()) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let ui_i_cap = 512usize;
+        let ui_2d_index_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ui 2d indices"),
+            size: (ui_i_cap * 4) as u64,
+            usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let ui_white_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("ui white"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &ui_white_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &[255u8, 255, 255, 255],
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(4),
+                rows_per_image: Some(1),
+            },
+            wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+        );
+        let ui_white_view = ui_white_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let ui_white_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("ui white"),
+            layout: &ui_2d_tex_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&ui_white_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&clamp_sampler),
+                },
+            ],
+        });
+
+        Ok(Self {
+            device,
+            queue,
+            draw_layout,
+            bones_layout,
+            shadow_layout,
+            pipeline_layout,
+            pbr_module,
+            lite_module,
+            static_buffers,
+            skinned_buffers,
+            pipelines: RefCell::new(HashMap::new()),
+            shadow_static,
+            shadow_skinned,
+            sampler,
+            shadow_sampler,
+            dummy_bones,
+            globals_buffer,
+            globals_group,
+            shadow_globals_buffer,
+            shadow_globals_group,
+            instance_buffer: RefCell::new(instance_buffer),
+            instance_capacity: Cell::new(initial_cap),
+            instance_scratch: RefCell::new(Vec::with_capacity(initial_cap)),
+            palette: RefCell::new(Vec::new()),
+            palette_flat: RefCell::new(Vec::new()),
+            shader_mode: Cell::new(ShaderMode::Pbr),
+            lod_settings: Cell::new(LodSettings::default()),
+            foveation: Cell::new(FoveationConfig::disabled()),
+            ugui_enabled: Cell::new(true),
+            last_stats: Cell::new(FrameStats::default()),
+            clamp_sampler,
+            foveate_layout,
+            foveate_pipeline_layout,
+            foveate_module,
+            foveate_pipelines: RefCell::new(HashMap::new()),
+            foveate_params_buffer,
+            foveate_targets: RefCell::new(None),
+            ui_2d_tex_layout,
+            ui_2d_pipeline_layout,
+            ui_2d_module,
+            ui_2d_pipelines: RefCell::new(HashMap::new()),
+            ui_2d_uniform_buffer,
+            ui_2d_uniform_group,
+            ui_2d_vertex_buffer: RefCell::new(ui_2d_vertex_buffer),
+            ui_2d_vertex_capacity: Cell::new(ui_v_cap),
+            ui_2d_index_buffer: RefCell::new(ui_2d_index_buffer),
+            ui_2d_index_capacity: Cell::new(ui_i_cap),
+            ui_2d_vertex_scratch: RefCell::new(Vec::with_capacity(ui_v_cap)),
+            _ui_white_view: ui_white_view,
+            ui_white_group,
+            ui_textures: RefCell::new(Vec::new()),
+        })
+    }
+
+    /// The device, for a caller that draws into its own targets.
+    pub fn device(&self) -> &wgpu::Device {
+        &self.device
+    }
+
+    /// The queue.
+    pub fn queue(&self) -> &wgpu::Queue {
+        &self.queue
+    }
+
+    /// Upload a [`RenderScene`] to GPU buffers, deduplicating static geometry & materials into
+    /// instanced batches and generating LOD1/LOD2 index ranges for large static meshes.
+    pub fn upload(&self, scene: &RenderScene) -> Result<GpuScene> {
+        let has_screen_ugui = scene.ugui.has_screen_space_canvases();
+        if scene.meshes.is_empty() && !has_screen_ugui {
+            bail!("the scene has no meshes to draw");
+        }
+        let textures = scene
+            .textures
+            .iter()
+            .map(|t| self.upload_texture(t))
+            .collect::<Vec<_>>();
+        let white_srgb = self.flat_texture([255, 255, 255, 255], true);
+        let white_linear = self.flat_texture([255, 255, 255, 255], false);
+        let flat_normal = self.flat_texture([128, 128, 255, 255], false);
+
+        // One GPU bind group per scene material, plus a trailing default fallback.
+        let mut materials = Vec::with_capacity(scene.materials.len() + 1);
+        for mat in &scene.materials {
+            materials.push(self.material_group(mat, &textures, &white_srgb, &white_linear, &flat_normal));
+        }
+        let default_mat_idx = materials.len();
+        materials.push(self.material_group(
+            &Material::default(),
+            &textures,
+            &white_srgb,
+            &white_linear,
+            &flat_normal,
+        ));
+
+        let mut geometries: Vec<GpuGeometry> = Vec::new();
+        let mut geo_by_id: HashMap<(u64, RenderLayer), usize> = HashMap::new();
+        let mut static_batches: Vec<GpuStaticBatch> = Vec::new();
+        let mut batch_by_key: HashMap<(usize, RenderLayer, Vec<usize>), usize> = HashMap::new();
+        let mut skinned_meshes: Vec<GpuSkinnedMesh> = Vec::new();
+        let mut has_ui_layer = false;
+
+        for mesh in &scene.meshes {
+            if mesh.vertex_count == 0 || mesh.indices.is_empty() {
+                continue;
+            }
+            if mesh.layer == RenderLayer::Ui {
+                has_ui_layer = true;
+            }
+            let is_skinned = mesh.skin.is_some() && !mesh.bones.is_empty();
+            let local_bounds = mesh.local_bounds();
+
+            if !is_skinned {
+                let geom_key = (mesh.content_geometry_id(), mesh.layer);
+                let geo_idx = if let Some(&idx) = geo_by_id.get(&geom_key) {
+                    idx
+                } else {
+                    let geo = self.upload_static_geometry(mesh, local_bounds);
+                    let idx = geometries.len();
+                    geometries.push(geo);
+                    geo_by_id.insert(geom_key, idx);
+                    idx
+                };
+
+                // Material indices for each non-empty submesh of this instance.
+                let mat_list: Vec<usize> = mesh
+                    .submeshes
+                    .iter()
+                    .filter(|s| s.index_count > 0)
+                    .map(|s| {
+                        if s.material < scene.materials.len() {
+                            s.material
+                        } else {
+                            default_mat_idx
+                        }
+                    })
+                    .collect();
+                if mat_list.is_empty() {
+                    continue;
+                }
+
+                let batch_key = (geo_idx, mesh.layer, mat_list.clone());
+                let batch_idx = if let Some(&idx) = batch_by_key.get(&batch_key) {
+                    idx
+                } else {
+                    let geo = &geometries[geo_idx];
+                    let mut submeshes = Vec::with_capacity(mat_list.len());
+                    for (sub_i, &mat_idx) in mat_list.iter().enumerate() {
+                        if sub_i >= geo.submesh_lods.len() {
+                            break;
+                        }
+                        submeshes.push(GpuBatchSubmesh {
+                            submesh_index: sub_i,
+                            material: mat_idx,
+                            transparent: materials[mat_idx].transparent,
+                        });
+                    }
+                    submeshes.sort_by_key(|s| s.transparent);
+                    let has_opaque = submeshes.iter().any(|s| !s.transparent);
+                    let has_transparent = submeshes.iter().any(|s| s.transparent);
+                    let idx = static_batches.len();
+                    static_batches.push(GpuStaticBatch {
+                        geo_idx,
+                        layer: mesh.layer,
+                        submeshes,
+                        has_opaque,
+                        has_transparent,
+                        instances: Vec::new(),
+                    });
+                    batch_by_key.insert(batch_key, idx);
+                    idx
+                };
+
+                let world_bounds = geometries[geo_idx].local_bounds.transformed(&mesh.transform);
+                static_batches[batch_idx].instances.push(StaticInstance {
+                    model: mesh.transform.0,
+                    world_bounds,
+                });
+            } else {
+                let vertex = self
+                    .device
+                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("skinned vertices"),
+                        contents: bytemuck::cast_slice(&mesh.vertex_data),
+                        usage: wgpu::BufferUsages::VERTEX,
+                    });
+                let index = self
+                    .device
+                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("skinned indices"),
+                        contents: bytemuck::cast_slice(&mesh.indices),
+                        usage: wgpu::BufferUsages::INDEX,
+                    });
+                let skin_data = mesh.skin.as_ref().unwrap();
+                let bone_indices =
+                    self.device
+                        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                            label: Some("bone indices"),
+                            contents: bytemuck::cast_slice(&skin_data.indices),
+                            usage: wgpu::BufferUsages::VERTEX,
+                        });
+                let bone_weights =
+                    self.device
+                        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                            label: Some("bone weights"),
+                            contents: bytemuck::cast_slice(&skin_data.weights),
+                            usage: wgpu::BufferUsages::VERTEX,
+                        });
+
+                let count = mesh.bones.len().max(1);
+                let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("bones"),
+                    size: (count * 64) as u64,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                let group = self.bone_group(&buffer);
+
+                let mut submeshes = Vec::with_capacity(mesh.submeshes.len());
+                for sub in &mesh.submeshes {
+                    if sub.index_count == 0 {
+                        continue;
+                    }
+                    let mat_idx = if sub.material < scene.materials.len() {
+                        sub.material
+                    } else {
+                        default_mat_idx
+                    };
+                    submeshes.push(GpuSkinnedSubmesh {
+                        index_start: sub.index_start,
+                        index_count: sub.index_count,
+                        material: mat_idx,
+                        transparent: materials[mat_idx].transparent,
+                    });
+                }
+                submeshes.sort_by_key(|s| s.transparent);
+                if submeshes.is_empty() {
+                    continue;
+                }
+
+                // Expand skinned bounding sphere conservatively so animated limbs are never culled.
+                let world_bounds = local_bounds.transformed(&mesh.transform).expanded(2.0);
+                skinned_meshes.push(GpuSkinnedMesh {
+                    vertex,
+                    index,
+                    bone_attrs: (bone_indices, bone_weights),
+                    layer: mesh.layer,
+                    submeshes,
+                    bones: GpuBones { buffer, group },
+                    bones_data: mesh.bones.clone(),
+                    bind_poses: mesh.bind_poses.clone(),
+                    animations: mesh.animations.clone(),
+                    model: mesh.transform.0,
+                    world_bounds,
+                    time: Cell::new(-1.0),
+                });
+            }
+        }
+
+        if static_batches.is_empty() && skinned_meshes.is_empty() && !has_screen_ugui {
+            bail!("the scene has no drawable geometry");
+        }
+
+        let light_view = light_view_projection(scene.bounds());
+        let shadow_texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("shadow"),
+            size: wgpu::Extent3d {
+                width: SHADOW_SIZE,
+                height: SHADOW_SIZE,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: DEPTH_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let shadow_view = shadow_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let shadow_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("shadow"),
+            layout: &self.shadow_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&shadow_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.shadow_sampler),
+                },
+            ],
+        });
+        self.queue.write_buffer(
+            &self.shadow_globals_buffer,
+            0,
+            bytemuck::bytes_of(&Globals {
+                view_proj: light_view,
+                light_view,
+                cam_pos: [0.0; 4],
+                light_dir: [LIGHT_DIR[0], LIGHT_DIR[1], LIGHT_DIR[2], 0.0],
+                params: [0.0; 4],
+                shadow: [0.0; 4],
+            }),
+        );
+
+        let ui_scene_groups = textures
+            .iter()
+            .map(|view| self.ui_texture_group(view))
+            .collect();
+
+        Ok(GpuScene {
+            geometries,
+            static_batches,
+            skinned_meshes,
+            materials,
+            has_ui_layer,
+            ui_scene_groups,
+            ugui: has_screen_ugui.then(|| scene.ugui.clone()),
+            ugui_runtime: RefCell::new(GpuUguiRuntime::default()),
+            ugui_canvas_count: scene.ugui.canvases.len(),
+            _textures: textures,
+            _fallbacks: [white_srgb, white_linear, flat_normal],
+            shadow_view,
+            shadow_group,
+            light_view,
+            _shadow_texture: shadow_texture,
+        })
+    }
+
+    /// Build a static mesh's GPU vertex buffer and combined multi-LOD index buffer.
+    fn upload_static_geometry(
+        &self,
+        mesh: &unity_render_core::RenderMesh,
+        local_bounds: BoundingSphere,
+    ) -> GpuGeometry {
+        let vertex = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("static vertices"),
+                contents: bytemuck::cast_slice(&mesh.vertex_data),
+                usage: wgpu::BufferUsages::VERTEX,
+            });
+
+        // Pack LOD0 + optional LOD1/LOD2 into one index buffer per shared geometry.
+        let mut combined_indices: Vec<u32> = Vec::with_capacity(mesh.indices.len() * 2);
+        let mut submesh_lods: Vec<Vec<Range<u32>>> = Vec::new();
+        let mut max_lods = 1usize;
+
+        for sub in &mesh.submeshes {
+            if sub.index_count == 0 {
+                continue;
+            }
+            let src_start = sub.index_start as usize;
+            let src_end = (src_start + sub.index_count as usize).min(mesh.indices.len());
+            let lod0 = &mesh.indices[src_start..src_end];
+            let mut ranges = Vec::with_capacity(3);
+
+            let start0 = combined_indices.len() as u32;
+            combined_indices.extend_from_slice(lod0);
+            ranges.push(start0..combined_indices.len() as u32);
+
+            // Never simplify 3D UI geometry (`RenderLayer::Ui`) so text and panel edges stay crisp.
+            if mesh.layer == RenderLayer::World && lod0.len() >= LOD_MIN_TRIANGLES * 3 {
+                // Pick the finest grid that reduces triangle count by at least 25%.
+                let mut lod1: Option<(Vec<u32>, u32)> = None;
+                for &cells in &[24u32, 14, 8] {
+                    let cand = simplify_indices(&mesh.vertex_data, lod0, cells);
+                    if cand.len() >= 12 && cand.len() * 4 < lod0.len() * 3 {
+                        lod1 = Some((cand, cells));
+                        break;
+                    }
+                }
+                if let Some((lod1_idx, lod1_cells)) = lod1 {
+                    let start1 = combined_indices.len() as u32;
+                    combined_indices.extend_from_slice(&lod1_idx);
+                    ranges.push(start1..combined_indices.len() as u32);
+
+                    for &cells in &[10u32, 6, 4] {
+                        if cells >= lod1_cells {
+                            continue;
+                        }
+                        let cand = simplify_indices(&mesh.vertex_data, lod0, cells);
+                        if cand.len() >= 12 && cand.len() * 4 < lod1_idx.len() * 3 {
+                            let start2 = combined_indices.len() as u32;
+                            combined_indices.extend_from_slice(&cand);
+                            ranges.push(start2..combined_indices.len() as u32);
+                            break;
+                        }
+                    }
+                }
+            }
+            max_lods = max_lods.max(ranges.len());
+            submesh_lods.push(ranges);
+        }
+
+        let index = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("static indices"),
+                contents: bytemuck::cast_slice(&combined_indices),
+                usage: wgpu::BufferUsages::INDEX,
+            });
+
+        GpuGeometry {
+            vertex,
+            index,
+            submesh_lods,
+            max_lods,
+            local_bounds,
+        }
+    }
+
+    /// Ensure the dynamic GPU instance buffer holds at least `count` matrices and upload `data`.
+    fn upload_instances(&self, data: &[[f32; 16]]) {
+        if data.is_empty() {
+            return;
+        }
+        if data.len() > self.instance_capacity.get() {
+            let new_cap = data.len().next_power_of_two().max(256);
+            let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("instances"),
+                size: (new_cap * 64) as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            *self.instance_buffer.borrow_mut() = buf;
+            self.instance_capacity.set(new_cap);
+        }
+        let buf = self.instance_buffer.borrow();
+        self.queue
+            .write_buffer(&buf, 0, bytemuck::cast_slice(data));
+    }
+
+    /// Recompute the bone palettes and draw the shadow map: the once-per-frame half of a frame.
+    pub fn prepare(&self, scene: &GpuScene, time: f32) {
+        self.update_bones(scene, time);
+        self.draw_shadows(scene);
+    }
+
+    /// Draw one view of [`RenderLayer::World`] into `color` and `depth` (clearing both).
+    ///
+    /// When [`FoveationConfig`] is enabled on the renderer, the world is drawn into a downscaled
+    /// peripheral target plus an optional native-resolution inner fovea target, then composited
+    /// into `color` and `depth` (writing exact world depth via `frag_depth`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_world_into(
+        &self,
+        scene: &GpuScene,
+        view: &View,
+        color: &wgpu::TextureView,
+        format: wgpu::TextureFormat,
+        depth: &wgpu::TextureView,
+        width: u32,
+        height: u32,
+    ) -> Result<()> {
+        if width == 0 || height == 0 {
+            bail!("the frame size is empty");
+        }
+        let fov = self.foveation.get();
+        if !fov.is_active() {
+            let stats = self.draw_layer_pass(
+                scene,
+                view,
+                RenderLayer::World,
+                color,
+                format,
+                depth,
+                true,
+            );
+            self.last_stats.set(stats);
+            return Ok(());
+        }
+
+        let outer_scale = fov.outer_scale.clamp(0.2, 1.0);
+        let outer_w = ((width as f32 * outer_scale).round() as u32).max(1);
+        let outer_h = ((height as f32 * outer_scale).round() as u32).max(1);
+
+        let aspect = width as f32 / height.max(1) as f32;
+        let cx = fov.center[0].clamp(0.0, 1.0);
+        let cy = fov.center[1].clamp(0.0, 1.0);
+        let radius = fov.inner_radius.clamp(0.0, 1.5);
+        let du = radius / (2.0 * aspect.max(1e-4));
+        let dv = radius / 2.0;
+
+        let px0 = ((cx - du) * width as f32).floor().clamp(0.0, width as f32) as u32;
+        let px1 = ((cx + du) * width as f32).ceil().clamp(0.0, width as f32) as u32;
+        let py0 = ((cy - dv) * height as f32).floor().clamp(0.0, height as f32) as u32;
+        let py1 = ((cy + dv) * height as f32).ceil().clamp(0.0, height as f32) as u32;
+        let raw_inner_w = px1.saturating_sub(px0);
+        let raw_inner_h = py1.saturating_sub(py0);
+        let use_inner = radius > 0.01 && raw_inner_w > 0 && raw_inner_h > 0;
+        let inner_size = if use_inner {
+            (raw_inner_w, raw_inner_h)
+        } else {
+            (1, 1)
+        };
+
+        self.ensure_foveate_targets(format, (outer_w, outer_h), inner_size);
+
+        // Pass 1: peripheral (outer) world pass at reduced resolution.
+        let mut stats = {
+            let targets = self.foveate_targets.borrow();
+            let t = targets.as_ref().unwrap();
+            self.draw_layer_pass(
+                scene,
+                view,
+                RenderLayer::World,
+                &t.outer_color_view,
+                format,
+                &t.outer_depth_view,
+                true,
+            )
+        };
+
+        // Pass 2 (optional): native-resolution inner fovea world pass with cropped frustum.
+        let fovea_rect = if use_inner {
+            let u0 = px0 as f32 / width as f32;
+            let u1 = px1 as f32 / width as f32;
+            let v0 = py0 as f32 / height as f32;
+            let v1 = py1 as f32 / height as f32;
+            let cropped = crop_view_for_uv_rect(view, u0, v0, u1, v1);
+            let inner_stats = {
+                let targets = self.foveate_targets.borrow();
+                let t = targets.as_ref().unwrap();
+                self.draw_layer_pass(
+                    scene,
+                    &cropped,
+                    RenderLayer::World,
+                    &t.inner_color_view,
+                    format,
+                    &t.inner_depth_view,
+                    true,
+                )
+            };
+            stats.draw_calls += inner_stats.draw_calls;
+            stats.triangles += inner_stats.triangles;
+            [u0, v0, 1.0 / (u1 - u0).max(1e-6), 1.0 / (v1 - v0).max(1e-6)]
+        } else {
+            [0.0, 0.0, 1.0, 1.0]
+        };
+
+        // Pass 3: composite outer + inner colour AND depth into the native targets.
+        let params = FoveateParams {
+            center_radius_feather: [cx, cy, radius, fov.feather.max(0.0)],
+            fovea_rect,
+            flags: [aspect, if use_inner { 1.0 } else { 0.0 }, 0.0, 0.0],
+        };
+        self.queue
+            .write_buffer(&self.foveate_params_buffer, 0, bytemuck::bytes_of(&params));
+
+        let targets = self.foveate_targets.borrow();
+        let t = targets.as_ref().unwrap();
+        let composite_pipe = self.foveate_pipeline(format);
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("foveate composite"),
+            });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("foveate composite"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: color,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: 0.05,
+                            g: 0.05,
+                            b: 0.06,
+                            a: 1.0,
+                        }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: depth,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&composite_pipe);
+            pass.set_bind_group(0, &t.bind_group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        self.queue.submit(Some(encoder.finish()));
+        self.last_stats.set(stats);
+        Ok(())
+    }
+
+    /// Draw all 3D world-space UI meshes ([`RenderLayer::Ui`]) at full native resolution on top of
+    /// an already-rendered world (`LoadOp::Load` on both `color` and `depth`), preserving depth
+    /// occlusion against world geometry (hands, avatars, walls) while never applying foveation or
+    /// LOD degradation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_ui_3d_into(
+        &self,
+        scene: &GpuScene,
+        view: &View,
+        color: &wgpu::TextureView,
+        format: wgpu::TextureFormat,
+        depth: &wgpu::TextureView,
+        width: u32,
+        height: u32,
+    ) -> Result<()> {
+        if width == 0 || height == 0 {
+            bail!("the frame size is empty");
+        }
+        if !scene.has_ui_layer {
+            return Ok(());
+        }
+        let ui_stats = self.draw_layer_pass(
+            scene,
+            view,
+            RenderLayer::Ui,
+            color,
+            format,
+            depth,
+            false,
+        );
+        let mut combined = self.last_stats.get();
+        combined.total_instances += ui_stats.total_instances;
+        combined.drawn_instances += ui_stats.drawn_instances;
+        combined.frustum_culled += ui_stats.frustum_culled;
+        combined.draw_calls += ui_stats.draw_calls;
+        combined.triangles += ui_stats.triangles;
+        combined.ui_3d_instances += ui_stats.drawn_instances;
+        self.last_stats.set(combined);
+        Ok(())
+    }
+
+    /// Draw a 2D screen-space [`UiDrawList`] at full native resolution (never foveated, no depth
+    /// test).
+    ///
+    /// - Pass `clear: None` to alpha-blend on top of the rendered 3D frame (desktop HUD / screen
+    ///   overlay).
+    /// - Pass `clear: Some([0.0, 0.0, 0.0, 0.0])` to render into a standalone transparent texture
+    ///   (ideal for a VR OpenXR `XrCompositionLayerQuad` compositor layer).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_ui_2d_into(
+        &self,
+        scene: Option<&GpuScene>,
+        ui: &UiDrawList,
+        color: &wgpu::TextureView,
+        format: wgpu::TextureFormat,
+        width: u32,
+        height: u32,
+        clear: Option<[f32; 4]>,
+    ) -> Result<()> {
+        if width == 0 || height == 0 {
+            bail!("the frame size is empty");
+        }
+        if ui.is_empty() && clear.is_none() {
+            return Ok(());
+        }
+
+        let uniform = Ui2dUniform {
+            inv_viewport: [2.0 / width as f32, 2.0 / height as f32, 0.0, 0.0],
+        };
+        self.queue
+            .write_buffer(&self.ui_2d_uniform_buffer, 0, bytemuck::bytes_of(&uniform));
+
+        if !ui.is_empty() {
+            self.upload_ui_2d_buffers(ui);
+        }
+
+        let vbuf = self.ui_2d_vertex_buffer.borrow();
+        let ibuf = self.ui_2d_index_buffer.borrow();
+        let ui_textures = self.ui_textures.borrow();
+        let pipe = self.ui_2d_pipeline(format);
+
+        let load_op = match clear {
+            Some([r, g, b, a]) => wgpu::LoadOp::Clear(wgpu::Color {
+                r: f64::from(r),
+                g: f64::from(g),
+                b: f64::from(b),
+                a: f64::from(a),
+            }),
+            None => wgpu::LoadOp::Load,
+        };
+
+        let mut ui_draws = 0u32;
+        let mut ui_tris = 0u32;
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("ui 2d") });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("ui 2d"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: color,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: load_op,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            if !ui.is_empty() {
+                pass.set_pipeline(&pipe);
+                pass.set_bind_group(0, &self.ui_2d_uniform_group, &[]);
+                pass.set_vertex_buffer(0, vbuf.slice(..));
+                pass.set_index_buffer(ibuf.slice(..), wgpu::IndexFormat::Uint32);
+
+                for cmd in &ui.commands {
+                    if cmd.index_count == 0 {
+                        continue;
+                    }
+                    let [sx, sy, sw, sh] = match cmd.clip_rect {
+                        Some([x, y, w, h]) => {
+                            let x0 = x.min(width);
+                            let y0 = y.min(height);
+                            let x1 = x.saturating_add(w).min(width);
+                            let y1 = y.saturating_add(h).min(height);
+                            [x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0)]
+                        }
+                        None => [0, 0, width, height],
+                    };
+                    if sw == 0 || sh == 0 {
+                        continue;
+                    }
+                    pass.set_scissor_rect(sx, sy, sw, sh);
+                    let tex_group = match cmd.texture {
+                        UiTexture::White => &self.ui_white_group,
+                        UiTexture::Custom(id) => ui_textures
+                            .get(id as usize)
+                            .map(|t| &t.group)
+                            .unwrap_or(&self.ui_white_group),
+                        UiTexture::Scene(idx) => scene
+                            .and_then(|s| s.ui_scene_groups.get(idx))
+                            .unwrap_or(&self.ui_white_group),
+                    };
+                    pass.set_bind_group(1, tex_group, &[]);
+                    pass.draw_indexed(cmd.index_start..cmd.index_start + cmd.index_count, 0, 0..1);
+                    ui_draws += 1;
+                    ui_tris += cmd.index_count / 3;
+                }
+            }
+        }
+        self.queue.submit(Some(encoder.finish()));
+
+        if ui_draws > 0 {
+            let mut stats = self.last_stats.get();
+            stats.ui_2d_draw_calls += ui_draws;
+            stats.draw_calls += ui_draws;
+            stats.triangles += ui_tris;
+            self.last_stats.set(stats);
+        }
+        Ok(())
+    }
+
+    /// Lay out and draw all ScreenSpace uGUI canvases in `scene` at full native resolution (never
+    /// foveated), updating the scene's cached [`GlyphAtlas`] texture in-place as new glyphs are
+    /// rasterized.
+    ///
+    /// - Pass `clear: None` to alpha-blend on top of the 3D frame.
+    /// - Pass `clear: Some([0.0, 0.0, 0.0, 0.0])` to populate a standalone transparent target
+    ///   (e.g. a VR OpenXR `XrCompositionLayerQuad`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_ugui_into(
+        &self,
+        scene: &GpuScene,
+        state: &UguiInteractionState,
+        color: &wgpu::TextureView,
+        format: wgpu::TextureFormat,
+        width: u32,
+        height: u32,
+        clear: Option<[f32; 4]>,
+    ) -> Result<()> {
+        if width == 0 || height == 0 {
+            bail!("the frame size is empty");
+        }
+        let Some(ugui) = scene.ugui.as_ref() else {
+            if clear.is_some() {
+                return self.draw_ui_2d_into(
+                    Some(scene),
+                    &UiDrawList::new(),
+                    color,
+                    format,
+                    width,
+                    height,
+                    clear,
+                );
+            }
+            return Ok(());
+        };
+
+        let mut rt = scene.ugui_runtime.borrow_mut();
+        let handle = match rt.atlas_handle {
+            Some(h) => h,
+            None => {
+                let h = self.upload_ui_texture_bytes(
+                    rt.atlas.width(),
+                    rt.atlas.height(),
+                    false,
+                    rt.atlas.pixels(),
+                );
+                rt.atlas_handle = Some(h);
+                rt.atlas_version = rt.atlas.version();
+                h
+            }
+        };
+        let GpuUguiRuntime {
+            atlas,
+            draw_list,
+            last_layout,
+            atlas_version,
+            ..
+        } = &mut *rt;
+        draw_list.clear();
+        *last_layout = ugui.build_screen_ui(width, height, state, atlas, handle, draw_list);
+        if atlas.version() != *atlas_version {
+            self.update_ui_texture_bytes(handle, atlas.width(), atlas.height(), false, atlas.pixels());
+            *atlas_version = atlas.version();
+        }
+        self.draw_ui_2d_into(Some(scene), draw_list, color, format, width, height, clear)
+    }
+
+    /// Draw one view (world pass with optional foveation + full-resolution 3D UI layer + full-res
+    /// ScreenSpace uGUI canvases if enabled) into a colour target the caller owns.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_into(
+        &self,
+        scene: &GpuScene,
+        view: &View,
+        color: &wgpu::TextureView,
+        format: wgpu::TextureFormat,
+        depth: &wgpu::TextureView,
+        width: u32,
+        height: u32,
+    ) -> Result<()> {
+        self.draw_world_into(scene, view, color, format, depth, width, height)?;
+        if scene.has_ui_layer {
+            self.draw_ui_3d_into(scene, view, color, format, depth, width, height)?;
+        }
+        if self.ugui_enabled.get() && scene.has_screen_ugui() {
+            self.draw_ugui_into(
+                scene,
+                &UguiInteractionState::default(),
+                color,
+                format,
+                width,
+                height,
+                None,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Draw ScreenSpace uGUI canvases followed by an optional higher-priority custom 2D UI
+    /// overlay (`custom_ui`) into `color`.
+    ///
+    /// Pass `clear: Some([0.0, 0.0, 0.0, 0.0])` to produce a single transparent VR
+    /// `XrCompositionLayerQuad` texture that composites both Unity uGUI and custom host UI with
+    /// custom UI always on top.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_ui_combined_2d_into(
+        &self,
+        scene: &GpuScene,
+        ugui_state: &UguiInteractionState,
+        custom_ui: Option<&UiDrawList>,
+        color: &wgpu::TextureView,
+        format: wgpu::TextureFormat,
+        width: u32,
+        height: u32,
+        clear: Option<[f32; 4]>,
+    ) -> Result<()> {
+        let mut next_clear = clear;
+        if self.ugui_enabled.get() && scene.has_screen_ugui() {
+            self.draw_ugui_into(scene, ugui_state, color, format, width, height, next_clear)?;
+            next_clear = None;
+        }
+        if let Some(ui) = custom_ui {
+            if !ui.is_empty() || next_clear.is_some() {
+                self.draw_ui_2d_into(Some(scene), ui, color, format, width, height, next_clear)?;
+                next_clear = None;
+            }
+        }
+        if let Some(clear_color) = next_clear {
+            // Neither uGUI nor custom UI had commands, but caller asked for a cleared target.
+            let empty = UiDrawList::new();
+            self.draw_ui_2d_into(
+                Some(scene),
+                &empty,
+                color,
+                format,
+                width,
+                height,
+                Some(clear_color),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Draw one view with an explicit [`UguiInteractionState`] and optional extra 2D overlay:
+    /// 1. World pass (foveated if enabled)
+    /// 2. 3D world-space UI (`RenderLayer::Ui`, full native res, depth-occluded)
+    /// 3. ScreenSpace uGUI canvases (full native res, never foveated)
+    /// 4. Optional `extra_ui` 2D overlay (full native res, highest priority / on top of uGUI)
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_into_with_ugui(
+        &self,
+        scene: &GpuScene,
+        view: &View,
+        ugui_state: &UguiInteractionState,
+        extra_ui: Option<&UiDrawList>,
+        color: &wgpu::TextureView,
+        format: wgpu::TextureFormat,
+        depth: &wgpu::TextureView,
+        width: u32,
+        height: u32,
+    ) -> Result<()> {
+        self.draw_world_into(scene, view, color, format, depth, width, height)?;
+        if scene.has_ui_layer {
+            self.draw_ui_3d_into(scene, view, color, format, depth, width, height)?;
+        }
+        if self.ugui_enabled.get() && scene.has_screen_ugui() {
+            self.draw_ugui_into(scene, ugui_state, color, format, width, height, None)?;
+        }
+        if let Some(ui) = extra_ui {
+            if !ui.is_empty() {
+                self.draw_ui_2d_into(Some(scene), ui, color, format, width, height, None)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Draw one view (foveated world + full-res depth-occluded 3D UI + ScreenSpace uGUI + full-res
+    /// 2D UI overlay).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_into_with_ui(
+        &self,
+        scene: &GpuScene,
+        view: &View,
+        ui: &UiDrawList,
+        color: &wgpu::TextureView,
+        format: wgpu::TextureFormat,
+        depth: &wgpu::TextureView,
+        width: u32,
+        height: u32,
+    ) -> Result<()> {
+        self.draw_into(scene, view, color, format, depth, width, height)?;
+        if !ui.is_empty() {
+            self.draw_ui_2d_into(Some(scene), ui, color, format, width, height, None)?;
+        }
+        Ok(())
+    }
+
+    /// Internal: render all meshes matching `layer` in one render pass.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_layer_pass(
+        &self,
+        scene: &GpuScene,
+        view: &View,
+        layer: RenderLayer,
+        color: &wgpu::TextureView,
+        format: wgpu::TextureFormat,
+        depth: &wgpu::TextureView,
+        clear: bool,
+    ) -> FrameStats {
+        let is_ui = layer == RenderLayer::Ui;
+        self.queue.write_buffer(
+            &self.globals_buffer,
+            0,
+            bytemuck::bytes_of(&Globals {
+                view_proj: view.view_projection,
+                light_view: scene.light_view,
+                cam_pos: [view.eye[0], view.eye[1], view.eye[2], 1.0],
+                light_dir: [LIGHT_DIR[0], LIGHT_DIR[1], LIGHT_DIR[2], 0.0],
+                params: [0.32, 0.95, 0.12, 0.0],
+                shadow: [
+                    1.0 / SHADOW_SIZE as f32,
+                    0.0012,
+                    if is_ui { 0.0 } else { 1.0 },
+                    0.0,
+                ],
+            }),
+        );
+
+        let frustum = Frustum::from_view_projection(&view.view_projection);
+        let proj_y = vertical_projection_scale(&view.view_projection);
+        let lod_settings = self.lod_settings.get();
+
+        let mut stats = FrameStats::default();
+        let mut batch_plans: Vec<[(u32, u32); 3]> = Vec::with_capacity(scene.static_batches.len());
+        let mut skinned_plans: Vec<(usize, u32)> = Vec::with_capacity(scene.skinned_meshes.len());
+
+        {
+            let mut scratch = self.instance_scratch.borrow_mut();
+            scratch.clear();
+            let mut buckets: [Vec<[f32; 16]>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+
+            for batch in &scene.static_batches {
+                if batch.layer != layer {
+                    batch_plans.push([(0, 0); 3]);
+                    continue;
+                }
+                let geo = &scene.geometries[batch.geo_idx];
+                for b in &mut buckets {
+                    b.clear();
+                }
+                for inst in &batch.instances {
+                    stats.total_instances += 1;
+                    if lod_settings.frustum_culling
+                        && !frustum.intersects_sphere(inst.world_bounds)
+                    {
+                        stats.frustum_culled += 1;
+                        continue;
+                    }
+                    let lod = if is_ui {
+                        // Never distance-cull or simplify 3D UI meshes.
+                        0
+                    } else {
+                        let Some(chosen) = select_lod(
+                            inst.world_bounds,
+                            view,
+                            proj_y,
+                            &lod_settings,
+                            geo.max_lods,
+                        ) else {
+                            stats.distance_culled += 1;
+                            continue;
+                        };
+                        chosen.min(2)
+                    };
+                    buckets[lod].push(inst.model);
+                    stats.drawn_instances += 1;
+                    stats.lod_counts[lod] += 1;
+                }
+                let mut plan = [(0u32, 0u32); 3];
+                for lod in 0..3 {
+                    let count = buckets[lod].len() as u32;
+                    if count > 0 {
+                        let first = scratch.len() as u32;
+                        scratch.extend_from_slice(&buckets[lod]);
+                        plan[lod] = (first, count);
+                    }
+                }
+                batch_plans.push(plan);
+            }
+
+            for (mesh_idx, mesh) in scene.skinned_meshes.iter().enumerate() {
+                if mesh.layer != layer {
+                    continue;
+                }
+                stats.total_instances += 1;
+                if lod_settings.frustum_culling && !frustum.intersects_sphere(mesh.world_bounds) {
+                    stats.frustum_culled += 1;
+                    continue;
+                }
+                let first = scratch.len() as u32;
+                scratch.push(mesh.model);
+                skinned_plans.push((mesh_idx, first));
+                stats.drawn_instances += 1;
+            }
+
+            self.upload_instances(&scratch);
+        }
+
+        let instance_buf = self.instance_buffer.borrow();
+        let shader_mode = self.shader_mode.get();
+
+        let color_load = if clear {
+            wgpu::LoadOp::Clear(wgpu::Color {
+                r: 0.05,
+                g: 0.05,
+                b: 0.06,
+                a: 1.0,
+            })
+        } else {
+            wgpu::LoadOp::Load
+        };
+        let depth_load = if clear {
+            wgpu::LoadOp::Clear(1.0)
+        } else {
+            wgpu::LoadOp::Load
+        };
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some(if is_ui { "ui 3d" } else { "world" }),
+            });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some(if is_ui { "ui 3d" } else { "world" }),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: color,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: color_load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: depth,
+                    depth_ops: Some(wgpu::Operations {
+                        load: depth_load,
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_bind_group(0, &self.globals_group, &[]);
+            pass.set_bind_group(3, &scene.shadow_group, &[]);
+
+            let pipelines = self.pipelines(format, shader_mode);
+            for blend in [false, true] {
+                // 1) Static instanced batches
+                let static_pipe = if blend {
+                    &pipelines.static_blend
+                } else {
+                    &pipelines.static_opaque
+                };
+                let mut static_bound = false;
+                for (batch_idx, batch) in scene.static_batches.iter().enumerate() {
+                    if batch.layer != layer {
+                        continue;
+                    }
+                    if (blend && !batch.has_transparent) || (!blend && !batch.has_opaque) {
+                        continue;
+                    }
+                    let plan = batch_plans[batch_idx];
+                    if plan[0].1 == 0 && plan[1].1 == 0 && plan[2].1 == 0 {
+                        continue;
+                    }
+                    if !static_bound {
+                        pass.set_pipeline(static_pipe);
+                        pass.set_vertex_buffer(1, instance_buf.slice(..));
+                        pass.set_bind_group(2, &self.dummy_bones, &[]);
+                        static_bound = true;
+                    }
+                    let geo = &scene.geometries[batch.geo_idx];
+                    pass.set_vertex_buffer(0, geo.vertex.slice(..));
+                    pass.set_index_buffer(geo.index.slice(..), wgpu::IndexFormat::Uint32);
+
+                    for sub in &batch.submeshes {
+                        if sub.transparent != blend {
+                            continue;
+                        }
+                        pass.set_bind_group(1, &scene.materials[sub.material].group, &[]);
+                        let lod_ranges = &geo.submesh_lods[sub.submesh_index];
+                        for (lod, &(first_inst, count)) in plan.iter().enumerate() {
+                            if count == 0 {
+                                continue;
+                            }
+                            let idx_range = &lod_ranges[lod.min(lod_ranges.len() - 1)];
+                            pass.draw_indexed(
+                                idx_range.clone(),
+                                0,
+                                first_inst..first_inst + count,
+                            );
+                            stats.draw_calls += 1;
+                            stats.triangles +=
+                                ((idx_range.end - idx_range.start) / 3).saturating_mul(count);
+                        }
+                    }
+                }
+
+                // 2) Skinned meshes
+                let skinned_pipe = if blend {
+                    &pipelines.skinned_blend
+                } else {
+                    &pipelines.skinned_opaque
+                };
+                let mut skinned_bound = false;
+                for &(mesh_idx, first_inst) in &skinned_plans {
+                    let mesh = &scene.skinned_meshes[mesh_idx];
+                    if !mesh.submeshes.iter().any(|s| s.transparent == blend) {
+                        continue;
+                    }
+                    if !skinned_bound {
+                        pass.set_pipeline(skinned_pipe);
+                        pass.set_vertex_buffer(3, instance_buf.slice(..));
+                        skinned_bound = true;
+                    }
+                    pass.set_vertex_buffer(0, mesh.vertex.slice(..));
+                    pass.set_vertex_buffer(1, mesh.bone_attrs.0.slice(..));
+                    pass.set_vertex_buffer(2, mesh.bone_attrs.1.slice(..));
+                    pass.set_index_buffer(mesh.index.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.set_bind_group(2, &mesh.bones.group, &[]);
+                    for sub in &mesh.submeshes {
+                        if sub.transparent != blend {
+                            continue;
+                        }
+                        pass.set_bind_group(1, &scene.materials[sub.material].group, &[]);
+                        pass.draw_indexed(
+                            sub.index_start..sub.index_start + sub.index_count,
+                            0,
+                            first_inst..first_inst + 1,
+                        );
+                        stats.draw_calls += 1;
+                        stats.triangles += sub.index_count / 3;
+                    }
+                }
+            }
+        }
+        self.queue.submit(Some(encoder.finish()));
+        stats
+    }
+
+    /// Draw `views` (one for mono, two for stereo) at time `time`, returning one RGBA8 image per
+    /// view, top row first.
+    pub fn render_views(
+        &self,
+        scene: &GpuScene,
+        views: &[View],
+        time: f32,
+        width: u32,
+        height: u32,
+    ) -> Result<Vec<Vec<u8>>> {
+        if views.is_empty() {
+            bail!("no views to render");
+        }
+        if width == 0 || height == 0 {
+            bail!("the frame size is empty");
+        }
+        self.prepare(scene, time);
+
+        let (color, color_view) = self.color_texture(width, height);
+        let (_depth, depth_view) = self.depth_texture(width, height);
+        let mut images = Vec::with_capacity(views.len());
+        for view in views {
+            self.draw_into(
+                scene,
+                view,
+                &color_view,
+                OFFSCREEN_FORMAT,
+                &depth_view,
+                width,
+                height,
+            )?;
+            images.push(self.read_back(&color, width, height)?);
+        }
+        Ok(images)
+    }
+
+    /// Draw one view of the scene, from a camera.
+    pub fn render(
+        &self,
+        scene: &GpuScene,
+        camera: &Camera,
+        time: f32,
+        width: u32,
+        height: u32,
+    ) -> Result<Vec<u8>> {
+        let view = View::mono(camera, width as f32 / height as f32);
+        let mut images = self.render_views(scene, &[view], time, width, height)?;
+        Ok(images.remove(0))
+    }
+
+    /// Draw one view of the scene (foveated world + full-res 3D UI) plus a 2D [`UiDrawList`]
+    /// overlay at full native resolution, returning RGBA8 pixels.
+    pub fn render_with_ui(
+        &self,
+        scene: &GpuScene,
+        camera: &Camera,
+        time: f32,
+        ui: &UiDrawList,
+        width: u32,
+        height: u32,
+    ) -> Result<Vec<u8>> {
+        if width == 0 || height == 0 {
+            bail!("the frame size is empty");
+        }
+        self.prepare(scene, time);
+        let (color, color_view) = self.color_texture(width, height);
+        let (_depth, depth_view) = self.depth_texture(width, height);
+        let view = View::mono(camera, width as f32 / height as f32);
+        self.draw_into_with_ui(
+            scene,
+            &view,
+            ui,
+            &color_view,
+            OFFSCREEN_FORMAT,
+            &depth_view,
+            width,
+            height,
+        )?;
+        self.read_back(&color, width, height)
+    }
+
+    /// Render a 2D [`UiDrawList`] into a standalone transparent RGBA8 buffer (the same path a VR
+    /// host uses to populate an OpenXR `XrCompositionLayerQuad` texture).
+    pub fn render_ui_2d(
+        &self,
+        scene: Option<&GpuScene>,
+        ui: &UiDrawList,
+        width: u32,
+        height: u32,
+    ) -> Result<Vec<u8>> {
+        if width == 0 || height == 0 {
+            bail!("the frame size is empty");
+        }
+        let (color, color_view) = self.color_texture(width, height);
+        self.draw_ui_2d_into(
+            scene,
+            ui,
+            &color_view,
+            OFFSCREEN_FORMAT,
+            width,
+            height,
+            Some([0.0, 0.0, 0.0, 0.0]),
+        )?;
+        self.read_back(&color, width, height)
+    }
+
+    /// Draw one view of the scene (foveated world + full-res 3D UI + full-res ScreenSpace uGUI
+    /// using an explicit [`UguiInteractionState`]), returning RGBA8 pixels.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_with_ugui(
+        &self,
+        scene: &GpuScene,
+        camera: &Camera,
+        time: f32,
+        ugui_state: &UguiInteractionState,
+        width: u32,
+        height: u32,
+    ) -> Result<Vec<u8>> {
+        if width == 0 || height == 0 {
+            bail!("the frame size is empty");
+        }
+        self.prepare(scene, time);
+        let (color, color_view) = self.color_texture(width, height);
+        let (_depth, depth_view) = self.depth_texture(width, height);
+        let view = View::mono(camera, width as f32 / height as f32);
+        self.draw_into_with_ugui(
+            scene,
+            &view,
+            ugui_state,
+            None,
+            &color_view,
+            OFFSCREEN_FORMAT,
+            &depth_view,
+            width,
+            height,
+        )?;
+        self.read_back(&color, width, height)
+    }
+
+    /// Draw one view of the scene (foveated world + full-res 3D UI + full-res ScreenSpace uGUI
+    /// + higher-priority full-res custom 2D UI on top), returning RGBA8 pixels.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_with_ugui_and_ui(
+        &self,
+        scene: &GpuScene,
+        camera: &Camera,
+        time: f32,
+        ugui_state: &UguiInteractionState,
+        custom_ui: &UiDrawList,
+        width: u32,
+        height: u32,
+    ) -> Result<Vec<u8>> {
+        if width == 0 || height == 0 {
+            bail!("the frame size is empty");
+        }
+        self.prepare(scene, time);
+        let (color, color_view) = self.color_texture(width, height);
+        let (_depth, depth_view) = self.depth_texture(width, height);
+        let view = View::mono(camera, width as f32 / height as f32);
+        self.draw_into_with_ugui(
+            scene,
+            &view,
+            ugui_state,
+            Some(custom_ui),
+            &color_view,
+            OFFSCREEN_FORMAT,
+            &depth_view,
+            width,
+            height,
+        )?;
+        self.read_back(&color, width, height)
+    }
+
+    /// Render the scene's ScreenSpace uGUI canvases into a standalone transparent RGBA8 buffer
+    /// (for VR OpenXR `XrCompositionLayerQuad` compositor layers).
+    pub fn render_ugui_2d(
+        &self,
+        scene: &GpuScene,
+        state: &UguiInteractionState,
+        width: u32,
+        height: u32,
+    ) -> Result<Vec<u8>> {
+        if width == 0 || height == 0 {
+            bail!("the frame size is empty");
+        }
+        let (color, color_view) = self.color_texture(width, height);
+        self.draw_ugui_into(
+            scene,
+            state,
+            &color_view,
+            OFFSCREEN_FORMAT,
+            width,
+            height,
+            Some([0.0, 0.0, 0.0, 0.0]),
+        )?;
+        self.read_back(&color, width, height)
+    }
+
+    /// Render ScreenSpace uGUI canvases with a higher-priority custom 2D UI overlay on top into a
+    /// single transparent RGBA8 buffer (for VR OpenXR `XrCompositionLayerQuad` layers).
+    pub fn render_ui_combined_2d(
+        &self,
+        scene: &GpuScene,
+        ugui_state: &UguiInteractionState,
+        custom_ui: &UiDrawList,
+        width: u32,
+        height: u32,
+    ) -> Result<Vec<u8>> {
+        if width == 0 || height == 0 {
+            bail!("the frame size is empty");
+        }
+        let (color, color_view) = self.color_texture(width, height);
+        self.draw_ui_combined_2d_into(
+            scene,
+            ugui_state,
+            Some(custom_ui),
+            &color_view,
+            OFFSCREEN_FORMAT,
+            width,
+            height,
+            Some([0.0, 0.0, 0.0, 0.0]),
+        )?;
+        self.read_back(&color, width, height)
+    }
+
+    /// Render a sequence of `(camera, time)` frames reusing a single pair of offscreen textures,
+    /// invoking `on_frame(frame_index, rgba8_pixels)` for each frame.
+    pub fn render_frames<F>(
+        &self,
+        scene: &GpuScene,
+        frames: &[(Camera, f32)],
+        width: u32,
+        height: u32,
+        mut on_frame: F,
+    ) -> Result<()>
+    where
+        F: FnMut(usize, Vec<u8>) -> Result<()>,
+    {
+        if frames.is_empty() {
+            bail!("no frames to render");
+        }
+        if width == 0 || height == 0 {
+            bail!("the frame size is empty");
+        }
+        let (color, color_view) = self.color_texture(width, height);
+        let (_depth, depth_view) = self.depth_texture(width, height);
+        let aspect = width as f32 / height as f32;
+
+        for (i, &(camera, time)) in frames.iter().enumerate() {
+            self.prepare(scene, time);
+            let view = View::mono(&camera, aspect);
+            self.draw_into(
+                scene,
+                &view,
+                &color_view,
+                OFFSCREEN_FORMAT,
+                &depth_view,
+                width,
+                height,
+            )?;
+            let pixels = self.read_back(&color, width, height)?;
+            on_frame(i, pixels)?;
+        }
+        Ok(())
+    }
+
+    /// Write an RGBA8 pixel buffer to `path` as a PNG.
+    #[cfg(feature = "png")]
+    pub fn write_png(path: &Path, width: u32, height: u32, pixels: &[u8]) -> Result<()> {
+        let file = std::fs::File::create(path)
+            .map_err(|e| anyhow::anyhow!("creating {}: {e}", path.display()))?;
+        let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), width, height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header()?;
+        writer.write_image_data(pixels)?;
+        Ok(())
+    }
+
+    /// Render one frame and write it to `path` as a PNG.
+    #[cfg(feature = "png")]
+    pub fn render_to_png(
+        &self,
+        scene: &GpuScene,
+        camera: &Camera,
+        time: f32,
+        width: u32,
+        height: u32,
+        path: &Path,
+    ) -> Result<()> {
+        let pixels = self.render(scene, camera, time, width, height)?;
+        Self::write_png(path, width, height, &pixels)
+    }
+
+    /// Render multiple `(camera, time)` frames and encode them into a looping animated GIF.
+    #[cfg(feature = "gif")]
+    pub fn render_to_gif(
+        &self,
+        scene: &GpuScene,
+        frames: &[(Camera, f32)],
+        width: u32,
+        height: u32,
+        fps: f32,
+        path: &Path,
+    ) -> Result<()> {
+        let w = u16::try_from(width).map_err(|_| anyhow::anyhow!("GIF width {width} > 65535"))?;
+        let h =
+            u16::try_from(height).map_err(|_| anyhow::anyhow!("GIF height {height} > 65535"))?;
+        let file = std::fs::File::create(path)
+            .map_err(|e| anyhow::anyhow!("creating {}: {e}", path.display()))?;
+        let mut encoder = gif::Encoder::new(std::io::BufWriter::new(file), w, h, &[])?;
+        encoder.set_repeat(gif::Repeat::Infinite)?;
+        let delay = (100.0 / fps.max(1.0)).round().clamp(2.0, 65535.0) as u16;
+
+        self.render_frames(scene, frames, width, height, |_idx, mut pixels| {
+            let mut frame = gif::Frame::from_rgba_speed(w, h, &mut pixels, 10);
+            frame.delay = delay;
+            encoder.write_frame(&frame)?;
+            Ok(())
+        })
+    }
+
+    fn color_texture(&self, width: u32, height: u32) -> (wgpu::Texture, wgpu::TextureView) {
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("frame"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: OFFSCREEN_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        (texture, view)
+    }
+
+    /// A depth target. The window loop keeps one of these across frames and rebuilds it on resize.
+    pub fn depth_texture(&self, width: u32, height: u32) -> (wgpu::Texture, wgpu::TextureView) {
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("depth"),
+            size: wgpu::Extent3d {
+                width: width.max(1),
+                height: height.max(1),
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: DEPTH_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        (texture, view)
+    }
+
+    fn read_back(&self, color: &wgpu::Texture, width: u32, height: u32) -> Result<Vec<u8>> {
+        let row = width * 4;
+        let padded = row.div_ceil(256) * 256;
+        let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("readback"),
+            size: (padded * height) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("readback"),
+            });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: color,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded),
+                    rows_per_image: Some(height),
+                },
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.queue.submit(Some(encoder.finish()));
+
+        let slice = readback.slice(..);
+        slice.map_async(wgpu::MapMode::Read, |_| {});
+        self.device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        })?;
+        let mapped = slice.get_mapped_range()?;
+        let mut pixels = Vec::with_capacity((row * height) as usize);
+        for y in 0..height as usize {
+            let start = y * padded as usize;
+            pixels.extend_from_slice(&mapped[start..start + row as usize]);
+        }
+        drop(mapped);
+        readback.unmap();
+        Ok(pixels)
+    }
+
+    /// The colour pipelines for `(format, mode)`, built on first use and cached.
+    fn pipelines(
+        &self,
+        format: wgpu::TextureFormat,
+        mode: ShaderMode,
+    ) -> std::cell::Ref<'_, ColorPipelines> {
+        let key = (format, mode);
+        if !self.pipelines.borrow().contains_key(&key) {
+            let module = match mode {
+                ShaderMode::Pbr => &self.pbr_module,
+                ShaderMode::Lite => &self.lite_module,
+            };
+            let make = |label: &str,
+                        vertex: &str,
+                        layouts: &[wgpu::VertexBufferLayout<'static>],
+                        blend: bool| {
+                let buffers: Vec<Option<wgpu::VertexBufferLayout>> =
+                    layouts.iter().cloned().map(Some).collect();
+                let targets = [Some(wgpu::ColorTargetState {
+                    format,
+                    blend: if blend {
+                        Some(wgpu::BlendState::ALPHA_BLENDING)
+                    } else {
+                        Some(wgpu::BlendState::REPLACE)
+                    },
+                    write_mask: wgpu::ColorWrites::ALL,
+                })];
+                self.device
+                    .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                        label: Some(label),
+                        layout: Some(&self.pipeline_layout),
+                        vertex: wgpu::VertexState {
+                            module,
+                            entry_point: Some(vertex),
+                            compilation_options: Default::default(),
+                            buffers: &buffers,
+                        },
+                        fragment: Some(wgpu::FragmentState {
+                            module,
+                            entry_point: Some(shaders::FRAGMENT),
+                            compilation_options: Default::default(),
+                            targets: &targets,
+                        }),
+                        primitive: wgpu::PrimitiveState {
+                            topology: wgpu::PrimitiveTopology::TriangleList,
+                            cull_mode: Some(wgpu::Face::Back),
+                            ..Default::default()
+                        },
+                        depth_stencil: Some(wgpu::DepthStencilState {
+                            format: DEPTH_FORMAT,
+                            depth_write_enabled: Some(!blend),
+                            depth_compare: Some(wgpu::CompareFunction::Less),
+                            stencil: wgpu::StencilState::default(),
+                            bias: wgpu::DepthBiasState::default(),
+                        }),
+                        multisample: wgpu::MultisampleState::default(),
+                        multiview_mask: None,
+                        cache: None,
+                    })
+            };
+            let built = ColorPipelines {
+                static_opaque: make(
+                    "static opaque",
+                    shaders::STATIC_VERTEX,
+                    &self.static_buffers,
+                    false,
+                ),
+                static_blend: make(
+                    "static blend",
+                    shaders::STATIC_VERTEX,
+                    &self.static_buffers,
+                    true,
+                ),
+                skinned_opaque: make(
+                    "skinned opaque",
+                    shaders::SKINNED_VERTEX,
+                    &self.skinned_buffers,
+                    false,
+                ),
+                skinned_blend: make(
+                    "skinned blend",
+                    shaders::SKINNED_VERTEX,
+                    &self.skinned_buffers,
+                    true,
+                ),
+            };
+            self.pipelines.borrow_mut().insert(key, built);
+        }
+        std::cell::Ref::map(self.pipelines.borrow(), |map| &map[&key])
+    }
+
+    /// Cached fullscreen foveation composite pipeline for `format` (writes both colour and depth).
+    fn foveate_pipeline(&self, format: wgpu::TextureFormat) -> std::cell::Ref<'_, wgpu::RenderPipeline> {
+        if !self.foveate_pipelines.borrow().contains_key(&format) {
+            let targets = [Some(wgpu::ColorTargetState {
+                format,
+                blend: Some(wgpu::BlendState::REPLACE),
+                write_mask: wgpu::ColorWrites::ALL,
+            })];
+            let pipe = self
+                .device
+                .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some("foveate composite"),
+                    layout: Some(&self.foveate_pipeline_layout),
+                    vertex: wgpu::VertexState {
+                        module: &self.foveate_module,
+                        entry_point: Some(shaders::FOVEATE_VERTEX),
+                        compilation_options: Default::default(),
+                        buffers: &[],
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &self.foveate_module,
+                        entry_point: Some(shaders::FOVEATE_FRAGMENT),
+                        compilation_options: Default::default(),
+                        targets: &targets,
+                    }),
+                    primitive: wgpu::PrimitiveState {
+                        topology: wgpu::PrimitiveTopology::TriangleList,
+                        cull_mode: None,
+                        ..Default::default()
+                    },
+                    depth_stencil: Some(wgpu::DepthStencilState {
+                        format: DEPTH_FORMAT,
+                        depth_write_enabled: Some(true),
+                        depth_compare: Some(wgpu::CompareFunction::Always),
+                        stencil: wgpu::StencilState::default(),
+                        bias: wgpu::DepthBiasState::default(),
+                    }),
+                    multisample: wgpu::MultisampleState::default(),
+                    multiview_mask: None,
+                    cache: None,
+                });
+            self.foveate_pipelines.borrow_mut().insert(format, pipe);
+        }
+        std::cell::Ref::map(self.foveate_pipelines.borrow(), |map| &map[&format])
+    }
+
+    /// Cached 2D screen-space UI overlay pipeline for `format`.
+    fn ui_2d_pipeline(&self, format: wgpu::TextureFormat) -> std::cell::Ref<'_, wgpu::RenderPipeline> {
+        if !self.ui_2d_pipelines.borrow().contains_key(&format) {
+            let targets = [Some(wgpu::ColorTargetState {
+                format,
+                blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                write_mask: wgpu::ColorWrites::ALL,
+            })];
+            let vlayout = [Some(wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<Ui2dVertexGpu>() as u64,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &[
+                    wgpu::VertexAttribute {
+                        format: wgpu::VertexFormat::Float32x2,
+                        offset: 0,
+                        shader_location: 0,
+                    },
+                    wgpu::VertexAttribute {
+                        format: wgpu::VertexFormat::Float32x2,
+                        offset: 8,
+                        shader_location: 1,
+                    },
+                    wgpu::VertexAttribute {
+                        format: wgpu::VertexFormat::Float32x4,
+                        offset: 16,
+                        shader_location: 2,
+                    },
+                ],
+            })];
+            let pipe = self
+                .device
+                .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some("ui 2d"),
+                    layout: Some(&self.ui_2d_pipeline_layout),
+                    vertex: wgpu::VertexState {
+                        module: &self.ui_2d_module,
+                        entry_point: Some(shaders::UI_2D_VERTEX),
+                        compilation_options: Default::default(),
+                        buffers: &vlayout,
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &self.ui_2d_module,
+                        entry_point: Some(shaders::UI_2D_FRAGMENT),
+                        compilation_options: Default::default(),
+                        targets: &targets,
+                    }),
+                    primitive: wgpu::PrimitiveState {
+                        topology: wgpu::PrimitiveTopology::TriangleList,
+                        cull_mode: None,
+                        ..Default::default()
+                    },
+                    depth_stencil: None,
+                    multisample: wgpu::MultisampleState::default(),
+                    multiview_mask: None,
+                    cache: None,
+                });
+            self.ui_2d_pipelines.borrow_mut().insert(format, pipe);
+        }
+        std::cell::Ref::map(self.ui_2d_pipelines.borrow(), |map| &map[&format])
+    }
+
+    /// Ensure cached foveated intermediate colour+depth targets match `(format, outer_size, inner_size)`.
+    fn ensure_foveate_targets(
+        &self,
+        format: wgpu::TextureFormat,
+        outer_size: (u32, u32),
+        inner_size: (u32, u32),
+    ) {
+        let mut slot = self.foveate_targets.borrow_mut();
+        if let Some(existing) = slot.as_ref() {
+            if existing.format == format
+                && existing.outer_size == outer_size
+                && existing.inner_size == inner_size
+            {
+                return;
+            }
+        }
+        let make_color = |label: &str, w: u32, h: u32| {
+            let tex = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width: w.max(1),
+                    height: h.max(1),
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            });
+            let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+            (tex, view)
+        };
+        let make_depth = |label: &str, w: u32, h: u32| {
+            let tex = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width: w.max(1),
+                    height: h.max(1),
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: DEPTH_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            });
+            let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+            (tex, view)
+        };
+
+        let (outer_color, outer_color_view) = make_color("foveate outer color", outer_size.0, outer_size.1);
+        let (outer_depth, outer_depth_view) = make_depth("foveate outer depth", outer_size.0, outer_size.1);
+        let (inner_color, inner_color_view) = make_color("foveate inner color", inner_size.0, inner_size.1);
+        let (inner_depth, inner_depth_view) = make_depth("foveate inner depth", inner_size.0, inner_size.1);
+
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("foveate composite"),
+            layout: &self.foveate_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.foveate_params_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&outer_color_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&outer_depth_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&inner_color_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(&inner_depth_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::Sampler(&self.clamp_sampler),
+                },
+            ],
+        });
+
+        *slot = Some(FoveateTargets {
+            format,
+            outer_size,
+            inner_size,
+            _outer_color: outer_color,
+            outer_color_view,
+            _outer_depth: outer_depth,
+            outer_depth_view,
+            _inner_color: inner_color,
+            inner_color_view,
+            _inner_depth: inner_depth,
+            inner_depth_view,
+            bind_group,
+        });
+    }
+
+    /// Upload 2D UI vertex and index buffers, growing dynamic buffers as needed.
+    fn upload_ui_2d_buffers(&self, ui: &UiDrawList) {
+        let mut scratch = self.ui_2d_vertex_scratch.borrow_mut();
+        scratch.clear();
+        scratch.extend(ui.vertices.iter().map(|v| Ui2dVertexGpu {
+            position: v.position,
+            uv: v.uv,
+            color: v.color,
+        }));
+        if scratch.len() > self.ui_2d_vertex_capacity.get() {
+            let new_cap = scratch.len().next_power_of_two().max(256);
+            let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("ui 2d vertices"),
+                size: (new_cap * std::mem::size_of::<Ui2dVertexGpu>()) as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            *self.ui_2d_vertex_buffer.borrow_mut() = buf;
+            self.ui_2d_vertex_capacity.set(new_cap);
+        }
+        if !scratch.is_empty() {
+            let vbuf = self.ui_2d_vertex_buffer.borrow();
+            self.queue
+                .write_buffer(&vbuf, 0, bytemuck::cast_slice(&scratch));
+        }
+
+        if ui.indices.len() > self.ui_2d_index_capacity.get() {
+            let new_cap = ui.indices.len().next_power_of_two().max(512);
+            let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("ui 2d indices"),
+                size: (new_cap * 4) as u64,
+                usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            *self.ui_2d_index_buffer.borrow_mut() = buf;
+            self.ui_2d_index_capacity.set(new_cap);
+        }
+        if !ui.indices.is_empty() {
+            let ibuf = self.ui_2d_index_buffer.borrow();
+            self.queue
+                .write_buffer(&ibuf, 0, bytemuck::cast_slice(&ui.indices));
+        }
+    }
+
+    fn ui_texture_group(&self, view: &wgpu::TextureView) -> wgpu::BindGroup {
+        self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("ui 2d texture"),
+            layout: &self.ui_2d_tex_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.clamp_sampler),
+                },
+            ],
+        })
+    }
+
+    /// Recompute the bone palette of every skinned mesh, if the time changed.
+    fn update_bones(&self, scene: &GpuScene, time: f32) {
+        let mut palette = self.palette.borrow_mut();
+        let mut flat = self.palette_flat.borrow_mut();
+        for mesh in &scene.skinned_meshes {
+            let prev = mesh.time.get();
+            if prev >= 0.0 && (prev - time).abs() <= f32::EPSILON {
+                continue;
+            }
+            let poses: Vec<anim::BonePose> = mesh.animations.first().map_or_else(
+                || {
+                    mesh.bones_data
+                        .iter()
+                        .map(|b| anim::BonePose::from_matrix(&Mat4(b.bind_local)))
+                        .collect()
+                },
+                |clip| anim::sample_bones(clip, time, &mesh.bones_data),
+            );
+            skin::palette_into(&mesh.bones_data, &mesh.bind_poses, &poses, &mut palette);
+            flat.clear();
+            flat.reserve(palette.len() * 16);
+            for m in palette.iter() {
+                flat.extend_from_slice(m);
+            }
+            if !flat.is_empty() {
+                let bytes = bytemuck::cast_slice(&flat);
+                let size = mesh.bones.buffer.size() as usize;
+                self.queue
+                    .write_buffer(&mesh.bones.buffer, 0, &bytes[..bytes.len().min(size)]);
+            }
+            mesh.time.set(time);
+        }
+    }
+
+    /// Draw the shadow map using GPU instancing for static batches.
+    fn draw_shadows(&self, scene: &GpuScene) {
+        let mut batch_ranges: Vec<(u32, u32)> = Vec::with_capacity(scene.static_batches.len());
+        let mut skinned_starts: Vec<u32> = Vec::with_capacity(scene.skinned_meshes.len());
+        {
+            let mut scratch = self.instance_scratch.borrow_mut();
+            scratch.clear();
+            for batch in &scene.static_batches {
+                if batch.layer != RenderLayer::World || !batch.has_opaque || batch.instances.is_empty() {
+                    batch_ranges.push((0, 0));
+                    continue;
+                }
+                let first = scratch.len() as u32;
+                for inst in &batch.instances {
+                    scratch.push(inst.model);
+                }
+                batch_ranges.push((first, batch.instances.len() as u32));
+            }
+            for mesh in &scene.skinned_meshes {
+                if mesh.layer != RenderLayer::World {
+                    skinned_starts.push(0);
+                    continue;
+                }
+                let first = scratch.len() as u32;
+                scratch.push(mesh.model);
+                skinned_starts.push(first);
+            }
+            self.upload_instances(&scratch);
+        }
+
+        let instance_buf = self.instance_buffer.borrow();
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("shadow"),
+            });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("shadow"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &scene.shadow_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_bind_group(0, &self.shadow_globals_group, &[]);
+
+            let mut static_bound = false;
+            for (batch_idx, batch) in scene.static_batches.iter().enumerate() {
+                let (first, count) = batch_ranges[batch_idx];
+                if count == 0 {
+                    continue;
+                }
+                if !static_bound {
+                    pass.set_pipeline(&self.shadow_static);
+                    pass.set_vertex_buffer(1, instance_buf.slice(..));
+                    pass.set_bind_group(2, &self.dummy_bones, &[]);
+                    static_bound = true;
+                }
+                let geo = &scene.geometries[batch.geo_idx];
+                pass.set_vertex_buffer(0, geo.vertex.slice(..));
+                pass.set_index_buffer(geo.index.slice(..), wgpu::IndexFormat::Uint32);
+                for sub in &batch.submeshes {
+                    if sub.transparent {
+                        continue;
+                    }
+                    pass.set_bind_group(1, &scene.materials[sub.material].group, &[]);
+                    let lod0 = &geo.submesh_lods[sub.submesh_index][0];
+                    pass.draw_indexed(lod0.clone(), 0, first..first + count);
+                }
+            }
+
+            let mut skinned_bound = false;
+            for (mesh_idx, mesh) in scene.skinned_meshes.iter().enumerate() {
+                if mesh.layer != RenderLayer::World || !mesh.submeshes.iter().any(|s| !s.transparent) {
+                    continue;
+                }
+                if !skinned_bound {
+                    pass.set_pipeline(&self.shadow_skinned);
+                    pass.set_vertex_buffer(3, instance_buf.slice(..));
+                    skinned_bound = true;
+                }
+                let first = skinned_starts[mesh_idx];
+                pass.set_vertex_buffer(0, mesh.vertex.slice(..));
+                pass.set_vertex_buffer(1, mesh.bone_attrs.0.slice(..));
+                pass.set_vertex_buffer(2, mesh.bone_attrs.1.slice(..));
+                pass.set_index_buffer(mesh.index.slice(..), wgpu::IndexFormat::Uint32);
+                pass.set_bind_group(2, &mesh.bones.group, &[]);
+                for sub in &mesh.submeshes {
+                    if sub.transparent {
+                        continue;
+                    }
+                    pass.set_bind_group(1, &scene.materials[sub.material].group, &[]);
+                    pass.draw_indexed(
+                        sub.index_start..sub.index_start + sub.index_count,
+                        0,
+                        first..first + 1,
+                    );
+                }
+            }
+        }
+        self.queue.submit(Some(encoder.finish()));
+    }
+
+    fn upload_texture(&self, texture: &unity_render_core::Texture) -> wgpu::TextureView {
+        let (width, height) = (texture.width.max(1), texture.height.max(1));
+        let mips = if width.max(height) >= MIP_MIN_SIZE {
+            mip_count(width, height)
+        } else {
+            1
+        };
+        let gpu = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("texture"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: mips,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: if texture.srgb {
+                wgpu::TextureFormat::Rgba8UnormSrgb
+            } else {
+                wgpu::TextureFormat::Rgba8Unorm
+            },
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        self.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &gpu,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &texture.data,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(width * 4),
+                rows_per_image: Some(height),
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        let mut previous = texture.data.clone();
+        let mut next: Vec<u8> = Vec::new();
+        let (mut w, mut h) = (width, height);
+        for level in 1..mips {
+            downsample_into(&previous, w, h, &mut next);
+            w = (w / 2).max(1);
+            h = (h / 2).max(1);
+            self.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &gpu,
+                    mip_level: level,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &next,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(w * 4),
+                    rows_per_image: Some(h),
+                },
+                wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+            );
+            std::mem::swap(&mut previous, &mut next);
+        }
+        gpu.create_view(&wgpu::TextureViewDescriptor::default())
+    }
+
+    /// A 1x1 fallback texture. Colour fallbacks use sRGB; normal and mask fallbacks use linear.
+    fn flat_texture(&self, rgba: [u8; 4], srgb: bool) -> wgpu::TextureView {
+        let gpu = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("flat"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: if srgb {
+                wgpu::TextureFormat::Rgba8UnormSrgb
+            } else {
+                wgpu::TextureFormat::Rgba8Unorm
+            },
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        self.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &gpu,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &rgba,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(4),
+                rows_per_image: Some(1),
+            },
+            wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+        );
+        gpu.create_view(&wgpu::TextureViewDescriptor::default())
+    }
+
+    fn material_group(
+        &self,
+        material: &Material,
+        textures: &[wgpu::TextureView],
+        white_srgb: &wgpu::TextureView,
+        white_linear: &wgpu::TextureView,
+        flat_normal: &wgpu::TextureView,
+    ) -> GpuMaterial {
+        let transparent = material.surface == Surface::Transparent;
+        let cutout = material.surface == Surface::Cutout;
+        let uniform = MaterialUniform {
+            tint: material.color,
+            params: [
+                if cutout { 1.0 } else { 0.0 },
+                material.cutoff,
+                material.metallic.clamp(0.0, 1.0),
+                material.smoothness.clamp(0.0, 1.0),
+            ],
+            emission: [
+                material.emission_color[0],
+                material.emission_color[1],
+                material.emission_color[2],
+                if transparent { 1.0 } else { 0.0 },
+            ],
+            flags: [if material.unlit { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0],
+        };
+        let buffer = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("material"),
+                contents: bytemuck::bytes_of(&uniform),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+        let pick = |index: Option<usize>, fallback: &wgpu::TextureView| -> wgpu::TextureView {
+            match index.and_then(|i| textures.get(i)) {
+                Some(view) => view.clone(),
+                None => fallback.clone(),
+            }
+        };
+        let base = pick(material.main_texture, white_srgb);
+        let normal = pick(material.normal_map, flat_normal);
+        let mask = pick(material.mask_map, white_linear);
+        let emission = pick(material.emission_map, white_srgb);
+        let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("material"),
+            layout: &self.draw_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&base),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&normal),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(&mask),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::TextureView(&emission),
+                },
+            ],
+        });
+        GpuMaterial { group, transparent }
+    }
+
+    fn bone_group(&self, buffer: &wgpu::Buffer) -> wgpu::BindGroup {
+        self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("bones"),
+            layout: &self.bones_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: buffer.as_entire_binding(),
+            }],
+        })
+    }
+}
+
+fn request_adapter(
+    instance: &wgpu::Instance,
+    surface: Option<&wgpu::Surface<'_>>,
+) -> Result<wgpu::Adapter> {
+    pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::LowPower,
+        compatible_surface: surface,
+        force_fallback_adapter: false,
+        ..Default::default()
+    }))
+    .map_err(|e| anyhow::anyhow!("no usable GPU adapter: {e}"))
+}
+
+/// Reusable CPU/GPU runtime state for rendering and hit-testing ScreenSpace uGUI canvases.
+struct GpuUguiRuntime {
+    atlas: GlyphAtlas,
+    atlas_handle: Option<UiTexture>,
+    atlas_version: u64,
+    draw_list: UiDrawList,
+    last_layout: UguiLayout,
+}
+
+impl Default for GpuUguiRuntime {
+    fn default() -> Self {
+        Self {
+            atlas: GlyphAtlas::new(),
+            atlas_handle: None,
+            atlas_version: 0,
+            draw_list: UiDrawList::new(),
+            last_layout: UguiLayout::default(),
+        }
+    }
+}
+
+/// The GPU copy of a scene: shared static geometries, instanced batches, skinned meshes,
+/// deduplicated materials and shadow map.
+pub struct GpuScene {
+    geometries: Vec<GpuGeometry>,
+    static_batches: Vec<GpuStaticBatch>,
+    skinned_meshes: Vec<GpuSkinnedMesh>,
+    materials: Vec<GpuMaterial>,
+    has_ui_layer: bool,
+    ui_scene_groups: Vec<wgpu::BindGroup>,
+    ugui: Option<UguiScene>,
+    ugui_runtime: RefCell<GpuUguiRuntime>,
+    ugui_canvas_count: usize,
+    _textures: Vec<wgpu::TextureView>,
+    _fallbacks: [wgpu::TextureView; 3],
+    shadow_view: wgpu::TextureView,
+    shadow_group: wgpu::BindGroup,
+    light_view: [f32; 16],
+    _shadow_texture: wgpu::Texture,
+}
+
+impl GpuScene {
+    /// Whether this scene contains any 3D world-space UI meshes (`RenderLayer::Ui`).
+    pub fn has_ui_layer(&self) -> bool {
+        self.has_ui_layer
+    }
+
+    /// Whether this scene contains any enabled ScreenSpace uGUI canvases.
+    pub fn has_screen_ugui(&self) -> bool {
+        self.ugui.is_some()
+    }
+
+    /// Total number of uGUI canvases in the uploaded scene (ScreenSpace and WorldSpace).
+    pub fn ugui_canvas_count(&self) -> usize {
+        self.ugui_canvas_count
+    }
+
+    /// The uploaded ScreenSpace [`UguiScene`], if any enabled screen-space canvas is present.
+    pub fn ugui(&self) -> Option<&UguiScene> {
+        self.ugui.as_ref()
+    }
+
+    /// Route a pointer move event at screen pixel `(x, y)` through the most recently laid-out
+    /// ScreenSpace uGUI canvases.
+    pub fn ugui_pointer_move(
+        &self,
+        state: &mut UguiInteractionState,
+        x: f32,
+        y: f32,
+    ) -> (bool, Vec<UguiEvent>) {
+        let Some(ugui) = self.ugui.as_ref() else {
+            return (false, Vec::new());
+        };
+        let rt = self.ugui_runtime.borrow();
+        state.pointer_move(ugui, &rt.last_layout, x, y)
+    }
+
+    /// Route a primary pointer button press at screen pixel `(x, y)` through the most recently
+    /// laid-out ScreenSpace uGUI canvases.
+    pub fn ugui_pointer_down(
+        &self,
+        state: &mut UguiInteractionState,
+        x: f32,
+        y: f32,
+    ) -> (bool, Vec<UguiEvent>) {
+        let Some(ugui) = self.ugui.as_ref() else {
+            return (false, Vec::new());
+        };
+        let rt = self.ugui_runtime.borrow();
+        state.pointer_down(ugui, &rt.last_layout, x, y)
+    }
+
+    /// Route a primary pointer button release at screen pixel `(x, y)` through the most recently
+    /// laid-out ScreenSpace uGUI canvases.
+    pub fn ugui_pointer_up(
+        &self,
+        state: &mut UguiInteractionState,
+        x: f32,
+        y: f32,
+    ) -> (bool, Vec<UguiEvent>) {
+        let Some(ugui) = self.ugui.as_ref() else {
+            return (false, Vec::new());
+        };
+        let rt = self.ugui_runtime.borrow();
+        state.pointer_up(ugui, &rt.last_layout, x, y)
+    }
+
+    /// The bytes the shadow map costs.
+    pub fn shadow_bytes(&self) -> u64 {
+        (SHADOW_SIZE as u64) * (SHADOW_SIZE as u64) * 4
+    }
+
+    /// Number of unique instanced static batches in this GPU scene.
+    pub fn static_batch_count(&self) -> usize {
+        self.static_batches.len()
+    }
+
+    /// Total static mesh instances across all batches.
+    pub fn static_instance_count(&self) -> usize {
+        self.static_batches.iter().map(|b| b.instances.len()).sum()
+    }
+
+    /// The length of the longest animation clip in the scene, or zero when nothing is animated.
+    pub fn animation_length(&self) -> f32 {
+        self.skinned_meshes
+            .iter()
+            .flat_map(|m| m.animations.iter())
+            .map(|a| a.length)
+            .fold(0.0f32, f32::max)
+    }
+}
+
+struct GpuGeometry {
+    vertex: wgpu::Buffer,
+    index: wgpu::Buffer,
+    /// Per submesh: LOD index ranges `[LOD0, optional LOD1, optional LOD2]`.
+    submesh_lods: Vec<Vec<Range<u32>>>,
+    max_lods: usize,
+    local_bounds: BoundingSphere,
+}
+
+struct StaticInstance {
+    model: [f32; 16],
+    world_bounds: BoundingSphere,
+}
+
+struct GpuStaticBatch {
+    geo_idx: usize,
+    layer: RenderLayer,
+    submeshes: Vec<GpuBatchSubmesh>,
+    has_opaque: bool,
+    has_transparent: bool,
+    instances: Vec<StaticInstance>,
+}
+
+struct GpuBatchSubmesh {
+    submesh_index: usize,
+    material: usize,
+    transparent: bool,
+}
+
+struct GpuMaterial {
+    group: wgpu::BindGroup,
+    transparent: bool,
+}
+
+struct GpuSkinnedMesh {
+    vertex: wgpu::Buffer,
+    index: wgpu::Buffer,
+    bone_attrs: (wgpu::Buffer, wgpu::Buffer),
+    layer: RenderLayer,
+    submeshes: Vec<GpuSkinnedSubmesh>,
+    bones: GpuBones,
+    bones_data: Vec<unity_render_core::Bone>,
+    bind_poses: Vec<[f32; 16]>,
+    animations: Vec<unity_render_core::Animation>,
+    model: [f32; 16],
+    world_bounds: BoundingSphere,
+    time: Cell<f32>,
+}
+
+struct GpuSkinnedSubmesh {
+    index_start: u32,
+    index_count: u32,
+    material: usize,
+    transparent: bool,
+}
+
+struct GpuBones {
+    buffer: wgpu::Buffer,
+    group: wgpu::BindGroup,
+}
+
+const IDENTITY: [f32; 16] = [
+    1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+];
+
+/// Build a sub-frustum [`View`] whose NDC `[-1, 1] x [-1, 1]` maps exactly onto screen UV
+/// `[u0, u1] x [v0, v1]` (`v = 0` top, `v = 1` bottom) while keeping depth `z` identical.
+fn crop_view_for_uv_rect(view: &View, u0: f32, v0: f32, u1: f32, v1: f32) -> View {
+    let x0 = u0 * 2.0 - 1.0;
+    let x1 = u1 * 2.0 - 1.0;
+    let y0 = 1.0 - v1 * 2.0;
+    let y1 = 1.0 - v0 * 2.0;
+    let cx = 0.5 * (x0 + x1);
+    let cy = 0.5 * (y0 + y1);
+    let sx = 2.0 / (x1 - x0).max(1e-6);
+    let sy = 2.0 / (y1 - y0).max(1e-6);
+    let crop = Mat4([
+        sx,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        sy,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        -cx * sx,
+        -cy * sy,
+        0.0,
+        1.0,
+    ]);
+    View {
+        eye: view.eye,
+        view_projection: crop.mul(&Mat4(view.view_projection)).0,
+    }
+}
+
+fn light_view_projection(bounds: ([f32; 3], [f32; 3])) -> [f32; 16] {
+    let (min, max) = bounds;
+    let center = [
+        (min[0] + max[0]) * 0.5,
+        (min[1] + max[1]) * 0.5,
+        (min[2] + max[2]) * 0.5,
+    ];
+    let radius = (math::length(math::sub(max, min)) * 0.5).max(0.05) * 1.05;
+    let dir = math::normalize(LIGHT_DIR);
+    let eye = [
+        center[0] - dir[0] * radius * 2.0,
+        center[1] - dir[1] * radius * 2.0,
+        center[2] - dir[2] * radius * 2.0,
+    ];
+    let view = Mat4::look_at(eye, center, [0.0, 1.0, 0.0]);
+    let proj = Mat4::orthographic(-radius, radius, -radius, radius, 0.01, radius * 4.5);
+    proj.mul(&view).0
+}
+
+fn mip_count(width: u32, height: u32) -> u32 {
+    let mut n = 1;
+    let mut size = width.max(height);
+    while size > 1 {
+        size /= 2;
+        n += 1;
+    }
+    n
+}
+
+fn downsample_into(data: &[u8], width: u32, height: u32, out: &mut Vec<u8>) {
+    let (w, h) = (width as usize, height as usize);
+    let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
+    out.clear();
+    out.resize(nw * nh * 4, 0);
+    for y in 0..nh {
+        for x in 0..nw {
+            let (x0, y0) = (x * 2, y * 2);
+            let x1 = (x0 + 1).min(w - 1);
+            let y1 = (y0 + 1).min(h - 1);
+            for c in 0..4 {
+                let p = |px: usize, py: usize| {
+                    data.get((py * w + px) * 4 + c).copied().unwrap_or(0u8) as u32
+                };
+                let sum = p(x0, y0) + p(x1, y0) + p(x0, y1) + p(x1, y1);
+                out[(y * nw + x) * 4 + c] = (sum / 4) as u8;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use unity_render_core::primitives::{self, Primitive};
+
+    fn primitive_grid_scene(count: usize, kind: Primitive) -> RenderScene {
+        let mut scene = RenderScene {
+            name: "grid".into(),
+            materials: vec![Material {
+                color: [0.8, 0.4, 0.2, 1.0],
+                metallic: 0.2,
+                smoothness: 0.7,
+                cutoff: 0.5,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let side = (count as f32).sqrt().ceil() as usize;
+        for i in 0..count {
+            let gx = (i % side) as f32 * 2.0;
+            let gz = (i / side) as f32 * 2.0;
+            let m = Mat4::from_trs([gx, 0.0, gz], [0.0, 0.0, 0.0, 1.0], [1.0, 1.0, 1.0]);
+            scene.meshes.push(primitives::make_mesh(kind, 0, m));
+        }
+        scene
+    }
+
+    #[test]
+    fn instancing_batches_cubes_into_single_draw_call_and_supports_both_shaders() {
+        let Ok(renderer) = Renderer::new() else {
+            return; // skip if no GPU adapter on CI
+        };
+        let scene = primitive_grid_scene(64, Primitive::Cube);
+        let gpu = renderer.upload(&scene).unwrap();
+        assert_eq!(gpu.static_batch_count(), 1);
+        assert_eq!(gpu.static_instance_count(), 64);
+
+        let mut cam = unity_render_core::camera::frame_scene(&scene);
+        cam.distance *= 1.3;
+        renderer.set_shader_mode(ShaderMode::Pbr);
+        let pbr_pixels = renderer.render(&gpu, &cam, 0.0, 160, 90).unwrap();
+        let stats = renderer.last_stats();
+        assert_eq!(stats.total_instances, 64);
+        assert_eq!(stats.drawn_instances, 64);
+        assert_eq!(stats.draw_calls, 1);
+
+        renderer.set_shader_mode(ShaderMode::Lite);
+        let lite_pixels = renderer.render(&gpu, &cam, 0.0, 160, 90).unwrap();
+        assert_eq!(pbr_pixels.len(), lite_pixels.len());
+        // Both shaders must draw non-background pixels and differ visibly in shading.
+        assert_ne!(pbr_pixels, lite_pixels);
+    }
+
+    #[test]
+    fn frustum_culling_and_distance_lod_reduce_work() {
+        let Ok(renderer) = Renderer::new() else {
+            return;
+        };
+        // Place two spheres: one right in front of the camera, one behind, one far away.
+        let mut scene = RenderScene {
+            name: "cull".into(),
+            materials: vec![Material {
+                color: [0.3, 0.7, 0.9, 1.0],
+                smoothness: 0.5,
+                cutoff: 0.5,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let positions = [
+            [0.0, 0.0, 0.0],    // close in view -> LOD0
+            [0.0, 0.0, 20.0],   // behind camera -> frustum culled
+            [0.0, 0.0, -55.0],  // far in view -> coarser LOD (LOD1 or LOD2)
+        ];
+        for p in positions {
+            let m = Mat4::from_trs(p, [0.0, 0.0, 0.0, 1.0], [1.0, 1.0, 1.0]);
+            scene.meshes.push(primitives::make_mesh(Primitive::Sphere, 0, m));
+        }
+        let gpu = renderer.upload(&scene).unwrap();
+        let cam = Camera {
+            target: [0.0, 0.0, 0.0],
+            yaw: 0.0,
+            pitch: 0.0,
+            distance: 5.0,
+            fov: std::f32::consts::FRAC_PI_4,
+            near: 0.1,
+            far: 200.0,
+            move_speed: 1.0,
+        };
+        let _ = renderer.render(&gpu, &cam, 0.0, 128, 128).unwrap();
+        let stats = renderer.last_stats();
+        assert_eq!(stats.total_instances, 3);
+        assert_eq!(stats.frustum_culled, 1);
+        assert_eq!(stats.drawn_instances, 2);
+        assert_eq!(stats.lod_counts[0], 1);
+        assert!(
+            stats.lod_counts[1] + stats.lod_counts[2] == 1,
+            "expected far sphere to pick LOD1 or LOD2, got {:?}",
+            stats.lod_counts
+        );
+    }
+
+    #[test]
+    fn foveated_world_preserves_depth_occlusion_for_full_res_3d_ui_and_2d_overlay() {
+        let Ok(renderer) = Renderer::new() else {
+            return;
+        };
+        use unity_render_core::ui::{make_world_panel, unlit_ui_material};
+
+        // Material 0: bright blue world occluder; Material 1: bright unlit green 3D UI panel.
+        let mut scene = RenderScene {
+            name: "foveated-ui".into(),
+            materials: vec![
+                Material {
+                    color: [0.05, 0.15, 1.0, 1.0],
+                    unlit: true,
+                    ..Default::default()
+                },
+                unlit_ui_material([0.05, 1.0, 0.1, 1.0], None, false),
+            ],
+            ..Default::default()
+        };
+
+        // World cube on the LEFT half at z = -1.0 (closer to camera at z = +4.0).
+        let occluder_xform = Mat4::from_trs([-0.9, 0.0, 1.0], [0.0, 0.0, 0.0, 1.0], [1.6, 2.0, 0.5]);
+        scene
+            .meshes
+            .push(primitives::make_mesh(Primitive::Cube, 0, occluder_xform));
+
+        // 3D World-space UI panel spanning left & right at z = 0.0 (behind the cube!).
+        let panel_xform = Mat4::from_trs([0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0], [1.0, 1.0, 1.0]);
+        scene
+            .meshes
+            .push(make_world_panel(3.6, 1.8, 1, panel_xform, true));
+
+        let gpu = renderer.upload(&scene).unwrap();
+        assert!(gpu.has_ui_layer());
+
+        let cam = Camera {
+            target: [0.0, 0.0, 0.0],
+            yaw: 0.0,
+            pitch: 0.0,
+            distance: 4.5,
+            fov: std::f32::consts::FRAC_PI_4,
+            near: 0.1,
+            far: 50.0,
+            move_speed: 1.0,
+        };
+
+        // 2D HUD overlay: crisp bright red rect at top-left, clipped to [8, 8, 24, 24].
+        let mut ui = UiDrawList::new();
+        ui.push_clip([8, 8, 24, 24]);
+        ui.add_rect(0.0, 0.0, 64.0, 64.0, [1.0, 0.05, 0.05, 1.0]);
+        ui.pop_clip();
+
+        // Enable balanced foveation for World; 3D UI & 2D UI remain full native resolution.
+        renderer.set_foveation(FoveationConfig::balanced());
+        let (w, h) = (160u32, 120u32);
+        let pixels = renderer.render_with_ui(&gpu, &cam, 0.0, &ui, w, h).unwrap();
+        let stats = renderer.last_stats();
+        assert_eq!(stats.ui_3d_instances, 1);
+        assert_eq!(stats.ui_2d_draw_calls, 1);
+
+        let px = |x: u32, y: u32| -> [u8; 4] {
+            let i = ((y * w + x) * 4) as usize;
+            [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+        };
+
+        // 1) Left mid-screen: World cube is in front of 3D UI panel -> must be blue, NOT green!
+        let left_mid = px(52, 60);
+        assert!(
+            left_mid[2] > 180 && left_mid[1] < 140,
+            "expected world cube to occlude 3D UI panel on the left, got {left_mid:?}"
+        );
+
+        // 2) Right mid-screen: 3D UI panel is unoccluded -> must be bright green!
+        let right_mid = px(115, 60);
+        assert!(
+            right_mid[1] > 200 && right_mid[2] < 120,
+            "expected unoccluded 3D UI panel on the right, got {right_mid:?}"
+        );
+
+        // 3) 2D overlay inside clip rect [8..32, 8..32]: must be crisp red.
+        let inside_clip = px(16, 16);
+        assert!(
+            inside_clip[0] > 200 && inside_clip[1] < 100 && inside_clip[2] < 100,
+            "expected 2D UI overlay inside clip rect to be red, got {inside_clip:?}"
+        );
+
+        // 4) Outside clip rect at (4, 4): must NOT be red (background).
+        let outside_clip = px(4, 4);
+        assert!(
+            outside_clip[0] < 100,
+            "expected scissor clip to mask (4, 4), got {outside_clip:?}"
+        );
+
+        // 5) Standalone VR quad-layer 2D UI path (transparent clear + custom UI texture).
+        let tex_handle = renderer.upload_ui_texture(&unity_render_core::Texture {
+            width: 1,
+            height: 1,
+            data: vec![255, 255, 0, 255],
+            name: "yellow".into(),
+            srgb: true,
+        });
+        let mut quad_ui = UiDrawList::new();
+        quad_ui.add_textured_rect(
+            10.0,
+            10.0,
+            20.0,
+            20.0,
+            [0.0, 0.0],
+            [1.0, 1.0],
+            tex_handle,
+            [1.0, 1.0, 1.0, 1.0],
+        );
+        let quad_pixels = renderer.render_ui_2d(None, &quad_ui, 64, 64).unwrap();
+        let qpx = |x: u32, y: u32| -> [u8; 4] {
+            let i = ((y * 64 + x) * 4) as usize;
+            [
+                quad_pixels[i],
+                quad_pixels[i + 1],
+                quad_pixels[i + 2],
+                quad_pixels[i + 3],
+            ]
+        };
+        assert_eq!(qpx(2, 2)[3], 0, "outside quad UI must remain transparent");
+        let inside_quad = qpx(20, 20);
+        assert!(
+            inside_quad[0] > 200 && inside_quad[1] > 200 && inside_quad[2] < 30 && inside_quad[3] == 255,
+            "expected yellow opaque custom UI texture pixel, got {inside_quad:?}"
+        );
+    }
+
+    #[test]
+    fn screen_space_ugui_renders_crisp_with_foveation_text_clip_and_interaction() {
+        let Ok(renderer) = Renderer::new() else {
+            return;
+        };
+        use unity_render_core::ugui::{
+            CanvasRenderMode, RectTransformData, UguiCanvas, UguiGraphic, UguiImage, UguiMask,
+            UguiNode, UguiSelectable, UguiSelectableKind, UguiText, UguiTextAlignment,
+        };
+
+        let mut scene = RenderScene {
+            name: "screen-ugui".into(),
+            materials: vec![Material {
+                color: [0.25, 0.25, 0.3, 1.0],
+                unlit: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        scene.meshes.push(primitives::make_mesh(
+            Primitive::Cube,
+            0,
+            Mat4::from_trs([0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0], [1.0, 1.0, 1.0]),
+        ));
+
+        let top_left_rect = |x: f32, y: f32, w: f32, h: f32| RectTransformData {
+            anchor_min: [0.0, 1.0],
+            anchor_max: [0.0, 1.0],
+            anchored_position: [x, -y],
+            size_delta: [w, h],
+            pivot: [0.0, 1.0],
+            ..Default::default()
+        };
+
+        let mut ugui = UguiScene::default();
+        // Node 0: dark background panel [10..170, 10..140]
+        ugui.nodes.push(UguiNode {
+            id: 1,
+            name: "BgPanel".into(),
+            rect: top_left_rect(10.0, 10.0, 160.0, 130.0),
+            graphic: Some(UguiGraphic::Image(UguiImage {
+                color: [0.08, 0.08, 0.1, 1.0],
+                raycast_target: false,
+                ..Default::default()
+            })),
+            ..Default::default()
+        });
+        // Node 1: RectMask2D container [20..60, 20..60]
+        ugui.nodes.push(UguiNode {
+            id: 2,
+            name: "ClipMask".into(),
+            rect: top_left_rect(20.0, 20.0, 40.0, 40.0),
+            children: vec![2],
+            mask: Some(UguiMask::RectMask2D { padding: [0.0; 4] }),
+            ..Default::default()
+        });
+        // Node 2: oversized yellow child image [10..90, 10..90] (clipped to [20..60, 20..60])
+        ugui.nodes.push(UguiNode {
+            id: 3,
+            name: "ClippedChild".into(),
+            rect: top_left_rect(-10.0, -10.0, 80.0, 80.0),
+            graphic: Some(UguiGraphic::Image(UguiImage {
+                color: [1.0, 0.95, 0.05, 1.0],
+                raycast_target: false,
+                ..Default::default()
+            })),
+            ..Default::default()
+        });
+        // Node 3: bright white text label "HI" at [20..160, 76..132]
+        ugui.nodes.push(UguiNode {
+            id: 4,
+            name: "Label".into(),
+            rect: top_left_rect(20.0, 76.0, 140.0, 56.0),
+            graphic: Some(UguiGraphic::Text(UguiText {
+                text: "HI".into(),
+                color: [1.0, 1.0, 1.0, 1.0],
+                font_size: 28.0,
+                alignment: UguiTextAlignment::UpperLeft,
+                raycast_target: false,
+                ..Default::default()
+            })),
+            ..Default::default()
+        });
+        // Node 4: interactive button [100..160, 20..60] (normal=blue, hover=green, pressed=red)
+        ugui.nodes.push(UguiNode {
+            id: 5,
+            name: "ActionButton".into(),
+            rect: top_left_rect(100.0, 20.0, 60.0, 40.0),
+            graphic: Some(UguiGraphic::Image(UguiImage {
+                color: [1.0, 1.0, 1.0, 1.0],
+                raycast_target: true,
+                ..Default::default()
+            })),
+            selectable: Some(UguiSelectable {
+                kind: UguiSelectableKind::Button,
+                interactable: true,
+                normal_color: [0.05, 0.15, 1.0, 1.0],
+                highlighted_color: [0.05, 1.0, 0.1, 1.0],
+                pressed_color: [1.0, 0.05, 0.05, 1.0],
+                selected_color: [0.05, 0.15, 1.0, 1.0],
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        ugui.canvases.push(UguiCanvas {
+            name: "OverlayCanvas".into(),
+            enabled: true,
+            render_mode: CanvasRenderMode::ScreenSpaceOverlay,
+            root_nodes: vec![0, 1, 3, 4],
+            ..Default::default()
+        });
+        scene.ugui = ugui;
+
+        let gpu = renderer.upload(&scene).unwrap();
+        assert!(gpu.has_screen_ugui());
+        assert_eq!(gpu.ugui_canvas_count(), 1);
+        assert!(gpu.ugui().is_some());
+
+        let cam = Camera {
+            target: [0.0, 0.0, 0.0],
+            yaw: 0.0,
+            pitch: 0.0,
+            distance: 4.5,
+            fov: std::f32::consts::FRAC_PI_4,
+            near: 0.1,
+            far: 50.0,
+            move_speed: 1.0,
+        };
+
+        // Enable balanced foveation for the 3D world; ScreenSpace uGUI must stay crisp native res.
+        renderer.set_foveation(FoveationConfig::balanced());
+        let (w, h) = (200u32, 160u32);
+        let px = |buf: &[u8], x: u32, y: u32| -> [u8; 4] {
+            let i = ((y * w + x) * 4) as usize;
+            [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+        };
+
+        let mut state = UguiInteractionState::new();
+
+        // 1) Default state: button is blue, RectMask2D clips child, Text draws bright glyphs.
+        let frame_default = renderer.render_with_ugui(&gpu, &cam, 0.0, &state, w, h).unwrap();
+        let btn_default = px(&frame_default, 130, 40);
+        assert!(
+            btn_default[2] > 200 && btn_default[0] < 100 && btn_default[1] < 140,
+            "expected button to be blue in normal state, got {btn_default:?}"
+        );
+
+        // RectMask2D: inside [20..60, 20..60] is yellow; outside at (75, 40) is clipped to dark bg.
+        let inside_mask = px(&frame_default, 40, 40);
+        assert!(
+            inside_mask[0] > 200 && inside_mask[1] > 200 && inside_mask[2] < 100,
+            "expected yellow clipped child inside RectMask2D, got {inside_mask:?}"
+        );
+        let outside_mask = px(&frame_default, 75, 40);
+        assert!(
+            outside_mask[0] < 110 && outside_mask[1] < 110,
+            "expected RectMask2D to clip child at (75, 40), got {outside_mask:?}"
+        );
+
+        // Text "HI": scan text rect [20..120, 76..130] for bright white glyph pixels.
+        let mut bright_glyph_pixels = 0u32;
+        for y in 76..130 {
+            for x in 20..120 {
+                let c = px(&frame_default, x, y);
+                if c[0] > 180 && c[1] > 180 && c[2] > 180 {
+                    bright_glyph_pixels += 1;
+                }
+            }
+        }
+        assert!(
+            bright_glyph_pixels >= 16,
+            "expected bright rendered glyphs for 'HI' from GlyphAtlas, found {bright_glyph_pixels} pixels"
+        );
+
+        // 2) Hover over button -> green.
+        let (consumed, evs) = gpu.ugui_pointer_move(&mut state, 130.0, 40.0);
+        assert!(consumed);
+        assert!(evs.is_empty());
+        let frame_hover = renderer.render_with_ugui(&gpu, &cam, 0.0, &state, w, h).unwrap();
+        let btn_hover = px(&frame_hover, 130, 40);
+        assert!(
+            btn_hover[1] > 200 && btn_hover[0] < 100 && btn_hover[2] < 120,
+            "expected button to be green when hovered, got {btn_hover:?}"
+        );
+
+        // 3) Press button -> red.
+        let (consumed, evs) = gpu.ugui_pointer_down(&mut state, 130.0, 40.0);
+        assert!(consumed);
+        assert!(evs.is_empty());
+        let frame_press = renderer.render_with_ugui(&gpu, &cam, 0.0, &state, w, h).unwrap();
+        let btn_press = px(&frame_press, 130, 40);
+        assert!(
+            btn_press[0] > 200 && btn_press[1] < 100 && btn_press[2] < 100,
+            "expected button to be red when pressed, got {btn_press:?}"
+        );
+
+        // 4) Release button -> emits UguiEvent::Clicked.
+        let (consumed, evs) = gpu.ugui_pointer_up(&mut state, 130.0, 40.0);
+        assert!(consumed);
+        assert_eq!(
+            evs,
+            vec![UguiEvent::Clicked {
+                node_index: 4,
+                node_id: 5,
+                name: "ActionButton".into(),
+            }]
+        );
+
+        // 5) Standalone VR XrCompositionLayerQuad path via render_ugui_2d.
+        let quad = renderer.render_ugui_2d(&gpu, &state, w, h).unwrap();
+        assert_eq!(
+            px(&quad, 2, 2)[3],
+            0,
+            "expected transparent background outside uGUI panel in render_ugui_2d"
+        );
+        assert_eq!(
+            px(&quad, 130, 40)[3],
+            255,
+            "expected opaque uGUI panel pixel in render_ugui_2d"
+        );
+
+        // 6) In-place update_ui_texture_bytes does not grow ui_textures vector.
+        let base_count = renderer.ui_textures.borrow().len();
+        let handle = renderer.upload_ui_texture_bytes(2, 2, false, &[255u8; 16]);
+        assert_eq!(renderer.ui_textures.borrow().len(), base_count + 1);
+        assert!(renderer.update_ui_texture_bytes(handle, 2, 2, false, &[128u8; 16]));
+        assert_eq!(renderer.ui_textures.borrow().len(), base_count + 1);
+        assert!(renderer.update_ui_texture_bytes(handle, 4, 4, true, &[64u8; 64]));
+        assert_eq!(renderer.ui_textures.borrow().len(), base_count + 1);
+        assert!(!renderer.update_ui_texture_bytes(UiTexture::White, 1, 1, false, &[0; 4]));
+    }
+
+    #[test]
+    fn world_space_ugui_bakes_into_ui_layer_with_depth_occlusion() {
+        let Ok(renderer) = Renderer::new() else {
+            return;
+        };
+        use unity_render_core::ugui::{
+            CanvasRenderMode, RectTransformData, UguiCanvas, UguiGraphic, UguiImage, UguiNode,
+            UguiText, UguiTextAlignment,
+        };
+
+        // Material 0: bright unlit red world occluder cube.
+        let mut scene = RenderScene {
+            name: "world-ugui".into(),
+            materials: vec![Material {
+                color: [1.0, 0.05, 0.05, 1.0],
+                unlit: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        // Smaller red cube in front of the center of the canvas (z = +0.5).
+        scene.meshes.push(primitives::make_mesh(
+            Primitive::Cube,
+            0,
+            Mat4::from_trs([0.0, 0.0, 0.5], [0.0, 0.0, 0.0, 1.0], [0.8, 0.8, 0.4]),
+        ));
+
+        // WorldSpace canvas at z = 0 spanning [-2.0..2.0] x [-1.0..1.0] in world space.
+        let mut ugui = UguiScene::default();
+        // Node 0: full-canvas bright green Image.
+        ugui.nodes.push(UguiNode {
+            id: 1,
+            name: "Panel".into(),
+            rect: RectTransformData {
+                anchor_min: [0.0, 0.0],
+                anchor_max: [1.0, 1.0],
+                anchored_position: [0.0, 0.0],
+                size_delta: [0.0, 0.0],
+                pivot: [0.5, 0.5],
+                ..Default::default()
+            },
+            graphic: Some(UguiGraphic::Image(UguiImage {
+                color: [0.05, 1.0, 0.1, 1.0],
+                ..Default::default()
+            })),
+            ..Default::default()
+        });
+        // Node 1: white Text on the right half of the canvas.
+        ugui.nodes.push(UguiNode {
+            id: 2,
+            name: "Title".into(),
+            rect: RectTransformData {
+                anchor_min: [0.55, 0.2],
+                anchor_max: [0.95, 0.8],
+                anchored_position: [0.0, 0.0],
+                size_delta: [0.0, 0.0],
+                pivot: [0.5, 0.5],
+                ..Default::default()
+            },
+            graphic: Some(UguiGraphic::Text(UguiText {
+                text: "UI".into(),
+                color: [1.0, 1.0, 1.0, 1.0],
+                font_size: 40.0,
+                alignment: UguiTextAlignment::MiddleCenter,
+                ..Default::default()
+            })),
+            ..Default::default()
+        });
+        ugui.canvases.push(UguiCanvas {
+            name: "WorldCanvas".into(),
+            enabled: true,
+            render_mode: CanvasRenderMode::WorldSpace,
+            world_transform: Mat4::from_trs(
+                [0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+                [0.01, 0.01, 0.01],
+            ),
+            world_size: [400.0, 200.0],
+            root_nodes: vec![0, 1],
+            ..Default::default()
+        });
+        scene.ugui = ugui;
+
+        UguiScene::bake_world_canvases(&mut scene);
+
+        let gpu = renderer.upload(&scene).unwrap();
+        assert!(gpu.has_ui_layer());
+        assert!(!gpu.has_screen_ugui());
+        assert_eq!(gpu.ugui_canvas_count(), 1);
+
+        let cam = Camera {
+            target: [0.0, 0.0, 0.0],
+            yaw: 0.0,
+            pitch: 0.0,
+            distance: 4.5,
+            fov: std::f32::consts::FRAC_PI_4,
+            near: 0.1,
+            far: 50.0,
+            move_speed: 1.0,
+        };
+
+        renderer.set_foveation(FoveationConfig::balanced());
+        let (w, h) = (160u32, 120u32);
+        let pixels = renderer.render(&gpu, &cam, 0.0, w, h).unwrap();
+        let px = |x: u32, y: u32| -> [u8; 4] {
+            let i = ((y * w + x) * 4) as usize;
+            [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+        };
+
+        // Center pixel must be occluded by the red World cube in front of the WorldSpace canvas.
+        let center = px(w / 2, h / 2);
+        assert!(
+            center[0] > 200 && center[1] < 100 && center[2] < 100,
+            "expected red World cube to occlude WorldSpace uGUI at center, got {center:?}"
+        );
+
+        // Unoccluded left side of the WorldSpace canvas must be crisp green.
+        let left_side = px(w / 4, h / 2);
+        assert!(
+            left_side[1] > 200 && left_side[0] < 100 && left_side[2] < 120,
+            "expected unoccluded green WorldSpace uGUI panel on the left, got {left_side:?}"
+        );
+    }
+
+    #[test]
+    fn custom_ui_takes_priority_over_ugui_in_draw_order_vr_quad_and_hit_test() {
+        let Ok(renderer) = Renderer::new() else {
+            return;
+        };
+        use unity_render_core::ugui::{
+            CanvasRenderMode, RectTransformData, UguiCanvas, UguiGraphic, UguiImage, UguiNode,
+            UguiScene, UguiSelectable, UguiSelectableKind,
+        };
+
+        let mut scene = RenderScene::default();
+        let mut ugui = UguiScene::default();
+        // Green uGUI button covering [20..140, 20..100] in 160x120.
+        ugui.nodes.push(UguiNode {
+            id: 100,
+            name: "UguiButton".into(),
+            active: true,
+            rect: RectTransformData {
+                anchor_min: [0.0, 1.0],
+                anchor_max: [0.0, 1.0],
+                anchored_position: [80.0, -60.0],
+                size_delta: [120.0, 80.0],
+                pivot: [0.5, 0.5],
+                ..Default::default()
+            },
+            graphic: Some(UguiGraphic::Image(UguiImage {
+                color: [0.1, 0.9, 0.2, 1.0],
+                raycast_target: true,
+                ..Default::default()
+            })),
+            selectable: Some(UguiSelectable {
+                kind: UguiSelectableKind::Button,
+                interactable: true,
+                normal_color: [1.0, 1.0, 1.0, 1.0],
+                highlighted_color: [0.2, 0.5, 1.0, 1.0],
+                pressed_color: [1.0, 0.2, 0.2, 1.0],
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        ugui.canvases.push(UguiCanvas {
+            name: "HudCanvas".into(),
+            enabled: true,
+            render_mode: CanvasRenderMode::ScreenSpaceOverlay,
+            root_nodes: vec![0],
+            ..Default::default()
+        });
+        scene.ugui = ugui;
+
+        let gpu = renderer.upload(&scene).unwrap();
+        let cam = Camera::default();
+        let (w, h) = (160u32, 120u32);
+
+        // Custom 2D UI panel covering the right half of the uGUI button: [80..150, 20..100] (magenta).
+        let mut custom_ui = UiDrawList::new();
+        custom_ui.add_rect(80.0, 20.0, 70.0, 80.0, [0.95, 0.1, 0.95, 1.0]);
+
+        let mut ugui_state = UguiInteractionState::new();
+        let pixels = renderer
+            .render_with_ugui_and_ui(&gpu, &cam, 0.0, &ugui_state, &custom_ui, w, h)
+            .unwrap();
+        let px = |buf: &[u8], x: u32, y: u32| -> [u8; 4] {
+            let i = ((y * w + x) * 4) as usize;
+            [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+        };
+
+        // Exposed left half of the uGUI button is green.
+        let ugui_only = px(&pixels, 45, 60);
+        assert!(
+            ugui_only[1] > 200 && ugui_only[0] < 100,
+            "expected green uGUI on exposed region, got {ugui_only:?}"
+        );
+
+        // Overlapping region is magenta (custom UI renders on top of uGUI).
+        let overlap = px(&pixels, 110, 60);
+        assert!(
+            overlap[0] > 200 && overlap[2] > 200 && overlap[1] < 100,
+            "expected magenta custom UI on top of uGUI, got {overlap:?}"
+        );
+
+        // VR transparent combined quad layer: outside is transparent, uGUI is green, custom UI is magenta on top.
+        let quad = renderer
+            .render_ui_combined_2d(&gpu, &ugui_state, &custom_ui, w, h)
+            .unwrap();
+        assert_eq!(px(&quad, 5, 5)[3], 0, "outside must remain transparent");
+        let q_ugui = px(&quad, 45, 60);
+        assert!(q_ugui[1] > 200 && q_ugui[3] > 240, "got {q_ugui:?}");
+        let q_custom = px(&quad, 110, 60);
+        assert!(
+            q_custom[0] > 200 && q_custom[2] > 200 && q_custom[1] < 100 && q_custom[3] > 240,
+            "expected custom UI on top in combined VR quad, got {q_custom:?}"
+        );
+
+        // Priority input routing: pointer on exposed uGUI hovers it, moving onto custom UI clears uGUI hover.
+        assert!(!custom_ui.hit_test(45.0, 60.0));
+        let (consumed, _) = gpu.ugui_pointer_move(&mut ugui_state, 45.0, 60.0);
+        assert!(consumed);
+        assert_eq!(ugui_state.hovered_node(), Some(0));
+
+        assert!(custom_ui.hit_test(110.0, 60.0));
+        ugui_state.clear_hover();
+        assert_eq!(ugui_state.hovered_node(), None);
     }
 }

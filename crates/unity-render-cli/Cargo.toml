@@ -10,11 +10,30 @@ publish.workspace = true
 name = "unity-render"
 path = "src/main.rs"
 
+[lib]
+# The window loop as a library, so another program can embed it (with `Options::controls` off).
+name = "unity_render_cli"
+path = "src/lib.rs"
+
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
 env_logger.workspace = true
 pollster.workspace = true
-unity-render-core = { path = "../unity-render-core" }
-unity-render-gpu = { path = "../unity-render-gpu" }
-winit.workspace = true
+unity-render-core = { path = "../unity-render-core", default-features = false, features = ["bundle", "fs"] }
+unity-render-gpu = { path = "../unity-render-gpu", features = ["png", "gif"] }
+winit = { workspace = true, optional = true }
+
+[features]
+# What a full desktop build wants: the interactive window plus decoded textures and animation.
+default = ["window", "textures", "animation"]
+
+# The winit window and its frame loop. Without it the binary only renders stills (`--png`), which
+# is what a headless machine or a CI runner needs.
+window = ["dep:winit"]
+
+# Forwarded to unity-render-core: decode the materials' textures to RGBA8.
+textures = ["unity-render-core/textures"]
+
+# Forwarded to unity-render-core: evaluate animation clips.
+animation = ["unity-render-core/animation"]

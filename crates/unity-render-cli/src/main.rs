@@ -1,49 +1,276 @@
 //! The `unity-render` binary: load any Unity input into a render scene and draw it.
 //!
-//! With a window it opens a play-mode-like view of the input and animates it. With `--png` it draws
-//! one frame offscreen to a PNG, which is the headless path that also runs on a machine with no GPU.
+//! With a window it opens a play-mode-like view of the input and animates it, in a window, a
+//! borderless fullscreen or an exclusive fullscreen. With `--png` or `--gif` it renders offscreen
+//! (single still, numbered PNG frame sequence, or animated GIF), which also runs headless.
+//!
+//! The window is behind the `window` feature, the texture decoders behind `textures` and the
+//! animation behind `animation` (all on by default). A build with `--no-default-features` still
+//! loads and renders stills/GIFs: `cargo build --no-default-features` keeps winit out of the binary.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
+use anyhow::bail;
 use clap::Parser;
-use unity_render_core::load;
+use unity_render_core::{camera, load, CameraPreset, LodSettings};
+use unity_render_gpu::{FoveationConfig, Renderer, ShaderMode};
 
-/// Load a Unity input and render it, in a window or to a PNG.
+/// Load a Unity input and render it, in a window, to PNG(s) or to an animated GIF.
 #[derive(Parser)]
 #[command(name = "unity-render", about = "Render any Unity input like Unity's play mode")]
 struct Cli {
-    /// The input to render: a .vrca, .bundle, .assets, .unitypackage, .unity scene or a project directory.
-    input: PathBuf,
+    /// What to render: one or more .vrca, .bundle, .assets, .unitypackage, .unity scenes or project
+    /// directories. Everything after the first is placed beside the rest, so a world and several
+    /// avatars can be shown in one view.
+    #[arg(required = true, num_args = 1..)]
+    inputs: Vec<PathBuf>,
 
-    /// Write one frame to this PNG instead of opening a window.
+    /// Write a still PNG (or a numbered PNG sequence when `--frames > 1`) instead of opening a
+    /// window. Use `{}` in the path to control where the frame number is placed (e.g. `frame_{}.png`);
+    /// otherwise `_0000`, `_0001`, ... is inserted before the extension.
     #[arg(long)]
     png: Option<PathBuf>,
 
-    /// The frame time, in seconds, to render with --png.
+    /// Write a looping animated GIF instead of opening a window (defaults to 24 frames at 15 fps).
+    #[arg(long)]
+    gif: Option<PathBuf>,
+
+    /// Number of frames to render for `--png` (default 1) or `--gif` (default 24).
+    #[arg(long)]
+    frames: Option<u32>,
+
+    /// Frame rate for multi-frame `--png` sequences and `--gif` exports.
+    #[arg(long, default_value_t = 15.0)]
+    fps: f32,
+
+    /// Orbit the camera a full 360 degrees across multi-frame `--png` / `--gif` output.
+    #[arg(long)]
+    turntable: bool,
+
+    /// The starting frame time, in seconds, for `--png` / `--gif`.
     #[arg(long, default_value_t = 0.0)]
     time: f32,
 
-    /// The offscreen frame size, as WIDTHxHEIGHT, with --png.
+    /// The frame size, as WIDTHxHEIGHT: the offscreen size with `--png`/`--gif`, the starting
+    /// window size otherwise.
     #[arg(long, default_value = "1280x720")]
     size: String,
+
+    /// Fragment shader quality: `pbr` (metallic-roughness GGX + normal/mask/emission) or `lite`
+    /// (lightweight Lambert + Blinn-Phong). Toggle at runtime in the window with `P`.
+    #[arg(long, default_value = "pbr")]
+    shader: String,
+
+    /// Initial camera viewpoint preset: `front`, `back`, `left`, `right`, `top`, `bottom` or `iso`.
+    #[arg(long)]
+    view: Option<String>,
+
+    /// Initial WASD camera fly speed multiplier (adjust in the window with `[` and `]`).
+    #[arg(long, default_value_t = 1.0)]
+    move_speed: f32,
+
+    /// Disable frustum culling (draw all instances regardless of view bounds).
+    #[arg(long)]
+    no_culling: bool,
+
+    /// Disable distance-based LOD switching and sub-pixel culling (always draw LOD 0).
+    #[arg(long)]
+    no_lod: bool,
+
+    /// Foveated rendering mode for `RenderLayer::World` (`off`, `balanced`, `aggressive`, or a
+    /// peripheral scale float in `0.2..=1.0`). 3D and 2D UI are always excluded and drawn at
+    /// native resolution. Toggle at runtime in the window with `F`.
+    #[arg(long, default_value = "off")]
+    foveation: String,
+
+    /// Disable screen-space Unity uGUI canvas overlays (3D world-space canvases remain part of
+    /// the scene). Toggle at runtime in the window with `U`.
+    #[arg(long)]
+    no_ugui: bool,
+
+    /// Print scene batching, instancing, culling and LOD statistics to stderr.
+    #[arg(long)]
+    stats: bool,
+
+    /// The screen mode the window opens in: `windowed`, `borderless` or `exclusive`.
+    /// Switch at runtime with F11, F10 and Alt+Enter.
+    #[arg(long, default_value = "windowed")]
+    fullscreen: String,
+
+    /// The animation speed multiplier (for the window and multi-frame exports).
+    #[arg(long, default_value_t = 1.0)]
+    speed: f32,
+
+    /// Do not bind any key or mouse button: the window only shows the scene. For embedding the
+    /// window in a program that does its own input, and for a kiosk-style display.
+    #[arg(long)]
+    no_controls: bool,
 }
 
 fn main() -> anyhow::Result<()> {
     env_logger::init();
     let cli = Cli::parse();
 
-    let scene = load::load_any(&cli.input)?;
+    let shader = ShaderMode::from_name(&cli.shader)
+        .ok_or_else(|| anyhow::anyhow!("unknown --shader {:?}: use pbr or lite", cli.shader))?;
+    let foveation = FoveationConfig::from_name(&cli.foveation).ok_or_else(|| {
+        anyhow::anyhow!(
+            "unknown --foveation {:?}: use off, balanced, aggressive or a scale in 0.2..=1.0",
+            cli.foveation
+        )
+    })?;
+    let mut lod = LodSettings::default();
+    if cli.no_culling {
+        lod.frustum_culling = false;
+    }
+    if cli.no_lod {
+        lod.lod_enabled = false;
+    }
 
-    if let Some(path) = cli.png {
+    let mut scene = load::load_any(&cli.inputs[0])?;
+    for path in &cli.inputs[1..] {
+        let other = load::load_any(path)?;
+        scene.append_beside(other);
+    }
+    // Frame the camera before the upload: the bounds are read from the CPU scene, which is dropped
+    // once the GPU copy exists.
+    let mut camera = camera::frame_scene(&scene);
+    camera.move_speed = cli.move_speed.clamp(0.05, 20.0);
+    if let Some(ref view_name) = cli.view {
+        let preset = CameraPreset::from_name(view_name).ok_or_else(|| {
+            anyhow::anyhow!(
+                "unknown --view {view_name:?}: use front, back, left, right, top, bottom or iso"
+            )
+        })?;
+        camera.apply_preset(preset);
+    }
+
+    if cli.png.is_some() || cli.gif.is_some() {
         let (width, height) = parse_size(&cli.size)?;
-        let renderer = unity_render_gpu::Renderer::new()?;
-        renderer.render_to_png(&scene, cli.time, width, height, &path)?;
+        let renderer = Renderer::new()?;
+        renderer.set_shader_mode(shader);
+        renderer.set_lod_settings(lod);
+        renderer.set_foveation(foveation);
+        renderer.set_ugui_enabled(!cli.no_ugui);
+        let gpu = renderer.upload(&scene)?;
+
+        if let Some(ref path) = cli.png {
+            let count = cli.frames.unwrap_or(1).max(1);
+            if count == 1 && !cli.turntable {
+                renderer.render_to_png(&gpu, &camera, cli.time, width, height, path)?;
+            } else {
+                let schedule =
+                    build_frame_schedule(camera, cli.time, count, cli.fps, cli.speed, cli.turntable);
+                renderer.render_frames(&gpu, &schedule, width, height, |idx, pixels| {
+                    let frame_path = sequence_path(path, idx);
+                    Renderer::write_png(&frame_path, width, height, &pixels)
+                })?;
+            }
+        }
+
+        if let Some(ref path) = cli.gif {
+            let count = cli.frames.unwrap_or(24).max(1);
+            let schedule =
+                build_frame_schedule(camera, cli.time, count, cli.fps, cli.speed, cli.turntable);
+            renderer.render_to_gif(&gpu, &schedule, width, height, cli.fps, path)?;
+        }
+
+        if cli.stats {
+            let st = renderer.last_stats();
+            eprintln!(
+                "unity-render: shader={} static_batches={} static_instances={} drawn={}/{} frustum_culled={} distance_culled={} draw_calls={} tris={} lod={:?} ugui_canvases={}",
+                shader.as_str(),
+                gpu.static_batch_count(),
+                gpu.static_instance_count(),
+                st.drawn_instances,
+                st.total_instances,
+                st.frustum_culled,
+                st.distance_culled,
+                st.draw_calls,
+                st.triangles,
+                st.lod_counts,
+                gpu.ugui_canvas_count(),
+            );
+        }
         return Ok(());
     }
 
     // Window path: open a winit window and run the renderer's frame loop.
-    run_window(&scene)?;
-    Ok(())
+    #[cfg(feature = "window")]
+    {
+        let mode = match cli.fullscreen.as_str() {
+            "windowed" => unity_render_cli::ScreenMode::Windowed,
+            "borderless" => unity_render_cli::ScreenMode::Borderless,
+            "exclusive" => unity_render_cli::ScreenMode::Exclusive,
+            other => bail!(
+                "unknown --fullscreen {other:?}: use windowed, borderless or exclusive"
+            ),
+        };
+        let options = unity_render_cli::Options {
+            mode,
+            size: parse_size(&cli.size).unwrap_or((1280, 720)),
+            speed: cli.speed,
+            controls: !cli.no_controls,
+            shader,
+            lod,
+            foveation,
+            ugui: !cli.no_ugui,
+        };
+        unity_render_cli::run(&scene, camera, options)?;
+        Ok(())
+    }
+    #[cfg(not(feature = "window"))]
+    {
+        let _ = (
+            &scene,
+            &camera,
+            cli.speed,
+            &cli.fullscreen,
+            cli.no_controls,
+            shader,
+            lod,
+            foveation,
+            cli.no_ugui,
+        );
+        bail!("this build has no window support (enable the `window` feature, or pass --png / --gif)")
+    }
+}
+
+fn build_frame_schedule(
+    base: camera::Camera,
+    start_time: f32,
+    count: u32,
+    fps: f32,
+    speed: f32,
+    turntable: bool,
+) -> Vec<(camera::Camera, f32)> {
+    let dt = speed / fps.max(1e-3);
+    let mut out = Vec::with_capacity(count as usize);
+    for i in 0..count {
+        let mut cam = base;
+        if turntable && count > 1 {
+            cam.yaw += std::f32::consts::TAU * (i as f32 / count as f32);
+        }
+        out.push((cam, start_time + i as f32 * dt));
+    }
+    out
+}
+
+fn sequence_path(template: &Path, index: usize) -> PathBuf {
+    let s = template.to_string_lossy();
+    if s.contains("{}") {
+        return PathBuf::from(s.replacen("{}", &format!("{index:04}"), 1));
+    }
+    let stem = template
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("frame");
+    let ext = template.extension().and_then(|s| s.to_str()).unwrap_or("png");
+    let file_name = format!("{stem}_{index:04}.{ext}");
+    match template.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(file_name),
+        _ => PathBuf::from(file_name),
+    }
 }
 
 fn parse_size(size: &str) -> anyhow::Result<(u32, u32)> {
@@ -59,7 +286,29 @@ fn parse_size(size: &str) -> anyhow::Result<(u32, u32)> {
     Ok((width, height))
 }
 
-fn run_window(scene: &unity_render_core::model::RenderScene) -> anyhow::Result<()> {
-    let _ = scene;
-    todo!("open a winit window and run the renderer's frame loop")
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sequence_path_formats_both_placeholder_and_default_patterns() {
+        assert_eq!(
+            sequence_path(Path::new("/tmp/shot.png"), 7),
+            PathBuf::from("/tmp/shot_0007.png")
+        );
+        assert_eq!(
+            sequence_path(Path::new("/tmp/frame_{}.png"), 12),
+            PathBuf::from("/tmp/frame_0012.png")
+        );
+    }
+
+    #[test]
+    fn frame_schedule_steps_time_and_turntable_yaw() {
+        let base = camera::Camera::default();
+        let frames = build_frame_schedule(base, 1.0, 4, 10.0, 1.0, true);
+        assert_eq!(frames.len(), 4);
+        assert!((frames[0].1 - 1.0).abs() < 1e-6);
+        assert!((frames[2].1 - 1.2).abs() < 1e-6);
+        assert!((frames[2].0.yaw - (base.yaw + std::f32::consts::PI)).abs() < 1e-5);
+    }
 }

@@ -1,15 +1,28 @@
 [package]
 name = "unity-render-gpu"
-description = "The wgpu renderer of unity-render: a GPU pipeline that draws a unity-render-core render scene with textures, bone skinning, animation and lighting, to a window surface or an offscreen PNG"
+description = "The wgpu renderer of unity-render: a GPU pipeline that draws a unity-render-core render scene with textures, bone skinning, animation and lighting, to a window surface or an offscreen image"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+# PNG and GIF output from `Renderer::render_to_png` / `render_to_gif`. The CLI turns them on;
+# anything that only draws to a window (or to its own image buffer) does not need the encoders.
+default = []
+png = ["dep:png"]
+gif = ["dep:gif"]
+
 [dependencies]
 anyhow.workspace = true
 bytemuck.workspace = true
-png.workspace = true
 pollster.workspace = true
-unity-render-core = { path = "../unity-render-core" }
+# The renderer only consumes a RenderScene: it needs the model, never the loaders, so it pulls in
+# no Unity parsing code and none of the texture decoders.
+unity-render-core = { path = "../unity-render-core", default-features = false }
+png = { workspace = true, optional = true }
+gif = { workspace = true, optional = true }
 wgpu.workspace = true
+
+[dev-dependencies]
+unity-render-core = { path = "../unity-render-core" }

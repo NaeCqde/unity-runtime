@@ -14,6 +14,8 @@ pub struct RenderScene {
     pub materials: Vec<Material>,
     /// The scene's textures, indexed by the [`Material`] texture slots.
     pub textures: Vec<Texture>,
+    /// Unity uGUI canvases, node hierarchy and embedded fonts.
+    pub ugui: crate::ugui::UguiScene,
     /// A human-readable name for the scene, taken from the input file or archive.
     pub name: String,
 }
@@ -30,10 +32,11 @@ impl RenderScene {
         let mut any = false;
         for mesh in &self.meshes {
             let mut v = [0.0f32; 3];
-            for chunk in mesh.vertex_data.chunks_exact(11) {
-                v[0] = chunk[0];
-                v[1] = chunk[1];
-                v[2] = chunk[2];
+            for chunk in mesh.vertex_data.as_chunks::<11>().0 {
+                let p = mesh.transform.transform_point([chunk[0], chunk[1], chunk[2]]);
+                v[0] = p[0];
+                v[1] = p[1];
+                v[2] = p[2];
                 for k in 0..3 {
                     min[k] = min[k].min(v[k]);
                     max[k] = max[k].max(v[k]);
@@ -47,9 +50,94 @@ impl RenderScene {
         (min, max)
     }
 
-    /// Whether the scene has at least one drawable mesh with indices.
+    /// Bounds with the extreme vertices trimmed away, for framing the camera.
+    ///
+    /// [`Self::bounds`] is the true extent of every vertex, and one stray vertex — a degenerate
+    /// triangle, a helper mesh drawn far away — makes a model fill a fraction of the view. Trimming
+    /// the outermost two percent of each axis leaves the shape the viewer actually sees.
+    ///
+    /// When the scene contains both [`RenderLayer::World`] and [`RenderLayer::Ui`] meshes, only
+    /// world meshes contribute to framing so world-space UI panels do not pull the camera off-centre.
+    pub fn framing_bounds(&self) -> ([f32; 3], [f32; 3]) {
+        let has_world = self.meshes.iter().any(|m| m.layer == RenderLayer::World);
+        trimmed_bounds(
+            self.meshes
+                .iter()
+                .filter(|m| !has_world || m.layer == RenderLayer::World)
+                .flat_map(|m| {
+                    m.vertex_data
+                        .as_chunks::<11>()
+                        .0
+                        .iter()
+                        .map(move |chunk| m.transform.transform_point([chunk[0], chunk[1], chunk[2]]))
+                }),
+        )
+    }
+
+    /// Whether the scene has no drawable meshes and no uGUI canvases.
     pub fn is_empty(&self) -> bool {
-        self.meshes.is_empty()
+        self.meshes.is_empty() && self.ugui.is_empty()
+    }
+
+    /// Merge another scene into this one, placing everything it holds at `placement`.
+    ///
+    /// Material and texture indices are renumbered, so a caller can load a world and any number of
+    /// avatars separately and draw them as one scene. The placement is folded into each mesh's own
+    /// [`RenderMesh::transform`], so a skinned mesh is moved as a whole (its bones stay in its own
+    /// space) and a static mesh keeps the placement it had inside its own scene.
+    pub fn append(&mut self, mut other: RenderScene, placement: crate::math::Mat4) {
+        let material_offset = self.materials.len();
+        let texture_offset = self.textures.len();
+        for material in &mut other.materials {
+            let slots = [
+                &mut material.main_texture,
+                &mut material.normal_map,
+                &mut material.mask_map,
+                &mut material.emission_map,
+            ];
+            for index in slots.into_iter().flatten() {
+                *index += texture_offset;
+            }
+        }
+        for mesh in &mut other.meshes {
+            for submesh in &mut mesh.submeshes {
+                submesh.material += material_offset;
+            }
+            mesh.transform = placement.mul(&mesh.transform);
+        }
+        for canvas in &mut other.ugui.canvases {
+            if canvas.render_mode == crate::ugui::CanvasRenderMode::WorldSpace {
+                canvas.world_transform = placement.mul(&canvas.world_transform);
+            }
+        }
+        self.meshes.append(&mut other.meshes);
+        self.materials.append(&mut other.materials);
+        self.textures.append(&mut other.textures);
+        self.ugui.append(other.ugui, texture_offset);
+        if self.name.is_empty() {
+            self.name = other.name;
+        } else if !other.name.is_empty() {
+            self.name = format!("{} + {}", self.name, other.name);
+        }
+    }
+
+    /// Merge another scene in beside this one along +X, for showing several models at once.
+    ///
+    /// The models are lined up left to right with a small gap, which is what a viewer wants when
+    /// handed a world and a handful of avatars: nothing overlaps and every one is drawn.
+    pub fn append_beside(&mut self, other: RenderScene) {
+        let (min, max) = self.framing_bounds();
+        let (other_min, other_max) = other.framing_bounds();
+        // The gap is a tenth of the wider model, so it looks the same for a 1.7 m avatar and a
+        // 30 m world.
+        let span = (max[0] - min[0]).max(other_max[0] - other_min[0]).max(0.01);
+        let offset = [
+            max[0] - other_min[0] + span * 0.1,
+            0.0,
+            0.0,
+        ];
+        let placement = crate::math::Mat4::from_trs(offset, [0.0, 0.0, 0.0, 1.0], [1.0, 1.0, 1.0]);
+        self.append(other, placement);
     }
 }
 
@@ -62,8 +150,23 @@ pub struct SkinWeights {
     pub weights: Vec<f32>,
 }
 
+/// Which render pass a [`RenderMesh`] belongs to.
+///
+/// Separating [`RenderLayer::World`] from [`RenderLayer::Ui`] allows foveated rendering (or
+/// resolution scaling) to apply exclusively to the 3D world while keeping 3D world-space UI crisp
+/// at native full resolution — still depth-tested against the world so hands and objects occlude it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum RenderLayer {
+    /// Standard 3D scene geometry (subject to shadows, distance LOD and foveated rendering).
+    #[default]
+    World,
+    /// 3D world-space UI geometry (excluded from foveated rendering, shadow casting and LOD
+    /// simplification; rendered at full native resolution with depth testing against `World`).
+    Ui,
+}
+
 /// One drawable object in the scene.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct RenderMesh {
     /// The vertices, in the mesh's local space, as a flat `position, normal, tangent, uv` stream
     /// (11 floats per vertex).
@@ -83,6 +186,61 @@ pub struct RenderMesh {
     /// The bind-pose bone matrices (the inverse of the bind-pose bone transforms), used by
     /// [`crate::skin`] to build the bone palette.
     pub bind_poses: Vec<[f32; 16]>,
+    /// The mesh's own transform: local space to the scene's world space, from the Transform
+    /// hierarchy the mesh sits in. [`crate::math::Mat4::identity`] when the mesh is at the origin.
+    pub transform: crate::math::Mat4,
+    /// Optional shared geometry identifier. Static meshes with the same identifier (and matching
+    /// submesh material bindings) share one GPU vertex/index buffer and draw via GPU instancing.
+    pub geometry_id: Option<u64>,
+    /// Which render layer this mesh belongs to ([`RenderLayer::World`] or [`RenderLayer::Ui`]).
+    pub layer: RenderLayer,
+}
+
+impl RenderMesh {
+    /// Stable geometry key for instancing: returns [`Self::geometry_id`] when set, otherwise a
+    /// deterministic FNV-1a hash of the mesh's vertex and index streams.
+    pub fn content_geometry_id(&self) -> u64 {
+        if let Some(id) = self.geometry_id {
+            return id;
+        }
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mix = |h: &mut u64, v: u64| {
+            *h ^= v;
+            *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        };
+        mix(&mut h, u64::from(self.vertex_count));
+        mix(&mut h, self.indices.len() as u64);
+        for &f in &self.vertex_data {
+            mix(&mut h, u64::from(f.to_bits()));
+        }
+        for &i in &self.indices {
+            mix(&mut h, u64::from(i));
+        }
+        h
+    }
+
+    /// The mesh's local-space bounding sphere.
+    pub fn local_bounds(&self) -> crate::culling::BoundingSphere {
+        crate::culling::BoundingSphere::from_vertices(&self.vertex_data)
+    }
+}
+
+impl Default for RenderMesh {
+    fn default() -> Self {
+        Self {
+            vertex_data: Vec::new(),
+            vertex_count: 0,
+            indices: Vec::new(),
+            submeshes: Vec::new(),
+            bones: Vec::new(),
+            skin: None,
+            animations: Vec::new(),
+            bind_poses: Vec::new(),
+            transform: crate::math::Mat4::identity(),
+            geometry_id: None,
+            layer: RenderLayer::World,
+        }
+    }
 }
 
 /// One material slot of a mesh: a range of indices plus the material that draws them.
@@ -109,12 +267,26 @@ pub struct Material {
     pub mask_map: Option<usize>,
     /// The emission texture, if any.
     pub emission_map: Option<usize>,
+    /// The emission colour, linear RGB (alpha unused).
+    pub emission_color: [f32; 4],
+    /// The metallic factor, 0 to 1: how much of the base colour is a metal.
+    pub metallic: f32,
+    /// The smoothness factor, 0 to 1: how sharp the specular highlight is.
+    pub smoothness: f32,
+    /// The alpha cutoff for [`Surface::Cutout`], from the material's `_Cutoff`.
+    pub cutoff: f32,
+    /// The shader name the material came from, e.g. `Universal Render Pipeline/Lit` or
+    /// `lilToon` — kept so a caller can see how faithfully the material is being approximated.
+    pub shader: String,
     /// Whether the surface is opaque, cutout or transparent.
     pub surface: Surface,
     /// The render queue, used to sort transparent surfaces.
     pub queue: i32,
     /// The material name, for debugging and for matching Unity's shader names.
     pub name: String,
+    /// When `true`, bypasses scene lighting and shadow attenuation and outputs `color * main_texture
+    /// + emission` directly. Ideal for 3D world-space UI panels and unlit shaders.
+    pub unlit: bool,
 }
 
 /// How a surface is rasterised and blended.
@@ -179,4 +351,31 @@ pub struct BoneTrack {
     pub rotations: Vec<[f32; 4]>,
     /// The keyframe scales, one per time, as `x, y, z`.
     pub scales: Vec<[f32; 3]>,
+}
+
+/// The trimmed bounds of a set of positions: the outermost two percent of each axis is dropped.
+///
+/// Used by [`RenderScene::framing_bounds`] and by the camera, which frames the skinned positions.
+pub fn trimmed_bounds(positions: impl Iterator<Item = [f32; 3]>) -> ([f32; 3], [f32; 3]) {
+    const TRIM: f32 = 0.02;
+    let mut axes: [Vec<f32>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    for position in positions {
+        for (axis, values) in axes.iter_mut().enumerate() {
+            values.push(position[axis]);
+        }
+    }
+    let mut min = [0.0f32; 3];
+    let mut max = [0.0f32; 3];
+    for (axis, values) in axes.iter_mut().enumerate() {
+        if values.is_empty() {
+            continue;
+        }
+        values.sort_by(|a, b| a.total_cmp(b));
+        let last = values.len() - 1;
+        let low = (values.len() as f32 * TRIM) as usize;
+        let high = last.saturating_sub(low).max(low);
+        min[axis] = values[low];
+        max[axis] = values[high];
+    }
+    (min, max)
 }

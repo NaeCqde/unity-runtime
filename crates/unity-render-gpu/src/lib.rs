@@ -18,4 +18,9 @@
 pub mod renderer;
 pub mod shaders;
 
-pub use renderer::Renderer;
+pub use renderer::{FoveationConfig, FrameStats, Renderer};
+pub use shaders::ShaderMode;
+/// The wgpu version this renderer was built against, re-exported so an application can name the
+/// surface types ([`wgpu::Surface`], [`wgpu::SurfaceConfiguration`]) and the frame format without
+/// depending on a possibly different wgpu of its own.
+pub use wgpu;
