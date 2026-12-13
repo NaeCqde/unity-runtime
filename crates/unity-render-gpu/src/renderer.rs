@@ -45,6 +45,11 @@
 //!   [`QualityTier::Low`] (dark fallback surface); mirror-in-mirror recursion is one
 //!   level deep. Mirrors are supplied through the scene model or the runtime
 //!   [`GpuScene`] API, never guessed from component names.
+//! - **Terrain foliage** (`world` feature): painted detail grass draws
+//!   as instanced billboards, crossed quads or prototype meshes, thinned
+//!   by the quality tier's density/distance/count caps; trees past their
+//!   billboard distance draw as instanced billboards (authored texture
+//!   when present, a baked or procedural silhouette otherwise).
 //! - **Skybox** (`world` feature): the `RenderSettings` skybox (cubemap,
 //!   six-sided, panoramic, procedural or gradient) draws as one fullscreen
 //!   triangle at far depth before the world geometry, in the main view and
@@ -229,8 +234,17 @@ pub struct FrameStats {
     pub ribbon_draws: u32,
     /// Terrain surface draws this frame (chunks × splat passes).
     pub terrain_draws: u32,
-    /// Tree instances drawn this frame.
+    /// Tree instances drawn this frame as full meshes.
     pub tree_instances: u32,
+    /// Tree instances drawn this frame as billboards (past the terrain's
+    /// billboard distance, cross-fade band included).
+    pub tree_billboards: u32,
+    /// Terrain detail (grass) instances drawn this frame, after the
+    /// quality tier's density, distance and count thinning.
+    pub detail_instances: u32,
+    /// Terrain detail instanced draws issued this frame (one per
+    /// prototype or prototype part that drew).
+    pub detail_draws: u32,
     /// Particle-system draws issued this frame (one instanced draw each).
     pub particle_draws: u32,
     /// Particles drawn this frame, across all systems.
@@ -737,6 +751,120 @@ struct ParticleDraw {
     mesh: Option<usize>,
 }
 
+/// GPU vertex layout for foliage geometry: the crossed-quad unit geometry
+/// or an authored prototype mesh part, position plus UV. The second
+/// crossed quad is marked by `position.z = 1`.
+#[cfg(feature = "world")]
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct FoliageVertexGpu {
+    position: [f32; 3],
+    uv: [f32; 2],
+}
+
+/// GPU instance layout for one foliage instance. `params` is
+/// `(mode, width, height, alpha cutoff)`; the modes are the ones
+/// `foliage.wgsl` documents.
+#[cfg(feature = "world")]
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct FoliageInstanceGpu {
+    model: [f32; 16],
+    color: [f32; 4],
+    params: [f32; 4],
+}
+
+/// Uniform parameters for the foliage shader (`foliage.wgsl`), mirroring
+/// `FoliageUniform` there field for field.
+#[cfg(feature = "world")]
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct FoliageUniform {
+    view_proj: [f32; 16],
+    cam_right: [f32; 4],
+    cam_up: [f32; 4],
+    eye: [f32; 4],
+    ambient: [f32; 4],
+    key_dir: [f32; 4],
+    key_color: [f32; 4],
+    fog_color: [f32; 4],
+    fog_params: [f32; 4],
+}
+
+/// Which foliage population a draw belongs to, for the frame stats.
+#[cfg(feature = "world")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FoliageKind {
+    Detail,
+    TreeBillboard,
+}
+
+/// The geometry one foliage draw instances.
+#[cfg(feature = "world")]
+#[derive(Clone, Copy)]
+enum FoliageGeometry {
+    /// The shared crossed-quad geometry (billboard modes draw one quad
+    /// of it, crossed mode both).
+    Quad,
+    /// A detail prototype mesh part: `(terrain, prototype, part)`.
+    DetailMesh(usize, usize, usize),
+}
+
+/// One foliage instanced draw ready for the pass.
+#[cfg(feature = "world")]
+struct FoliageDraw {
+    instance_start: u32,
+    instance_count: u32,
+    index_count: u32,
+    /// Scene texture index, or `None` for the white fallback (the
+    /// procedural modes ignore it).
+    texture: Option<usize>,
+    /// A ready-made texture bind group (a baked tree billboard), which
+    /// wins over `texture` when present.
+    texture_group: Option<wgpu::BindGroup>,
+    geometry: FoliageGeometry,
+    kind: FoliageKind,
+    /// Cross-fading tree billboards blend; everything else is cutout
+    /// opaque with depth writes.
+    transparent: bool,
+}
+
+/// One uploaded detail-prototype mesh part, reduced to what the foliage
+/// shader needs: position/UV geometry plus the first submesh material's
+/// texture, tint and cutoff.
+#[cfg(feature = "world")]
+struct GpuDetailPart {
+    vertex: wgpu::Buffer,
+    index: wgpu::Buffer,
+    index_count: u32,
+    texture: Option<usize>,
+    color: [f32; 4],
+    cutoff: f32,
+    transform: Mat4,
+}
+
+/// One uploaded detail prototype.
+#[cfg(feature = "world")]
+struct GpuDetailPrototype {
+    texture: Option<usize>,
+    render_mode: i32,
+    is_mesh: bool,
+    parts: Vec<GpuDetailPart>,
+}
+
+/// One evaluated detail instance with its world placement precomputed at
+/// upload, so a frame only filters and packs.
+#[cfg(feature = "world")]
+struct GpuDetailInstance {
+    /// Terrain-local evaluated instance (size, colour, threshold).
+    local: unity_scene::terrain::DetailInstance,
+    /// World-space base position.
+    base: [f32; 3],
+    /// World-space bounding sphere centre (base plus half height).
+    center: [f32; 3],
+    radius: f32,
+}
+
 /// Per-splat-pass uniform constants: four layers' tiling and surface
 /// parameters. The layout mirrors `TerrainUniform` in both terrain shaders.
 #[cfg(feature = "world")]
@@ -775,6 +903,46 @@ struct GpuTerrainTreePart {
     transform: Mat4,
 }
 
+/// One uploaded tree prototype's billboard data, parallel to
+/// [`GpuTerrain::tree_prototypes`].
+#[cfg(feature = "world")]
+struct GpuTreePrototypeInfo {
+    /// Prototype-local bounds over all parts (zero when partless).
+    bounds_min: [f32; 3],
+    bounds_max: [f32; 3],
+    /// Authored billboard texture index, when the prefab carried one.
+    billboard_texture: Option<usize>,
+    /// Baked billboard bind group, when the renderer rendered the mesh
+    /// parts into an impostor at upload.
+    billboard_group: Option<wgpu::BindGroup>,
+    /// The baked billboard view, kept alive for its bind group.
+    _billboard_view: Option<wgpu::TextureView>,
+    /// Tint over the billboard image.
+    billboard_color: [f32; 4],
+    /// Alpha cutoff for the billboard image.
+    billboard_cutoff: f32,
+}
+
+/// The billboard fade weight of one tree at `distance` from the eye:
+/// `None` while the full mesh alone draws, `Some(alpha)` once the
+/// billboard joins (alpha ramping over the cross-fade length past the
+/// tier-scaled billboard distance, 1 when the mesh stops). A terrain
+/// that authored no billboard distance never billboards.
+#[cfg(feature = "world")]
+fn tree_billboard_alpha(terrain: &GpuTerrain, distance: f32, tier: QualityTier) -> Option<f32> {
+    if terrain.tree_billboard_distance <= 0.0 {
+        return None;
+    }
+    let start = terrain.tree_billboard_distance * tier.tree_billboard_distance_scale();
+    if distance < start {
+        return None;
+    }
+    if terrain.tree_cross_fade_length <= 0.0 {
+        return Some(1.0);
+    }
+    Some(((distance - start) / terrain.tree_cross_fade_length).clamp(0.0, 1.0))
+}
+
 /// One uploaded terrain: surface chunks with their splat-pass bind groups,
 /// and tree prototypes with their instances.
 #[cfg(feature = "world")]
@@ -792,14 +960,28 @@ struct GpuTerrain {
     draw_heightmap: bool,
     draw_trees: bool,
     tree_distance: f32,
+    tree_billboard_distance: f32,
+    tree_cross_fade_length: f32,
     /// Tree prototypes, each a list of parts.
     tree_prototypes: Vec<Vec<GpuTerrainTreePart>>,
+    /// Billboard data per tree prototype, parallel to `tree_prototypes`.
+    tree_prototype_info: Vec<GpuTreePrototypeInfo>,
     trees: Vec<unity_render_core::world::TerrainTreeInstance>,
     /// Per-instance terrain-local matrix, precomputed at upload.
     tree_local: Vec<Mat4>,
     /// Per-instance world bounding sphere `(centre, radius)` for culling.
     tree_bounds: Vec<([f32; 3], f32)>,
     detail_prototype_count: usize,
+    /// Detail prototypes with their mesh parts, parallel to the core
+    /// terrain's prototypes.
+    detail_prototypes: Vec<GpuDetailPrototype>,
+    /// Evaluated detail instances, sorted by their stable density
+    /// threshold so a tier's density fraction is a prefix.
+    detail_instances: Vec<GpuDetailInstance>,
+    /// Authored detail draw distance (0 = the Unity default).
+    detail_distance: f32,
+    /// Terrain axis scales `(x, y, z)` lengths, for sizing billboards.
+    axis_scale: [f32; 3],
 }
 
 /// One frame's terrain draw plan: which chunks (at which LOD) and which
@@ -1006,6 +1188,26 @@ pub struct Renderer {
     particle_quad_vertex: wgpu::Buffer,
     #[cfg(feature = "world")]
     particle_quad_index: wgpu::Buffer,
+    // --- Terrain foliage resources (`world` feature only) ---
+    #[cfg(feature = "world")]
+    foliage_module: wgpu::ShaderModule,
+    #[cfg(feature = "world")]
+    foliage_pipeline_layout: wgpu::PipelineLayout,
+    /// Foliage pipelines keyed by `(format, transparent)`.
+    #[cfg(feature = "world")]
+    foliage_pipelines: RefCell<HashMap<(wgpu::TextureFormat, bool), wgpu::RenderPipeline>>,
+    #[cfg(feature = "world")]
+    foliage_uniform_buffer: wgpu::Buffer,
+    #[cfg(feature = "world")]
+    foliage_uniform_group: wgpu::BindGroup,
+    #[cfg(feature = "world")]
+    foliage_instance_buffer: RefCell<wgpu::Buffer>,
+    #[cfg(feature = "world")]
+    foliage_instance_capacity: Cell<usize>,
+    #[cfg(feature = "world")]
+    foliage_quad_vertex: wgpu::Buffer,
+    #[cfg(feature = "world")]
+    foliage_quad_index: wgpu::Buffer,
     // --- Post-processing resources (`world` feature only) ---
     #[cfg(feature = "world")]
     post_layout: wgpu::BindGroupLayout,
@@ -1556,6 +1758,8 @@ impl Renderer {
         let ribbon_module = compile_shader("ribbon", shaders::RIBBON)?;
         #[cfg(feature = "world")]
         let particle_module = compile_shader("particle", shaders::PARTICLE)?;
+        #[cfg(feature = "world")]
+        let foliage_module = compile_shader("foliage", shaders::FOLIAGE)?;
         #[cfg(feature = "world")]
         let post_module = compile_shader("post_process", shaders::POST_PROCESS)?;
         #[cfg(feature = "world")]
@@ -2199,6 +2403,84 @@ impl Renderer {
             )
         };
 
+        // --- Terrain foliage resources ---
+        #[cfg(feature = "world")]
+        let (
+            foliage_pipeline_layout,
+            foliage_uniform_buffer,
+            foliage_uniform_group,
+            foliage_instance_buffer,
+            foliage_quad_vertex,
+            foliage_quad_index,
+        ) = {
+            let uniform_layout =
+                device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some("foliage uniform"),
+                    entries: &[uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT)],
+                });
+            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("foliage"),
+                bind_group_layouts: &[Some(&uniform_layout), Some(&ui_2d_tex_layout)],
+                immediate_size: 0,
+            });
+            let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("foliage uniform"),
+                size: std::mem::size_of::<FoliageUniform>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let uniform_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("foliage uniform"),
+                layout: &uniform_layout,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform_buffer.as_entire_binding(),
+                }],
+            });
+            let instance_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("foliage instances"),
+                size: (1024 * std::mem::size_of::<FoliageInstanceGpu>()) as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            // Two unit quads anchored at the base (y 0..1); the second is
+            // marked with position.z = 1 and turned 90 degrees in the
+            // shader for crossed-quad grass. Billboard modes draw only
+            // the first quad's indices.
+            let mut quad = Vec::with_capacity(8);
+            for marker in [0.0f32, 1.0] {
+                for (x, y, u, v) in [
+                    (-0.5, 0.0, 0.0, 0.0),
+                    (0.5, 0.0, 1.0, 0.0),
+                    (-0.5, 1.0, 0.0, 1.0),
+                    (0.5, 1.0, 1.0, 1.0),
+                ] {
+                    quad.push(FoliageVertexGpu {
+                        position: [x, y, marker],
+                        uv: [u, v],
+                    });
+                }
+            }
+            let quad_vertex = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("foliage quad vertices"),
+                contents: bytemuck::cast_slice(&quad),
+                usage: wgpu::BufferUsages::VERTEX,
+            });
+            let quad_index = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("foliage quad indices"),
+                contents: bytemuck::cast_slice(&[0u32, 1, 2, 1, 3, 2, 4, 5, 6, 5, 7, 6]),
+                usage: wgpu::BufferUsages::INDEX,
+            });
+            (
+                layout,
+                uniform_buffer,
+                uniform_group,
+                instance_buffer,
+                quad_vertex,
+                quad_index,
+            )
+        };
+
         // Terrain splat layout: uniform, sampler, the alpha map, then four
         // layers each of diffuse/normal/mask. The pipeline layout drops the
         // mesh shaders' bones group, shifting shadows/lightmap/probe down
@@ -2497,6 +2779,24 @@ impl Renderer {
             particle_quad_vertex,
             #[cfg(feature = "world")]
             particle_quad_index,
+            #[cfg(feature = "world")]
+            foliage_module,
+            #[cfg(feature = "world")]
+            foliage_pipeline_layout,
+            #[cfg(feature = "world")]
+            foliage_pipelines: RefCell::new(HashMap::new()),
+            #[cfg(feature = "world")]
+            foliage_uniform_buffer,
+            #[cfg(feature = "world")]
+            foliage_uniform_group,
+            #[cfg(feature = "world")]
+            foliage_instance_buffer: RefCell::new(foliage_instance_buffer),
+            #[cfg(feature = "world")]
+            foliage_instance_capacity: Cell::new(1024),
+            #[cfg(feature = "world")]
+            foliage_quad_vertex,
+            #[cfg(feature = "world")]
+            foliage_quad_index,
             #[cfg(feature = "world")]
             post_layout,
             #[cfg(feature = "world")]
@@ -3258,6 +3558,7 @@ impl Renderer {
                 // Tree prototypes: geometry per part, plus per-instance
                 // local matrices and world bounds for culling.
                 let mut tree_prototypes: Vec<Vec<GpuTerrainTreePart>> = Vec::new();
+                let mut tree_prototype_info: Vec<GpuTreePrototypeInfo> = Vec::new();
                 let mut prototype_bounds: Vec<([f32; 3], f32)> = Vec::new();
                 for prototype in &terrain.tree_prototypes {
                     let mut parts = Vec::new();
@@ -3345,9 +3646,50 @@ impl Renderer {
                         ([0.0; 3], 0.0)
                     };
                     prototype_bounds.push((center, radius));
+                    // Billboard impostor: the authored texture when the
+                    // prefab carried one, else a bake of the mesh parts
+                    // (only when this terrain ever billboards), else the
+                    // procedural silhouette at draw time.
+                    let has_bounds = bounds_min[0] <= bounds_max[0];
+                    let baked = if prototype.billboard_texture.is_none()
+                        && terrain.tree_billboard_distance > 0.0
+                        && has_bounds
+                        && !parts.is_empty()
+                    {
+                        self.bake_tree_billboard(
+                            &parts,
+                            bounds_min,
+                            bounds_max,
+                            &materials,
+                            &key_light,
+                            world_block_from_packed(
+                                &world_lights_pos,
+                                &world_lights_color,
+                                &world_lights_cone,
+                                &world_lights_forward,
+                                &world_fog,
+                                self.quality.get().max_lights(),
+                            ),
+                        )
+                    } else {
+                        None
+                    };
+                    let (billboard_group, billboard_view) = match baked {
+                        Some((view, group)) => (Some(group), Some(view)),
+                        None => (None, None),
+                    };
+                    tree_prototype_info.push(GpuTreePrototypeInfo {
+                        bounds_min: if has_bounds { bounds_min } else { [0.0; 3] },
+                        bounds_max: if has_bounds { bounds_max } else { [0.0; 3] },
+                        billboard_texture: prototype.billboard_texture,
+                        billboard_group,
+                        _billboard_view: billboard_view,
+                        billboard_color: prototype.billboard_color,
+                        billboard_cutoff: prototype.billboard_cutoff,
+                    });
                     tree_prototypes.push(parts);
                 }
-                let terrain_axis_scale = [
+                let axis_scale = [
                     math::length([
                         terrain.transform.0[0],
                         terrain.transform.0[1],
@@ -3363,9 +3705,8 @@ impl Renderer {
                         terrain.transform.0[9],
                         terrain.transform.0[10],
                     ]),
-                ]
-                .into_iter()
-                .fold(1e-6f32, f32::max);
+                ];
+                let terrain_axis_scale = axis_scale.into_iter().fold(1e-6f32, f32::max);
                 let mut tree_local = Vec::with_capacity(terrain.trees.len());
                 let mut tree_bounds = Vec::with_capacity(terrain.trees.len());
                 for tree in &terrain.trees {
@@ -3385,6 +3726,108 @@ impl Renderer {
                     tree_bounds.push((center, proto_radius * scale * terrain_axis_scale));
                     tree_local.push(local);
                 }
+
+                // Detail prototypes: texture/render mode plus the mesh
+                // parts reduced to position/UV geometry. A part draws
+                // with its first submesh material's texture/tint/cutoff
+                // (foliage parts are one material in practice; extra
+                // submeshes would need their own draws for no visual
+                // gain at grass scale).
+                let mut detail_prototypes: Vec<GpuDetailPrototype> = Vec::new();
+                for prototype in &terrain.detail_prototypes {
+                    let mut parts = Vec::new();
+                    for part in &prototype.parts {
+                        if part.vertex_count == 0 || part.indices.is_empty() {
+                            continue;
+                        }
+                        let vertices: Vec<FoliageVertexGpu> = part
+                            .vertex_data
+                            .as_chunks::<11>()
+                            .0
+                            .iter()
+                            .map(|v| FoliageVertexGpu {
+                                position: [v[0], v[1], v[2]],
+                                uv: [v[9], v[10]],
+                            })
+                            .collect();
+                        if vertices.is_empty() {
+                            continue;
+                        }
+                        let material = part
+                            .submeshes
+                            .first()
+                            .and_then(|sub| scene.materials.get(sub.material));
+                        let (texture, color, cutoff) = match material {
+                            Some(material) => (
+                                material.main_texture,
+                                material.color,
+                                if material.surface == Surface::Opaque {
+                                    0.0
+                                } else {
+                                    material.cutoff.clamp(0.01, 0.99)
+                                },
+                            ),
+                            None => (None, [1.0; 4], 0.0),
+                        };
+                        let vertex =
+                            self.device
+                                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                                    label: Some("detail mesh vertices"),
+                                    contents: bytemuck::cast_slice(&vertices),
+                                    usage: wgpu::BufferUsages::VERTEX,
+                                });
+                        let index =
+                            self.device
+                                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                                    label: Some("detail mesh indices"),
+                                    contents: bytemuck::cast_slice(&part.indices),
+                                    usage: wgpu::BufferUsages::INDEX,
+                                });
+                        parts.push(GpuDetailPart {
+                            vertex,
+                            index,
+                            index_count: part.indices.len() as u32,
+                            texture,
+                            color,
+                            cutoff,
+                            transform: part.transform,
+                        });
+                    }
+                    detail_prototypes.push(GpuDetailPrototype {
+                        texture: prototype.texture,
+                        render_mode: prototype.render_mode,
+                        is_mesh: prototype.is_mesh() && !parts.is_empty(),
+                        parts,
+                    });
+                }
+                // Evaluated detail instances, capped at upload so a
+                // pathological paint job cannot allocate without bound;
+                // the tier caps apply per frame on top. Sorted by the
+                // stable density threshold: a tier's density fraction
+                // is a prefix of this list.
+                let mut detail_instances: Vec<GpuDetailInstance> =
+                    unity_scene::terrain::build_detail_instances(terrain, 131_072)
+                        .into_iter()
+                        .map(|local| {
+                            let base = terrain.transform.transform_point(local.position);
+                            let height_world = local.height * axis_scale[1].max(1e-6);
+                            let center = [base[0], base[1] + height_world * 0.5, base[2]];
+                            let radius = (local.width.max(local.height) * 0.5 * terrain_axis_scale)
+                                .max(0.05);
+                            GpuDetailInstance {
+                                local,
+                                base,
+                                center,
+                                radius,
+                            }
+                        })
+                        .collect();
+                detail_instances.sort_by(|a, b| {
+                    a.local
+                        .random01
+                        .partial_cmp(&b.local.random01)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
 
                 let (tmin, tmax) = terrain.world_bounds();
                 let center = [
@@ -3409,11 +3852,18 @@ impl Renderer {
                     draw_heightmap: terrain.draw_heightmap,
                     draw_trees: terrain.draw_trees,
                     tree_distance: terrain.tree_distance,
+                    tree_billboard_distance: terrain.tree_billboard_distance,
+                    tree_cross_fade_length: terrain.tree_cross_fade_length,
                     tree_prototypes,
+                    tree_prototype_info,
                     trees: terrain.trees.clone(),
                     tree_local,
                     tree_bounds,
                     detail_prototype_count: terrain.detail_prototypes.len(),
+                    detail_prototypes,
+                    detail_instances,
+                    detail_distance: terrain.detail_distance,
+                    axis_scale,
                 });
             }
             uploaded
@@ -4497,8 +4947,10 @@ impl Renderer {
             }
 
             // Terrain plan: visible chunks at their distance LOD, and tree
-            // instances grouped by prototype part. Trees draw as full meshes
-            // until the tree distance (billboard trees are not reproduced).
+            // instances grouped by prototype part. Trees draw as full
+            // meshes until the tier-scaled billboard distance, cross-fade
+            // through the authored band (mesh and billboard together),
+            // then draw as billboards in the foliage pass.
             #[cfg(feature = "world")]
             {
                 terrain_plans = if is_ui {
@@ -4560,13 +5012,20 @@ impl Renderer {
                                         .filter(|(_, tree)| tree.prototype == proto_index)
                                         .filter(|(index, _)| {
                                             let (center, radius) = terrain.tree_bounds[*index];
+                                            let distance = math::length([
+                                                center[0] - view.eye[0],
+                                                center[1] - view.eye[1],
+                                                center[2] - view.eye[2],
+                                            ]);
                                             let within = terrain.tree_distance <= 0.0
-                                                || math::length([
-                                                    center[0] - view.eye[0],
-                                                    center[1] - view.eye[1],
-                                                    center[2] - view.eye[2],
-                                                ]) <= terrain.tree_distance + radius;
+                                                || distance <= terrain.tree_distance + radius;
+                                            // The mesh stops once the
+                                            // billboard fade completes.
+                                            let mesh =
+                                                tree_billboard_alpha(terrain, distance, tier)
+                                                    .is_none_or(|alpha| alpha < 1.0);
                                             within
+                                                && mesh
                                                 && frustum.intersects_sphere(BoundingSphere {
                                                     center,
                                                     radius,
@@ -4646,6 +5105,18 @@ impl Renderer {
         };
         #[cfg(feature = "world")]
         let particle_instance_buf = self.particle_instance_buffer.borrow();
+        // Terrain foliage for this frame: detail grass (and far tree
+        // billboards) filtered by the tier and uploaded as instances.
+        // Mirror reflections call this same pass with the reflected
+        // view, so foliage reflects too.
+        #[cfg(feature = "world")]
+        let foliage_draws = if is_ui {
+            Vec::new()
+        } else {
+            self.build_foliage_draws(scene, view, &frustum)
+        };
+        #[cfg(feature = "world")]
+        let foliage_instance_buf = self.foliage_instance_buffer.borrow();
 
         let color_load = if clear {
             // With fog on, geometry fades to the fog colour; clearing to
@@ -4774,6 +5245,10 @@ impl Renderer {
             let particle_additive = self.particle_pipeline(format, 1);
             #[cfg(feature = "world")]
             let particle_opaque = self.particle_pipeline(format, 2);
+            #[cfg(feature = "world")]
+            let foliage_opaque = self.foliage_pipeline(format, false);
+            #[cfg(feature = "world")]
+            let foliage_blend = self.foliage_pipeline(format, true);
             // 0) The skybox background: far depth, no depth write, so
             // every geometry draw below overwrites it and only the
             // uncovered background remains.
@@ -5010,6 +5485,58 @@ impl Renderer {
                                 );
                                 stats.draw_calls += 1;
                                 stats.triangles += (sub.index_count / 3).saturating_mul(count);
+                            }
+                        }
+                    }
+                }
+
+                // 3b) Terrain foliage: detail grass and far tree
+                // billboards, cutout-opaque with the opaque phase and
+                // cross-fading billboards with the blend phase.
+                #[cfg(feature = "world")]
+                if !is_ui {
+                    for draw in foliage_draws.iter().filter(|d| d.transparent == blend) {
+                        pass.set_pipeline(if blend {
+                            &foliage_blend
+                        } else {
+                            &foliage_opaque
+                        });
+                        let (vertex_buf, index_buf) = match draw.geometry {
+                            FoliageGeometry::Quad => {
+                                (&self.foliage_quad_vertex, &self.foliage_quad_index)
+                            }
+                            FoliageGeometry::DetailMesh(terrain, prototype, part) => {
+                                let part = &scene.terrains[terrain].detail_prototypes[prototype]
+                                    .parts[part];
+                                (&part.vertex, &part.index)
+                            }
+                        };
+                        pass.set_vertex_buffer(0, vertex_buf.slice(..));
+                        pass.set_vertex_buffer(1, foliage_instance_buf.slice(..));
+                        pass.set_index_buffer(index_buf.slice(..), wgpu::IndexFormat::Uint32);
+                        pass.set_bind_group(0, &self.foliage_uniform_group, &[]);
+                        let group = match &draw.texture_group {
+                            Some(group) => group,
+                            None => draw
+                                .texture
+                                .and_then(|i| scene.ui_scene_groups.get(i))
+                                .unwrap_or(&self.ui_white_group),
+                        };
+                        pass.set_bind_group(1, group, &[]);
+                        pass.draw_indexed(
+                            0..draw.index_count,
+                            0,
+                            draw.instance_start..draw.instance_start + draw.instance_count,
+                        );
+                        stats.draw_calls += 1;
+                        stats.triangles += (draw.index_count / 3) * draw.instance_count;
+                        match draw.kind {
+                            FoliageKind::Detail => {
+                                stats.detail_draws += 1;
+                                stats.detail_instances += draw.instance_count;
+                            }
+                            FoliageKind::TreeBillboard => {
+                                stats.tree_billboards += draw.instance_count;
                             }
                         }
                     }
@@ -7259,6 +7786,611 @@ impl Renderer {
         self.particle_pipelines.borrow()[&key].clone()
     }
 
+    /// Bake one tree prototype's mesh parts into a billboard impostor
+    /// texture: an orthographic front view fitting the prototype bounds,
+    /// rendered once at upload through the lite static pipeline with the
+    /// scene's key light and fog disabled for the bake. The projection
+    /// flips Y so the render target's row order matches the bottom-up
+    /// texture convention the foliage quad samples. Returns the view
+    /// (kept alive by the caller) and its foliage bind group.
+    #[cfg(feature = "world")]
+    fn bake_tree_billboard(
+        &self,
+        parts: &[GpuTerrainTreePart],
+        bounds_min: [f32; 3],
+        bounds_max: [f32; 3],
+        materials: &[GpuMaterial],
+        key: &KeyLight,
+        mut world: WorldGlobals,
+    ) -> Option<(wgpu::TextureView, wgpu::BindGroup)> {
+        let width = (bounds_max[0] - bounds_min[0]).max(1e-4);
+        let height = (bounds_max[1] - bounds_min[1]).max(1e-4);
+        let depth = (bounds_max[2] - bounds_min[2]).max(1e-4);
+        let center = [
+            (bounds_min[0] + bounds_max[0]) * 0.5,
+            (bounds_min[1] + bounds_max[1]) * 0.5,
+            (bounds_min[2] + bounds_max[2]) * 0.5,
+        ];
+        // Fog belongs to the frame the billboard draws in, not the bake.
+        world.fog_color = [0.0; 4];
+        world.fog_params = [0.0; 4];
+        let view_proj = Mat4::orthographic(
+            -width * 0.5,
+            width * 0.5,
+            height * 0.5,
+            -height * 0.5,
+            -depth * 0.5 - 1.0,
+            depth * 0.5 + 1.0,
+        );
+        self.queue.write_buffer(
+            &self.globals_buffer,
+            0,
+            bytemuck::bytes_of(&Globals {
+                view_proj: view_proj.0,
+                cam_pos: [0.0, 0.0, depth, 1.0],
+                light_dir: [key.dir[0], key.dir[1], key.dir[2], 0.0],
+                params: [0.32, if key.enabled { 1.0 } else { 0.0 }, 0.12, 0.0],
+                key_color: [key.color[0], key.color[1], key.color[2], 0.0],
+                world,
+                ..bytemuck::Zeroable::zeroed()
+            }),
+        );
+        let offset = Mat4::from_trs(
+            [-center[0], -center[1], -center[2]],
+            [0.0, 0.0, 0.0, 1.0],
+            [1.0; 3],
+        );
+        let records: Vec<InstanceRecord> = parts
+            .iter()
+            .map(|part| {
+                instance_record(
+                    offset.mul(&part.transform).0,
+                    [1.0, 1.0, 0.0, 0.0],
+                    NO_SH,
+                    1.0,
+                )
+            })
+            .collect();
+        self.upload_instances(&records);
+        let instance_buf = self.instance_buffer.borrow();
+
+        let size = 256u32;
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("tree billboard bake"),
+            size: wgpu::Extent3d {
+                width: size,
+                height: size,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: OFFSCREEN_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let depth_texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("tree billboard bake depth"),
+            size: wgpu::Extent3d {
+                width: size,
+                height: size,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: DEPTH_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let depth_view = depth_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let pipelines = self.pipelines(OFFSCREEN_FORMAT, ShaderMode::Lite, false);
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("tree billboard bake"),
+            });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("tree billboard bake"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_bind_group(0, &self.globals_group, &[]);
+            pass.set_bind_group(2, &self.dummy_bones, &[]);
+            pass.set_bind_group(3, &self.dummy_shadow, &[]);
+            pass.set_bind_group(4, &self.dummy_lightmap, &[]);
+            pass.set_bind_group(5, &self.dummy_probe, &[]);
+            pass.set_vertex_buffer(2, instance_buf.slice(..));
+            for blend in [false, true] {
+                pass.set_pipeline(if blend {
+                    &pipelines.static_blend
+                } else {
+                    &pipelines.static_opaque
+                });
+                for (part_index, part) in parts.iter().enumerate() {
+                    if !part.submeshes.iter().any(|sub| sub.transparent == blend) {
+                        continue;
+                    }
+                    pass.set_vertex_buffer(0, part.vertex.slice(..));
+                    pass.set_vertex_buffer(1, part.uv2.slice(..));
+                    pass.set_index_buffer(part.index.slice(..), wgpu::IndexFormat::Uint32);
+                    for sub in &part.submeshes {
+                        if sub.transparent != blend {
+                            continue;
+                        }
+                        let Some(material) = materials.get(sub.material) else {
+                            continue;
+                        };
+                        pass.set_bind_group(1, &material.group, &[]);
+                        pass.draw_indexed(
+                            sub.index_start..sub.index_start + sub.index_count,
+                            0,
+                            part_index as u32..part_index as u32 + 1,
+                        );
+                    }
+                }
+            }
+        }
+        self.queue.submit(Some(encoder.finish()));
+        let group = self.ui_texture_group(&view);
+        Some((view, group))
+    }
+
+    /// Build this frame's terrain foliage draws: detail grass filtered
+    /// by the quality tier's density fraction, distance scale and count
+    /// cap, grouped by prototype (or prototype part for mesh details),
+    /// uploaded into the dynamic foliage instance buffer. Evaluation
+    /// happened at upload (`unity-scene`); this only filters and packs,
+    /// so mirror reflections and the HDR post target get foliage by
+    /// calling the same world pass.
+    #[cfg(feature = "world")]
+    fn build_foliage_draws(
+        &self,
+        scene: &GpuScene,
+        view: &View,
+        frustum: &Frustum,
+    ) -> Vec<FoliageDraw> {
+        if scene.terrains.iter().all(|t| {
+            !t.draw_trees
+                || (t.detail_instances.is_empty()
+                    && (t.tree_billboard_distance <= 0.0 || t.trees.is_empty()))
+        }) {
+            return Vec::new();
+        }
+        let tier = self.quality.get();
+        // Camera right from the view-projection's first row, as in the
+        // particle path; billboards additionally face the eye in the
+        // shader, so this is only the degenerate-view fallback.
+        let vp = &view.view_projection;
+        let right = math::normalize([vp[0], vp[4], vp[8]]);
+        let ambient = [
+            (scene.ambient[0][0] + scene.ambient[1][0]) * 0.5,
+            (scene.ambient[0][1] + scene.ambient[1][1]) * 0.5,
+            (scene.ambient[0][2] + scene.ambient[1][2]) * 0.5,
+            1.0,
+        ];
+        let fog = scene.world_fog;
+        self.queue.write_buffer(
+            &self.foliage_uniform_buffer,
+            0,
+            bytemuck::bytes_of(&FoliageUniform {
+                view_proj: view.view_projection,
+                cam_right: [right[0], right[1], right[2], 0.0],
+                cam_up: [0.0, 1.0, 0.0, 0.0],
+                eye: [view.eye[0], view.eye[1], view.eye[2], 0.0],
+                ambient,
+                key_dir: [
+                    scene.key_light.dir[0],
+                    scene.key_light.dir[1],
+                    scene.key_light.dir[2],
+                    0.0,
+                ],
+                key_color: [
+                    scene.key_light.color[0],
+                    scene.key_light.color[1],
+                    scene.key_light.color[2],
+                    0.0,
+                ],
+                fog_color: [fog[0], fog[1], fog[2], fog[3]],
+                fog_params: [fog[4], fog[5], fog[6], fog[7]],
+            }),
+        );
+
+        let density = tier.detail_density_scale();
+        let mut remaining = tier.max_detail_instances();
+        let mut instances: Vec<FoliageInstanceGpu> = Vec::new();
+        let mut draws: Vec<FoliageDraw> = Vec::new();
+        for (terrain_index, terrain) in scene.terrains.iter().enumerate() {
+            if remaining == 0 {
+                break;
+            }
+            if !terrain.draw_trees || terrain.detail_instances.is_empty() {
+                continue;
+            }
+            // Unity's default detail distance is 80 when the terrain
+            // authored none; the tier scales whatever distance applies.
+            let authored = if terrain.detail_distance > 0.0 {
+                terrain.detail_distance
+            } else {
+                80.0
+            };
+            let distance = authored * tier.detail_distance_scale();
+            // The density fraction is a prefix: instances are sorted by
+            // their stable threshold at upload.
+            let prefix = terrain
+                .detail_instances
+                .partition_point(|instance| instance.local.random01 < density);
+            let mut groups: Vec<Vec<usize>> = vec![Vec::new(); terrain.detail_prototypes.len()];
+            let mut accepted = 0usize;
+            for (index, instance) in terrain.detail_instances[..prefix].iter().enumerate() {
+                if accepted >= remaining {
+                    break;
+                }
+                if instance.local.prototype >= groups.len() {
+                    continue;
+                }
+                let dist = math::length([
+                    instance.center[0] - view.eye[0],
+                    instance.center[1] - view.eye[1],
+                    instance.center[2] - view.eye[2],
+                ]);
+                if dist > distance + instance.radius {
+                    continue;
+                }
+                if !frustum.intersects_sphere(BoundingSphere {
+                    center: instance.center,
+                    radius: instance.radius,
+                }) {
+                    continue;
+                }
+                groups[instance.local.prototype].push(index);
+                accepted += 1;
+            }
+            remaining -= accepted;
+
+            let horizontal_scale = terrain.axis_scale[0].max(terrain.axis_scale[2]).max(1e-6);
+            let vertical_scale = terrain.axis_scale[1].max(1e-6);
+            for (prototype_index, group) in groups.iter().enumerate() {
+                if group.is_empty() {
+                    continue;
+                }
+                let prototype = &terrain.detail_prototypes[prototype_index];
+                if prototype.is_mesh {
+                    for (part_index, part) in prototype.parts.iter().enumerate() {
+                        let instance_start = instances.len() as u32;
+                        for &index in group {
+                            let instance = &terrain.detail_instances[index];
+                            let local = &instance.local;
+                            let yaw = local.rotation;
+                            let placement = Mat4::from_trs(
+                                local.position,
+                                [0.0, (yaw * 0.5).sin(), 0.0, (yaw * 0.5).cos()],
+                                [local.width, local.height, local.width],
+                            );
+                            let model = terrain.transform.mul(&placement).mul(&part.transform);
+                            let mut color = local.color;
+                            for k in 0..4 {
+                                color[k] *= part.color[k];
+                            }
+                            instances.push(FoliageInstanceGpu {
+                                model: model.0,
+                                color,
+                                params: [2.0, local.width, local.height, part.cutoff],
+                            });
+                        }
+                        draws.push(FoliageDraw {
+                            instance_start,
+                            instance_count: group.len() as u32,
+                            index_count: part.index_count,
+                            texture: part.texture,
+                            texture_group: None,
+                            geometry: FoliageGeometry::DetailMesh(
+                                terrain_index,
+                                prototype_index,
+                                part_index,
+                            ),
+                            kind: FoliageKind::Detail,
+                            transparent: false,
+                        });
+                    }
+                    continue;
+                }
+                // Texture detail: render mode 0 billboards, 1 (grass)
+                // crosses two quads; a mesh mode with no usable mesh
+                // falls back to crossed quads. No texture at all draws
+                // the procedural tuft.
+                let (mode, index_count, cutoff) = if prototype.texture.is_none() {
+                    (3.0, 6, 0.5)
+                } else if prototype.render_mode == 0 {
+                    (0.0, 6, 0.5)
+                } else {
+                    (1.0, 12, 0.5)
+                };
+                let instance_start = instances.len() as u32;
+                for &index in group {
+                    let instance = &terrain.detail_instances[index];
+                    let local = &instance.local;
+                    let (model, width, height) = if mode == 1.0 {
+                        let yaw = local.rotation;
+                        let placement = Mat4::from_trs(
+                            local.position,
+                            [0.0, (yaw * 0.5).sin(), 0.0, (yaw * 0.5).cos()],
+                            [1.0, 1.0, 1.0],
+                        );
+                        (terrain.transform.mul(&placement), local.width, local.height)
+                    } else {
+                        (
+                            Mat4::from_trs(instance.base, [0.0, 0.0, 0.0, 1.0], [1.0; 3]),
+                            local.width * horizontal_scale,
+                            local.height * vertical_scale,
+                        )
+                    };
+                    instances.push(FoliageInstanceGpu {
+                        model: model.0,
+                        color: local.color,
+                        params: [mode, width, height, cutoff],
+                    });
+                }
+                draws.push(FoliageDraw {
+                    instance_start,
+                    instance_count: group.len() as u32,
+                    index_count,
+                    texture: prototype.texture,
+                    texture_group: None,
+                    geometry: FoliageGeometry::Quad,
+                    kind: FoliageKind::Detail,
+                    transparent: false,
+                });
+            }
+        }
+        // Far tree billboards: trees past the tier-scaled billboard
+        // distance, grouped by prototype and fade state. The mesh plan
+        // in `draw_layer_pass` applies the same `tree_billboard_alpha`
+        // split, so the two never double-draw a settled tree and both
+        // draw through the cross-fade band.
+        for terrain in &scene.terrains {
+            if !terrain.draw_trees
+                || terrain.tree_billboard_distance <= 0.0
+                || terrain.trees.is_empty()
+            {
+                continue;
+            }
+            let horizontal_scale = terrain.axis_scale[0].max(terrain.axis_scale[2]).max(1e-6);
+            let vertical_scale = terrain.axis_scale[1].max(1e-6);
+            // (prototype, transparent) -> (tree index, fade alpha)
+            let mut groups: Vec<Vec<(usize, f32)>> =
+                vec![Vec::new(); terrain.tree_prototype_info.len() * 2];
+            for (index, tree) in terrain.trees.iter().enumerate() {
+                if tree.prototype >= terrain.tree_prototype_info.len() {
+                    continue;
+                }
+                let (center, radius) = terrain.tree_bounds[index];
+                let distance = math::length([
+                    center[0] - view.eye[0],
+                    center[1] - view.eye[1],
+                    center[2] - view.eye[2],
+                ]);
+                if terrain.tree_distance > 0.0 && distance > terrain.tree_distance + radius {
+                    continue;
+                }
+                let Some(alpha) = tree_billboard_alpha(terrain, distance, tier) else {
+                    continue;
+                };
+                if alpha <= 0.0 {
+                    continue;
+                }
+                if !frustum.intersects_sphere(BoundingSphere { center, radius }) {
+                    continue;
+                }
+                let slot = tree.prototype * 2 + usize::from(alpha < 1.0);
+                groups[slot].push((index, alpha));
+            }
+            for (slot, group) in groups.iter().enumerate() {
+                if group.is_empty() {
+                    continue;
+                }
+                let prototype_index = slot / 2;
+                let transparent = slot % 2 == 1;
+                let info = &terrain.tree_prototype_info[prototype_index];
+                let bounds_width = (info.bounds_max[0] - info.bounds_min[0])
+                    .max(info.bounds_max[2] - info.bounds_min[2]);
+                let bounds_height = info.bounds_max[1] - info.bounds_min[1];
+                let has_image = info.billboard_texture.is_some() || info.billboard_group.is_some();
+                let (mode, cutoff) = if has_image {
+                    (0.0, info.billboard_cutoff.clamp(0.01, 0.99))
+                } else {
+                    (4.0, 0.5)
+                };
+                let instance_start = instances.len() as u32;
+                for &(index, alpha) in group {
+                    let tree = &terrain.trees[index];
+                    let local = &terrain.tree_local[index];
+                    // The billboard base sits at the prototype bounds'
+                    // bottom centre, placed by the tree's own matrix.
+                    let base_local = local.transform_point([
+                        (info.bounds_min[0] + info.bounds_max[0]) * 0.5,
+                        info.bounds_min[1],
+                        (info.bounds_min[2] + info.bounds_max[2]) * 0.5,
+                    ]);
+                    let base = terrain.transform.transform_point(base_local);
+                    let width = if bounds_width > 1e-4 {
+                        bounds_width * tree.width_scale.abs() * horizontal_scale
+                    } else {
+                        2.0 * tree.width_scale.abs() * horizontal_scale
+                    };
+                    let height = if bounds_height > 1e-4 {
+                        bounds_height * tree.height_scale.abs() * vertical_scale
+                    } else {
+                        4.0 * tree.height_scale.abs() * vertical_scale
+                    };
+                    let mut color = tree.color;
+                    for k in 0..4 {
+                        color[k] *= info.billboard_color[k];
+                    }
+                    if !has_image && info.billboard_color == [1.0; 4] {
+                        // Procedural silhouette with no material colour
+                        // to take: a plain foliage green.
+                        color = [color[0] * 0.2, color[1] * 0.45, color[2] * 0.2, color[3]];
+                    }
+                    color[3] *= alpha;
+                    instances.push(FoliageInstanceGpu {
+                        model: Mat4::from_trs(base, [0.0, 0.0, 0.0, 1.0], [1.0; 3]).0,
+                        color,
+                        params: [mode, width, height, cutoff],
+                    });
+                }
+                draws.push(FoliageDraw {
+                    instance_start,
+                    instance_count: group.len() as u32,
+                    index_count: 6,
+                    texture: info.billboard_texture,
+                    texture_group: info.billboard_group.clone(),
+                    geometry: FoliageGeometry::Quad,
+                    kind: FoliageKind::TreeBillboard,
+                    transparent,
+                });
+            }
+        }
+        if instances.is_empty() {
+            return Vec::new();
+        }
+        if instances.len() > self.foliage_instance_capacity.get() {
+            let new_cap = instances.len().next_power_of_two().max(1024);
+            *self.foliage_instance_buffer.borrow_mut() =
+                self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("foliage instances"),
+                    size: (new_cap * std::mem::size_of::<FoliageInstanceGpu>()) as u64,
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+            self.foliage_instance_capacity.set(new_cap);
+        }
+        {
+            let buffer = self.foliage_instance_buffer.borrow();
+            self.queue
+                .write_buffer(&buffer, 0, bytemuck::cast_slice(&instances));
+        }
+        draws
+    }
+
+    /// The foliage pipeline for `(format, transparent)`, built on first
+    /// use and cached. The opaque pipeline is alpha-cutout with depth
+    /// writes (grass, settled billboards); the transparent one blends
+    /// without depth writes for cross-fading tree billboards.
+    #[cfg(feature = "world")]
+    fn foliage_pipeline(
+        &self,
+        format: wgpu::TextureFormat,
+        transparent: bool,
+    ) -> wgpu::RenderPipeline {
+        let key = (format, transparent);
+        if let Some(pipeline) = self.foliage_pipelines.borrow().get(&key) {
+            return pipeline.clone();
+        }
+        let targets = [Some(wgpu::ColorTargetState {
+            format,
+            blend: Some(if transparent {
+                wgpu::BlendState::ALPHA_BLENDING
+            } else {
+                wgpu::BlendState::REPLACE
+            }),
+            write_mask: wgpu::ColorWrites::ALL,
+        })];
+        let attr = |format: wgpu::VertexFormat, offset: u64, location: u32| wgpu::VertexAttribute {
+            format,
+            offset,
+            shader_location: location,
+        };
+        let vertex_attrs = [
+            attr(wgpu::VertexFormat::Float32x3, 0, 0),
+            attr(wgpu::VertexFormat::Float32x2, 12, 1),
+        ];
+        let instance_attrs = [
+            attr(wgpu::VertexFormat::Float32x4, 0, 2),
+            attr(wgpu::VertexFormat::Float32x4, 16, 3),
+            attr(wgpu::VertexFormat::Float32x4, 32, 4),
+            attr(wgpu::VertexFormat::Float32x4, 48, 5),
+            attr(wgpu::VertexFormat::Float32x4, 64, 6),
+            attr(wgpu::VertexFormat::Float32x4, 80, 7),
+        ];
+        let vlayout = [
+            Some(wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<FoliageVertexGpu>() as u64,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &vertex_attrs,
+            }),
+            Some(wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<FoliageInstanceGpu>() as u64,
+                step_mode: wgpu::VertexStepMode::Instance,
+                attributes: &instance_attrs,
+            }),
+        ];
+        let pipeline = self
+            .device
+            .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(if transparent {
+                    "foliage blend"
+                } else {
+                    "foliage opaque"
+                }),
+                layout: Some(&self.foliage_pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &self.foliage_module,
+                    entry_point: Some("vs_foliage"),
+                    compilation_options: Default::default(),
+                    buffers: &vlayout,
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &self.foliage_module,
+                    entry_point: Some("fs_foliage"),
+                    compilation_options: Default::default(),
+                    targets: &targets,
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    // Foliage cards are visible from both sides.
+                    cull_mode: None,
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: Some(!transparent),
+                    depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState::default(),
+                }),
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            });
+        self.foliage_pipelines
+            .borrow_mut()
+            .insert(key, pipeline.clone());
+        pipeline
+    }
+
     /// The terrain surface pipeline for a format, shader mode and splat
     /// pass kind, compiled on first use. The first pass is opaque with
     /// depth writes; later passes add their splat contribution over the
@@ -9013,12 +10145,24 @@ impl GpuScene {
         }
     }
 
-    /// Number of parsed detail (grass) prototypes across all terrains;
-    /// detail evaluation is not reproduced yet.
+    /// Number of detail (grass) prototypes across all terrains.
     pub fn detail_prototype_count(&self) -> usize {
         #[cfg(feature = "world")]
         {
             self.terrains.iter().map(|t| t.detail_prototype_count).sum()
+        }
+        #[cfg(not(feature = "world"))]
+        {
+            0
+        }
+    }
+
+    /// Number of evaluated detail (grass) instances across all
+    /// terrains, before the quality tier's per-frame thinning.
+    pub fn detail_instance_count(&self) -> usize {
+        #[cfg(feature = "world")]
+        {
+            self.terrains.iter().map(|t| t.detail_instances.len()).sum()
         }
         #[cfg(not(feature = "world"))]
         {
@@ -11222,6 +12366,7 @@ mod tests {
             tree_prototypes: vec![TerrainTreePrototype {
                 parts: vec![tree_part],
                 bend_factor: 0.0,
+                ..Default::default()
             }],
             trees: (0..6)
                 .map(|i| TerrainTreeInstance {
@@ -11273,6 +12418,324 @@ mod tests {
             );
         }
     }
+    /// Trees draw as meshes near, as billboards past the billboard
+    /// distance (baked from the prototype mesh when no authored texture
+    /// exists, authored texture when it does), and both through the
+    /// cross-fade band.
+    #[cfg(feature = "world")]
+    #[test]
+    fn tree_billboards_draw_past_the_billboard_distance() {
+        use unity_render_core::model::{SubMesh, Texture};
+        use unity_render_core::world::{
+            Terrain, TerrainHeightmap, TerrainLayer, TerrainTreeInstance, TerrainTreePart,
+            TerrainTreePrototype,
+        };
+        let Ok(renderer) = Renderer::new() else {
+            return; // skip if no GPU adapter on CI
+        };
+        let solid = |rgba: [u8; 4]| Texture {
+            width: 4,
+            height: 4,
+            data: rgba.repeat(16),
+            name: String::new(),
+            srgb: true,
+        };
+        let cube = primitives::make_mesh(Primitive::Cube, 0, Mat4::identity());
+        let make_scene = |billboard_texture: Option<usize>, cross_fade: f32| {
+            let mut scene = RenderScene {
+                name: "tree billboards".into(),
+                materials: vec![Material {
+                    color: [0.0, 1.0, 0.0, 1.0],
+                    ..Default::default()
+                }],
+                textures: vec![solid([255, 0, 0, 255]), solid([30, 30, 90, 255])],
+                ..Default::default()
+            };
+            scene.world.terrains.push(Terrain {
+                heightmap: TerrainHeightmap {
+                    resolution: 17,
+                    scale: [1.0, 1.0, 1.0],
+                    heights: vec![0.0; 17 * 17],
+                },
+                layers: vec![TerrainLayer {
+                    diffuse: Some(1),
+                    tile_size: [16.0, 16.0],
+                    ..Default::default()
+                }],
+                tree_prototypes: vec![TerrainTreePrototype {
+                    parts: vec![TerrainTreePart {
+                        vertex_data: cube.vertex_data.clone(),
+                        vertex_count: cube.vertex_count,
+                        indices: cube.indices.clone(),
+                        submeshes: vec![SubMesh {
+                            index_start: 0,
+                            index_count: cube.indices.len() as u32,
+                            material: 0,
+                        }],
+                        transform: Mat4::from_trs(
+                            [0.0, 2.0, 0.0],
+                            [0.0, 0.0, 0.0, 1.0],
+                            [1.0, 4.0, 1.0],
+                        ),
+                        uv2: cube.uv2.clone(),
+                    }],
+                    billboard_texture,
+                    ..Default::default()
+                }],
+                trees: (0..3)
+                    .map(|i| TerrainTreeInstance {
+                        position: [0.45 + 0.05 * i as f32, 0.0, 0.5],
+                        rotation: 0.0,
+                        width_scale: 1.0,
+                        height_scale: 1.0,
+                        color: [1.0; 4],
+                        prototype: 0,
+                    })
+                    .collect(),
+                tree_distance: 200.0,
+                tree_billboard_distance: 10.0,
+                tree_cross_fade_length: cross_fade,
+                ..Default::default()
+            });
+            scene
+        };
+        let camera_at = |distance: f32| Camera {
+            target: [8.0, 2.0, 8.0],
+            yaw: 0.0,
+            pitch: 0.0,
+            distance,
+            fov: std::f32::consts::FRAC_PI_4,
+            near: 0.1,
+            far: 500.0,
+            ..Default::default()
+        };
+        let count = |pixels: &[u8], pred: fn(&[u8; 4]) -> bool| {
+            pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|px| pred(px))
+                .count()
+        };
+
+        // Baked billboard: near trees are meshes, far trees billboards
+        // carrying the prototype's green.
+        renderer.set_quality(QualityTier::High);
+        let gpu = renderer.upload(&make_scene(None, 0.0)).unwrap();
+        renderer
+            .render(&gpu, &camera_at(5.0), 0.0, 128, 128)
+            .unwrap();
+        let near = renderer.last_stats();
+        assert_eq!(near.tree_instances, 3, "near trees draw as meshes");
+        assert_eq!(near.tree_billboards, 0);
+        let pixels = renderer
+            .render(&gpu, &camera_at(30.0), 0.0, 128, 128)
+            .unwrap();
+        let far = renderer.last_stats();
+        assert_eq!(far.tree_instances, 0, "far trees leave the mesh path");
+        assert_eq!(far.tree_billboards, 3);
+        let green = count(&pixels, |px| px[1] > 80 && px[1] > px[0].saturating_add(30));
+        assert!(green > 20, "baked billboard pixels, got {green}");
+
+        // Authored billboard texture wins over the bake: red impostors
+        // for a green mesh.
+        let gpu = renderer.upload(&make_scene(Some(0), 0.0)).unwrap();
+        let pixels = renderer
+            .render(&gpu, &camera_at(30.0), 0.0, 128, 128)
+            .unwrap();
+        assert_eq!(renderer.last_stats().tree_billboards, 3);
+        let red = count(&pixels, |px| px[0] > 80 && px[0] > px[1].saturating_add(30));
+        assert!(red > 20, "authored billboard pixels, got {red}");
+
+        // Cross-fade band: mesh and billboard draw together.
+        let gpu = renderer.upload(&make_scene(None, 20.0)).unwrap();
+        renderer
+            .render(&gpu, &camera_at(20.0), 0.0, 128, 128)
+            .unwrap();
+        let fade = renderer.last_stats();
+        assert!(
+            fade.tree_instances > 0 && fade.tree_billboards > 0,
+            "cross-fade draws both, got mesh {} billboard {}",
+            fade.tree_instances,
+            fade.tree_billboards
+        );
+        renderer.set_quality(QualityTier::Low);
+    }
+
+    /// Terrain detail grass draws instanced crossed quads from the
+    /// painted density grid, the quality tier thins it, and a mesh
+    /// detail prototype instances its authored geometry.
+    #[cfg(feature = "world")]
+    #[test]
+    fn terrain_detail_grass_draws_pixels_and_thins_by_tier() {
+        use unity_render_core::model::{SubMesh, Texture};
+        use unity_render_core::world::{
+            Terrain, TerrainDetailInstance, TerrainDetailLayer, TerrainDetailPrototype,
+            TerrainHeightmap, TerrainLayer, TerrainTreePart,
+        };
+        let Ok(renderer) = Renderer::new() else {
+            return; // skip if no GPU adapter on CI
+        };
+        let solid = |rgba: [u8; 4]| Texture {
+            width: 4,
+            height: 4,
+            data: rgba.repeat(16),
+            name: String::new(),
+            srgb: true,
+        };
+        let camera = Camera {
+            target: [8.0, 0.0, 8.0],
+            yaw: 0.0,
+            pitch: 0.6,
+            distance: 20.0,
+            fov: std::f32::consts::FRAC_PI_4,
+            near: 0.1,
+            far: 500.0,
+            ..Default::default()
+        };
+        let flat_terrain = |detail_prototypes, detail_layers, detail_instances| Terrain {
+            heightmap: TerrainHeightmap {
+                resolution: 17,
+                scale: [1.0, 1.0, 1.0],
+                heights: vec![0.0; 17 * 17],
+            },
+            layers: vec![TerrainLayer {
+                diffuse: Some(1),
+                tile_size: [16.0, 16.0],
+                ..Default::default()
+            }],
+            detail_prototypes,
+            detail_layers,
+            detail_instances,
+            ..Default::default()
+        };
+
+        // Crossed-quad grass: an 8x8 density grid painted everywhere.
+        let mut scene = RenderScene {
+            name: "detail grass".into(),
+            materials: vec![Material::default()],
+            textures: vec![solid([0, 255, 0, 255]), solid([30, 30, 90, 255])],
+            ..Default::default()
+        };
+        scene.world.terrains.push(flat_terrain(
+            vec![TerrainDetailPrototype {
+                texture: Some(0),
+                min_width: 1.2,
+                max_width: 1.2,
+                min_height: 2.0,
+                max_height: 2.0,
+                healthy_color: [0.0, 1.0, 0.0, 1.0],
+                dry_color: [0.0, 1.0, 0.0, 1.0],
+                render_mode: 1,
+                ..Default::default()
+            }],
+            vec![TerrainDetailLayer {
+                prototype: 0,
+                resolution: 8,
+                densities: vec![4; 64],
+            }],
+            Vec::new(),
+        ));
+        let gpu = renderer.upload(&scene).unwrap();
+        assert_eq!(gpu.detail_prototype_count(), 1);
+        assert_eq!(gpu.detail_instance_count(), 256);
+
+        renderer.set_quality(QualityTier::Low);
+        renderer.render(&gpu, &camera, 0.0, 128, 128).unwrap();
+        let low = renderer.last_stats();
+        assert!(
+            low.detail_instances > 0 && low.detail_instances <= 64,
+            "Low thins to a quarter, got {}",
+            low.detail_instances
+        );
+        renderer.set_quality(QualityTier::High);
+        let pixels = renderer.render(&gpu, &camera, 0.0, 128, 128).unwrap();
+        let high = renderer.last_stats();
+        assert!(
+            high.detail_instances > low.detail_instances,
+            "High draws more ({}) than Low ({})",
+            high.detail_instances,
+            low.detail_instances
+        );
+        assert!(high.detail_draws >= 1);
+        let green = pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| px[1] > 100 && px[1] > px[0].saturating_add(30))
+            .count();
+        assert!(
+            green > 100,
+            "grass pixels should cover the centre, got {green}"
+        );
+
+        // Mesh detail: a magenta cube prototype placed explicitly.
+        let cube = primitives::make_mesh(Primitive::Cube, 0, Mat4::identity());
+        let mut scene = RenderScene {
+            name: "detail mesh".into(),
+            materials: vec![Material {
+                color: [1.0, 0.0, 1.0, 1.0],
+                ..Default::default()
+            }],
+            textures: vec![solid([0, 255, 0, 255]), solid([30, 30, 90, 255])],
+            ..Default::default()
+        };
+        let instances: Vec<TerrainDetailInstance> = (0..9)
+            .map(|i| TerrainDetailInstance {
+                position: [
+                    0.35 + 0.15 * (i % 3) as f32,
+                    0.0,
+                    0.35 + 0.15 * (i / 3) as f32,
+                ],
+                scale: 1.0,
+                color: [1.0; 4],
+                prototype: 0,
+            })
+            .collect();
+        scene.world.terrains.push(flat_terrain(
+            vec![TerrainDetailPrototype {
+                use_prototype_mesh: true,
+                min_width: 1.0,
+                max_width: 1.0,
+                min_height: 1.0,
+                max_height: 1.0,
+                render_mode: 2,
+                parts: vec![TerrainTreePart {
+                    vertex_data: cube.vertex_data.clone(),
+                    vertex_count: cube.vertex_count,
+                    indices: cube.indices.clone(),
+                    submeshes: vec![SubMesh {
+                        index_start: 0,
+                        index_count: cube.indices.len() as u32,
+                        material: 0,
+                    }],
+                    transform: Mat4::from_trs(
+                        [0.0, 0.5, 0.0],
+                        [0.0, 0.0, 0.0, 1.0],
+                        [1.0, 1.0, 1.0],
+                    ),
+                    uv2: cube.uv2.clone(),
+                }],
+                ..Default::default()
+            }],
+            Vec::new(),
+            instances,
+        ));
+        let gpu = renderer.upload(&scene).unwrap();
+        assert_eq!(gpu.detail_instance_count(), 9);
+        let pixels = renderer.render(&gpu, &camera, 0.0, 128, 128).unwrap();
+        let stats = renderer.last_stats();
+        assert_eq!(stats.detail_instances, 9);
+        let magenta = pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| px[0] > 80 && px[2] > 80 && px[1] < 80)
+            .count();
+        assert!(magenta > 20, "mesh detail pixels, got {magenta}");
+        renderer.set_quality(QualityTier::Low);
+    }
+
     /// ParticleSystems simulate deterministically at the frame time and
     /// draw as instanced billboards (alpha and additive), the quality tier
     /// caps the per-system count, a pinned particle time overrides the

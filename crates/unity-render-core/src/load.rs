@@ -3223,6 +3223,10 @@ struct PrefabWalk {
     renderers: Vec<(usize, i64, Renderer, Mat4)>,
     /// Renderer `(file, path id)`s excluded as non-highest LOD levels.
     lod_excluded: HashSet<(usize, i64)>,
+    /// Renderer `(file, path id)`s in the lowest LOD level, when the
+    /// prefab carries an `LODGroup` with more than one level: a tree
+    /// prototype's billboard impostor usually lives there.
+    lod_lowest: HashSet<(usize, i64)>,
     /// The prefab root's world matrix.
     root_world: Mat4,
 }
@@ -3242,6 +3246,7 @@ fn walk_prefab(
     let mut walk = PrefabWalk {
         renderers: Vec::new(),
         lod_excluded: HashSet::new(),
+        lod_lowest: HashSet::new(),
         root_world,
     };
     // Depth-first over GameObjects, bounded so a cyclic hierarchy in a
@@ -3301,13 +3306,17 @@ fn walk_prefab(
                 }
                 ids::LOD_GROUP => {
                     if let Ok(group) = comp_obj.typed::<UnityLodGroup>() {
-                        for lod in group.lods.iter().skip(1) {
+                        for (level, lod) in group.lods.iter().enumerate().skip(1) {
+                            let lowest = level + 1 == group.lods.len();
                             for renderer_ptr in &lod.renderers {
                                 if let Some(target) =
                                     resolver.resolve_opt(comp_obj.file_index, *renderer_ptr)
                                 {
-                                    walk.lod_excluded
-                                        .insert((target.file_index, target.path_id()));
+                                    let key = (target.file_index, target.path_id());
+                                    walk.lod_excluded.insert(key);
+                                    if lowest {
+                                        walk.lod_lowest.insert(key);
+                                    }
                                 }
                             }
                         }
@@ -3431,9 +3440,8 @@ fn tree_part(
 }
 
 /// Extract every `Terrain` in the bundle: heightmap, splat layers and alpha
-/// maps, tree prototypes (prefab geometry) and instances, and detail
-/// prototypes (parsed only — grass evaluation is future work, the painted
-/// patch data stays in the asset layer).
+/// maps, tree prototypes (prefab geometry) and instances, and the detail
+/// prototypes with their painted density layers / explicit instances.
 #[cfg(feature = "world")]
 fn add_terrains(resolver: &Resolver<'_>, out: &mut RenderScene, cache: &mut LoadCache) {
     use unity_asset_model::classes::terrain::{
@@ -3560,10 +3568,18 @@ fn add_terrains(resolver: &Resolver<'_>, out: &mut RenderScene, cache: &mut Load
             })
             .collect();
 
-        // Tree prototypes: the prefab's highest-LOD renderers as parts.
+        // Tree prototypes: the prefab's highest-LOD renderers as parts,
+        // plus the authored billboard impostor when the prefab carries
+        // one: a billboard-specific material slot anywhere in the
+        // prefab, else the main texture of a lowest-LOD renderer (the
+        // level Unity itself swaps to a billboard card). Without either,
+        // the renderer bakes a billboard from the parts at upload.
         let mut tree_prototypes = Vec::new();
         for prototype in &data.tree_prototypes {
             let mut parts = Vec::new();
+            let mut billboard_texture = None;
+            let mut billboard_color = [1.0; 4];
+            let mut billboard_cutoff = 0.5;
             if let Some(prefab) = prototype.prefab.filter(|p| !p.is_null()) {
                 let walk = walk_prefab(resolver, prefab, data_file);
                 let root_inverse = walk.root_world.inverse();
@@ -3577,10 +3593,59 @@ fn add_terrains(resolver: &Resolver<'_>, out: &mut RenderScene, cache: &mut Load
                         parts.push(part);
                     }
                 }
+                // Billboard discovery over every renderer material in
+                // the prefab, lowest-LOD ones included.
+                use unity_asset_model::classes::material::TexSlot;
+                let mut lowest_fallback = None;
+                for (file, path_id, renderer, _) in &walk.renderers {
+                    for material_ptr in &renderer.materials {
+                        if material_ptr.is_null() {
+                            continue;
+                        }
+                        let Ok(material) = resolver.typed::<Material>(*file, *material_ptr) else {
+                            continue;
+                        };
+                        if billboard_texture.is_none() {
+                            if let Some(ptr) = material.billboard_texture() {
+                                if let Some(index) =
+                                    texture(resolver, out, cache, Some(ptr), *file, true)
+                                {
+                                    billboard_texture = Some(index);
+                                    billboard_color = material.base_color();
+                                    billboard_cutoff = material.cutoff().clamp(0.01, 0.99);
+                                }
+                            }
+                        }
+                        if lowest_fallback.is_none() && walk.lod_lowest.contains(&(*file, *path_id))
+                        {
+                            if let Some(ptr) = material.texture_slot(TexSlot::Main) {
+                                if let Some(index) =
+                                    texture(resolver, out, cache, Some(ptr), *file, true)
+                                {
+                                    lowest_fallback = Some((
+                                        index,
+                                        material.base_color(),
+                                        material.cutoff().clamp(0.01, 0.99),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+                if billboard_texture.is_none() {
+                    if let Some((index, color, cutoff)) = lowest_fallback {
+                        billboard_texture = Some(index);
+                        billboard_color = color;
+                        billboard_cutoff = cutoff;
+                    }
+                }
             }
             tree_prototypes.push(crate::world::TerrainTreePrototype {
                 parts,
                 bend_factor: prototype.bend_factor,
+                billboard_texture,
+                billboard_color,
+                billboard_cutoff,
             });
         }
         let trees = data
@@ -3597,11 +3662,26 @@ fn add_terrains(resolver: &Resolver<'_>, out: &mut RenderScene, cache: &mut Load
             })
             .collect();
 
-        let detail_prototypes = data
-            .detail_database
-            .detail_prototypes
-            .iter()
-            .map(|d| crate::world::TerrainDetailPrototype {
+        // Detail prototypes, with the prefab parts of mesh details read
+        // the same way tree prototype parts are.
+        let mut detail_prototypes = Vec::new();
+        for d in &data.detail_database.detail_prototypes {
+            let mut parts = Vec::new();
+            if let Some(prefab) = d.prototype.filter(|p| !p.is_null()) {
+                let walk = walk_prefab(resolver, prefab, data_file);
+                let root_inverse = walk.root_world.inverse();
+                for (file, path_id, renderer, matrix) in &walk.renderers {
+                    if !renderer.enabled || walk.lod_excluded.contains(&(*file, *path_id)) {
+                        continue;
+                    }
+                    let transform = root_inverse.mul(matrix);
+                    if let Some(part) = tree_part(resolver, out, cache, renderer, *file, transform)
+                    {
+                        parts.push(part);
+                    }
+                }
+            }
+            detail_prototypes.push(crate::world::TerrainDetailPrototype {
                 texture: texture(resolver, out, cache, d.prototype_texture, data_file, true),
                 use_prototype_mesh: d.use_prototype_mesh,
                 min_width: d.min_width,
@@ -3617,8 +3697,85 @@ fn add_terrains(resolver: &Resolver<'_>, out: &mut RenderScene, cache: &mut Load
                     .map(|c| [c.r, c.g, c.b, c.a])
                     .unwrap_or([1.0; 4]),
                 render_mode: d.render_mode,
+                parts,
+                noise_spread: d.noise_spread,
+                density: d.density.unwrap_or(1.0),
+            });
+        }
+
+        // The painted detail data: per-patch density grids assembled into
+        // one whole-terrain grid per prototype, and/or explicit instances
+        // converted to terrain-normalised coordinates. The patch grid is
+        // `patch_count` per side (inferred from the patch list when the
+        // field is absent); patches are row-major over it.
+        let detail_db = &data.detail_database;
+        let patch_resolution = detail_db.patch_resolution.unwrap_or(0).max(0) as u32;
+        let patch_count = match detail_db.patch_count {
+            Some(count) if count > 0 => count as u32,
+            _ => (detail_db.patches.len() as f32).sqrt().ceil() as u32,
+        };
+        let layer_count = detail_prototypes.len();
+        let grid_resolution = patch_count * patch_resolution;
+        let mut detail_layers: Vec<crate::world::TerrainDetailLayer> = (0..layer_count)
+            .map(|prototype| crate::world::TerrainDetailLayer {
+                prototype,
+                resolution: grid_resolution,
+                densities: vec![0; (grid_resolution as usize) * (grid_resolution as usize)],
             })
             .collect();
+        let mut detail_instances = Vec::new();
+        for (patch_index, patch) in detail_db.patches.iter().enumerate() {
+            let patch_x = (patch_index as u32).checked_rem(patch_count).unwrap_or(0);
+            let patch_z = (patch_index as u32).checked_div(patch_count).unwrap_or(0);
+            match patch.data(patch_resolution as usize, layer_count) {
+                unity_asset_model::classes::terrain::DetailPatchData::Density(grids) => {
+                    for (layer, grid) in grids.iter().enumerate() {
+                        let Some(target) = detail_layers.get_mut(layer) else {
+                            continue;
+                        };
+                        let res = patch_resolution as usize;
+                        for z in 0..res {
+                            for x in 0..res {
+                                let gx = patch_x as usize * res + x;
+                                let gz = patch_z as usize * res + z;
+                                if gx < grid_resolution as usize && gz < grid_resolution as usize {
+                                    target.densities[gz * grid_resolution as usize + gx] =
+                                        grid[z * res + x];
+                                }
+                            }
+                        }
+                    }
+                }
+                unity_asset_model::classes::terrain::DetailPatchData::Instances(instances) => {
+                    for instance in instances {
+                        // Patch-normalised positions (0..=1) place inside
+                        // their patch; anything outside is already
+                        // terrain-normalised.
+                        let axis = |value: f32, patch: u32| -> f32 {
+                            if (0.0..=1.0).contains(&value) && patch_count > 0 {
+                                (patch as f32 + value) / patch_count as f32
+                            } else {
+                                value.clamp(0.0, 1.0)
+                            }
+                        };
+                        detail_instances.push(crate::world::TerrainDetailInstance {
+                            position: [
+                                axis(instance.position.x, patch_x),
+                                instance.position.y,
+                                axis(instance.position.z, patch_z),
+                            ],
+                            scale: instance.scale,
+                            color: instance.color.to_rgba_f32(),
+                            prototype: instance.layer,
+                        });
+                    }
+                }
+                unity_asset_model::classes::terrain::DetailPatchData::Empty => {}
+            }
+        }
+        // Layers that painted nothing carry no grass; drop them so the
+        // evaluator never walks an empty grid.
+        detail_layers.retain(|layer| layer.is_usable());
 
         let material = terrain
             .material_template
@@ -3644,11 +3801,17 @@ fn add_terrains(resolver: &Resolver<'_>, out: &mut RenderScene, cache: &mut Load
             tree_prototypes,
             trees,
             detail_prototypes,
+            detail_layers,
+            detail_instances,
+            detail_patch_resolution: patch_resolution,
+            detail_patch_count: patch_count,
+            detail_density: terrain.detail_object_density.unwrap_or(1.0),
             draw_heightmap: terrain.draw_heightmap,
             draw_trees: terrain.draw_trees_and_foliage,
             casts_shadow: terrain.casts_shadow(),
             tree_distance: terrain.tree_distance.unwrap_or(0.0),
             tree_billboard_distance: terrain.tree_billboard_distance.unwrap_or(0.0),
+            tree_cross_fade_length: terrain.tree_cross_fade_length.unwrap_or(0.0),
             detail_distance: terrain.detail_object_distance.unwrap_or(0.0),
             basemap_distance: terrain.splat_map_distance.unwrap_or(0.0),
             lightmap: terrain

@@ -127,6 +127,13 @@ pub const MIRROR_FRAGMENT: &str = "fs_mirror";
 #[cfg(feature = "world")]
 pub const SKYBOX: &str = include_str!("skybox.wgsl");
 
+/// The terrain foliage shader (`foliage.wgsl`): instanced detail grass
+/// (camera-facing billboards, crossed quads and prototype meshes) and
+/// far tree billboards, alpha-cutout with simple up-normal lighting and
+/// fog. Only compiled with the `world` feature.
+#[cfg(feature = "world")]
+pub const FOLIAGE: &str = include_str!("foliage.wgsl");
+
 /// The particle billboard/instanced-mesh shader (`particle.wgsl`):
 /// `ParticleSystem` particles simulated by `unity-scene`. Only compiled
 /// with the `world` feature.
@@ -353,6 +360,52 @@ impl QualityTier {
         }
     }
 
+    /// The fraction of painted terrain detail (grass) instances a frame
+    /// may draw. Detail instances carry a stable random threshold, so
+    /// thinning keeps an even spatial spread instead of a corner of the
+    /// terrain. Low keeps a quarter, Medium three fifths, High all.
+    pub fn detail_density_scale(self) -> f32 {
+        match self {
+            QualityTier::Low => 0.25,
+            QualityTier::Medium => 0.6,
+            QualityTier::High => 1.0,
+        }
+    }
+
+    /// The scale applied to a terrain's authored detail draw distance.
+    /// Grass is dense and small, so it is the first thing a low-spec
+    /// machine should stop drawing far away.
+    pub fn detail_distance_scale(self) -> f32 {
+        match self {
+            QualityTier::Low => 0.4,
+            QualityTier::Medium => 0.7,
+            QualityTier::High => 1.0,
+        }
+    }
+
+    /// The most terrain detail instances one frame may draw across all
+    /// terrains. This bounds the per-frame instance upload even when a
+    /// world painted millions of grass tufts.
+    pub fn max_detail_instances(self) -> usize {
+        match self {
+            QualityTier::Low => 4_000,
+            QualityTier::Medium => 20_000,
+            QualityTier::High => 60_000,
+        }
+    }
+
+    /// The scale applied to a terrain's authored tree billboard distance:
+    /// lower tiers swap full tree meshes for billboards sooner. A terrain
+    /// that authored no billboard distance keeps mesh trees at every
+    /// tier.
+    pub fn tree_billboard_distance_scale(self) -> f32 {
+        match self {
+            QualityTier::Low => 0.5,
+            QualityTier::Medium => 0.75,
+            QualityTier::High => 1.0,
+        }
+    }
+
     /// The fragment shader this tier reproduces with by default: lite at Low and Medium, PBR at High.
     pub fn default_shader_mode(self) -> ShaderMode {
         match self {
@@ -421,6 +474,18 @@ mod quality_tier_tests {
         assert_eq!(QualityTier::Low.max_mirrors(), 0);
         assert_eq!(QualityTier::Medium.max_mirrors(), 2);
         assert_eq!(QualityTier::High.max_mirrors(), 4);
+        assert_eq!(QualityTier::Low.detail_density_scale(), 0.25);
+        assert_eq!(QualityTier::Medium.detail_density_scale(), 0.6);
+        assert_eq!(QualityTier::High.detail_density_scale(), 1.0);
+        assert_eq!(QualityTier::Low.detail_distance_scale(), 0.4);
+        assert_eq!(QualityTier::Medium.detail_distance_scale(), 0.7);
+        assert_eq!(QualityTier::High.detail_distance_scale(), 1.0);
+        assert_eq!(QualityTier::Low.max_detail_instances(), 4_000);
+        assert_eq!(QualityTier::Medium.max_detail_instances(), 20_000);
+        assert_eq!(QualityTier::High.max_detail_instances(), 60_000);
+        assert_eq!(QualityTier::Low.tree_billboard_distance_scale(), 0.5);
+        assert_eq!(QualityTier::Medium.tree_billboard_distance_scale(), 0.75);
+        assert_eq!(QualityTier::High.tree_billboard_distance_scale(), 1.0);
     }
 
     #[test]

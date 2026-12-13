@@ -12,7 +12,7 @@
 //! Behind the `world` feature, like [`super::components`].
 
 use unity_render_core::math::{cross, length, normalize, Mat4};
-use unity_render_core::world::{Terrain, TerrainTreeInstance};
+use unity_render_core::world::{Terrain, TerrainDetailPrototype, TerrainTreeInstance};
 
 /// Cells per chunk side at the sampled step. 64 keeps a chunk at ~8k
 /// triangles full-density while a 1025-sample terrain stays at 256 chunks.
@@ -330,10 +330,202 @@ pub fn surface_normal(terrain: &Terrain, u: f32, v: f32) -> [f32; 3] {
     normalize(cross([0.0, dhdz, 1.0], [1.0, dhdx, 0.0]))
 }
 
+/// One evaluated detail (grass) instance, in terrain-local space, ready
+/// for the renderer to instance. `random01` is the instance's stable
+/// density-threshold value: a quality tier that draws a fraction of the
+/// painted density keeps the instances below that fraction, so thinning
+/// is spatially even instead of clumping at one corner.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DetailInstance {
+    /// Terrain-local position on the surface.
+    pub position: [f32; 3],
+    /// Index into [`Terrain::detail_prototypes`].
+    pub prototype: usize,
+    /// Quad/mesh width in terrain-local units.
+    pub width: f32,
+    /// Quad/mesh height in terrain-local units.
+    pub height: f32,
+    /// Yaw in radians (crossed-quad and mesh details; billboards ignore
+    /// it and face the camera).
+    pub rotation: f32,
+    /// Healthy/dry colour mix at this spot, linear RGBA.
+    pub color: [f32; 4],
+    /// Stable per-instance value in `0..1` for density thinning.
+    pub random01: f32,
+}
+
+/// The most instances one painted cell may spawn, whatever density byte
+/// it carries: bounds a corrupt or extreme paint job.
+pub const MAX_DETAIL_PER_CELL: u32 = 16;
+
+/// A splitmix64 hash of a few integers, as a value in `0..1`. Detail
+/// placement is a pure function of the painted data, so every frame (and
+/// every machine) grows the same grass.
+fn detail_hash(seed: u64) -> f32 {
+    let mut z = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^= z >> 31;
+    (z >> 40) as f32 / (1u64 << 24) as f32
+}
+
+fn detail_seed(layer: usize, x: u32, z: u32, ordinal: u32, salt: u64) -> u64 {
+    ((layer as u64) << 56)
+        ^ ((x as u64) << 32)
+        ^ ((z as u64) << 12)
+        ^ (ordinal as u64)
+        ^ salt.wrapping_mul(0x2545_f491_4f6c_dd1d)
+}
+
+/// The healthy/dry mix at normalised terrain coordinates: smooth value
+/// noise at the prototype's `noise_spread` scale, so dry patches form
+/// instead of per-instance salt-and-pepper.
+fn detail_color(prototype: &TerrainDetailPrototype, u: f32, v: f32) -> [f32; 4] {
+    let spread = prototype.noise_spread.abs().max(0.01);
+    let (x, z) = (u / spread, v / spread);
+    let (x0, z0) = (x.floor(), z.floor());
+    let (fx, fz) = (x - x0, z - z0);
+    let smooth = |t: f32| t * t * (3.0 - 2.0 * t);
+    let corner = |cx: f32, cz: f32| {
+        detail_hash(detail_seed(
+            0,
+            cx as i32 as u32,
+            cz as i32 as u32,
+            0,
+            0xC010,
+        ))
+    };
+    let noise = {
+        let a = corner(x0, z0);
+        let b = corner(x0 + 1.0, z0);
+        let c = corner(x0, z0 + 1.0);
+        let d = corner(x0 + 1.0, z0 + 1.0);
+        let (sx, sz) = (smooth(fx), smooth(fz));
+        (a * (1.0 - sx) + b * sx) * (1.0 - sz) + (c * (1.0 - sx) + d * sx) * sz
+    };
+    let mut color = [0.0; 4];
+    for k in 0..4 {
+        color[k] = prototype.healthy_color[k] * (1.0 - noise) + prototype.dry_color[k] * noise;
+    }
+    color
+}
+
+/// Evaluate a terrain's painted detail into drawable instances:
+/// density-grid cells spawn their painted count (scaled by the terrain
+/// and prototype density factors, capped per cell), jittered inside the
+/// cell with hashed size/rotation/colour, and explicit instances place
+/// as authored. At most `max_instances` come out (0 = no cap): when the
+/// paint job exceeds the cap, instances thin by their stable
+/// [`DetailInstance::random01`] so the survivors stay evenly spread.
+/// The renderer applies the quality tier's density/distance thinning on
+/// top of this list per frame.
+pub fn build_detail_instances(terrain: &Terrain, max_instances: usize) -> Vec<DetailInstance> {
+    if !terrain.has_detail() {
+        return Vec::new();
+    }
+    let size = terrain.heightmap.size();
+    let mut out: Vec<DetailInstance> = Vec::new();
+    let place = |out: &mut Vec<DetailInstance>,
+                 prototype_index: usize,
+                 u: f32,
+                 v: f32,
+                 scale: f32,
+                 tint: [f32; 4],
+                 seed: u64| {
+        let Some(prototype) = terrain.detail_prototypes.get(prototype_index) else {
+            return;
+        };
+        let size_t = detail_hash(seed ^ 0x512E);
+        let width = (prototype.min_width
+            + (prototype.max_width - prototype.min_width).abs() * size_t)
+            * scale;
+        let height = (prototype.min_height
+            + (prototype.max_height - prototype.min_height).abs() * detail_hash(seed ^ 0xBE17))
+            * scale;
+        let mut color = detail_color(prototype, u, v);
+        for k in 0..4 {
+            color[k] *= tint[k];
+        }
+        out.push(DetailInstance {
+            position: [
+                u.clamp(0.0, 1.0) * size[0],
+                terrain.heightmap.sample_uv(u, v) * size[1],
+                v.clamp(0.0, 1.0) * size[2],
+            ],
+            prototype: prototype_index,
+            width: width.max(0.0),
+            height: height.max(0.0),
+            rotation: detail_hash(seed ^ 0x807A) * std::f32::consts::TAU,
+            color,
+            random01: detail_hash(seed ^ 0x9A11),
+        });
+    };
+
+    for layer in &terrain.detail_layers {
+        if !layer.is_usable() {
+            continue;
+        }
+        let Some(prototype) = terrain.detail_prototypes.get(layer.prototype) else {
+            continue;
+        };
+        let density_scale = (terrain.detail_density * prototype.density).max(0.0);
+        let res = layer.resolution;
+        for z in 0..res {
+            for x in 0..res {
+                let painted = layer.densities[(z * res + x) as usize] as u32;
+                if painted == 0 {
+                    continue;
+                }
+                // Density scaling with stochastic rounding, so a 0.5
+                // scale halves sparse paint instead of erasing it.
+                let scaled = painted as f32 * density_scale;
+                let mut count = scaled.floor() as u32;
+                if detail_hash(detail_seed(layer.prototype, x, z, 0, 0xDE15)) < scaled.fract() {
+                    count += 1;
+                }
+                let count = count.min(MAX_DETAIL_PER_CELL);
+                for ordinal in 0..count {
+                    let seed = detail_seed(layer.prototype, x, z, ordinal, 0);
+                    let ju = detail_hash(seed ^ 0x1111);
+                    let jv = detail_hash(seed ^ 0x2222);
+                    let u = (x as f32 + ju) / res as f32;
+                    let v = (z as f32 + jv) / res as f32;
+                    place(&mut out, layer.prototype, u, v, 1.0, [1.0; 4], seed);
+                }
+            }
+        }
+    }
+    for (index, instance) in terrain.detail_instances.iter().enumerate() {
+        let seed = detail_seed(instance.prototype, index as u32, 0, 0, 0xE991);
+        place(
+            &mut out,
+            instance.prototype,
+            instance.position[0],
+            instance.position[2],
+            instance.scale.max(0.0),
+            instance.color,
+            seed,
+        );
+    }
+
+    if max_instances > 0 && out.len() > max_instances {
+        let keep = max_instances as f32 / out.len() as f32;
+        out.retain(|instance| instance.random01 < keep);
+        out.truncate(max_instances);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{build_terrain, chunk_lod, surface_normal, terrain_step, tree_instance_matrix};
-    use unity_render_core::world::{Terrain, TerrainHeightmap, TerrainTreeInstance};
+    use super::{
+        build_detail_instances, build_terrain, chunk_lod, surface_normal, terrain_step,
+        tree_instance_matrix,
+    };
+    use unity_render_core::world::{
+        Terrain, TerrainDetailInstance, TerrainDetailLayer, TerrainDetailPrototype,
+        TerrainHeightmap, TerrainTreeInstance,
+    };
 
     fn make_terrain(resolution: u32) -> Terrain {
         let heights = (0..resolution * resolution)
@@ -446,5 +638,62 @@ mod tests {
         assert!((tip[2] - 30.0).abs() < 1e-4, "tip {tip:?}");
         let normal = surface_normal(&terrain, 0.5, 0.5);
         assert!(normal[0] < 0.0 && normal[1] > 0.0 && normal[2] < 0.0);
+    }
+
+    #[test]
+    fn detail_density_spawns_jittered_instances_deterministically() {
+        let mut terrain = make_terrain(17);
+        terrain.detail_prototypes.push(TerrainDetailPrototype {
+            min_width: 0.5,
+            max_width: 1.0,
+            min_height: 0.5,
+            max_height: 1.5,
+            healthy_color: [0.0, 1.0, 0.0, 1.0],
+            dry_color: [1.0, 1.0, 0.0, 1.0],
+            ..Default::default()
+        });
+        // 4x4 grid: one cell painted with 3, one with 1, the rest empty.
+        let mut densities = vec![0u8; 16];
+        densities[5] = 3;
+        densities[10] = 1;
+        terrain.detail_layers.push(TerrainDetailLayer {
+            prototype: 0,
+            resolution: 4,
+            densities,
+        });
+        let instances = build_detail_instances(&terrain, 0);
+        assert_eq!(instances.len(), 4);
+        // Deterministic: the same paint grows the same grass.
+        assert_eq!(instances, build_detail_instances(&terrain, 0));
+        for instance in &instances {
+            assert!(instance.width >= 0.5 && instance.width <= 1.0);
+            assert!(instance.height >= 0.5 && instance.height <= 1.5);
+            assert!(instance.random01 >= 0.0 && instance.random01 < 1.0);
+            // On the surface: y is the heightmap height there.
+            let u = instance.position[0] / 16.0;
+            let v = instance.position[2] / 16.0;
+            let expected = terrain.heightmap.sample_uv(u, v) * 10.0;
+            assert!((instance.position[1] - expected).abs() < 1e-4);
+        }
+        // The cap thins evenly instead of truncating a corner.
+        let capped = build_detail_instances(&terrain, 2);
+        assert!(capped.len() <= 2 && !capped.is_empty());
+
+        // Explicit instances place as authored, scaled.
+        terrain.detail_layers.clear();
+        terrain.detail_instances.push(TerrainDetailInstance {
+            position: [0.5, 0.0, 0.25],
+            scale: 2.0,
+            ..Default::default()
+        });
+        let instances = build_detail_instances(&terrain, 0);
+        assert_eq!(instances.len(), 1);
+        assert_eq!(instances[0].position[0], 8.0);
+        assert_eq!(instances[0].position[2], 4.0);
+        assert!(instances[0].width >= 1.0 && instances[0].width <= 2.0);
+
+        // No paint, no grass.
+        terrain.detail_instances.clear();
+        assert!(build_detail_instances(&terrain, 0).is_empty());
     }
 }

@@ -1369,14 +1369,40 @@ pub struct TerrainTreePart {
     pub uv2: Vec<[f32; 2]>,
 }
 
-/// One tree prototype: the prefab parts every instance of this kind draws.
-#[derive(Debug, Clone, PartialEq, Default)]
+/// One tree prototype: the prefab parts every instance of this kind draws
+/// near, and the billboard impostor it draws far.
+#[derive(Debug, Clone, PartialEq)]
 pub struct TerrainTreePrototype {
     /// The prefab's drawable parts (highest LOD level only, when the prefab
     /// carries an `LODGroup`).
     pub parts: Vec<TerrainTreePart>,
     /// Wind bend amount (`m_BendFactor`; not evaluated yet).
     pub bend_factor: f32,
+    /// Authored billboard texture index into
+    /// [`crate::RenderScene::textures`], when the prototype prefab
+    /// carried one (a billboard-specific material slot, or the main
+    /// texture of its lowest LOD level). `None` means the renderer
+    /// bakes one from the mesh parts at upload, or falls back to a
+    /// procedural silhouette when there is nothing to bake.
+    pub billboard_texture: Option<usize>,
+    /// Tint multiplied over the billboard texture (the billboard
+    /// material's base colour; white for a baked billboard, whose
+    /// colours are already in the image).
+    pub billboard_color: [f32; 4],
+    /// Alpha cutoff for the billboard texture.
+    pub billboard_cutoff: f32,
+}
+
+impl Default for TerrainTreePrototype {
+    fn default() -> TerrainTreePrototype {
+        TerrainTreePrototype {
+            parts: Vec::new(),
+            bend_factor: 0.0,
+            billboard_texture: None,
+            billboard_color: [1.0; 4],
+            billboard_cutoff: 0.5,
+        }
+    }
 }
 
 impl TerrainTreePrototype {
@@ -1419,9 +1445,10 @@ impl Default for TerrainTreeInstance {
     }
 }
 
-/// One detail (grass) prototype, parsed but not yet evaluated: the painted
-/// patch data stays in the asset layer until grass rendering lands, so this
-/// is the definition a future evaluator will consume.
+/// One detail (grass) prototype: what one painted detail layer draws.
+/// The painted data itself is in [`Terrain::detail_layers`] (density
+/// grids) and [`Terrain::detail_instances`] (explicit placements);
+/// evaluation into drawable instances lives in `unity-scene`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TerrainDetailPrototype {
     /// Grass texture index into [`crate::RenderScene::textures`].
@@ -1442,6 +1469,14 @@ pub struct TerrainDetailPrototype {
     pub dry_color: [f32; 4],
     /// Unity `DetailRenderMode` (0 billboard, 1 grass, 2 vertex-lit mesh).
     pub render_mode: i32,
+    /// The prototype prefab's drawable parts, for mesh details
+    /// (`use_prototype_mesh`); empty for texture details.
+    pub parts: Vec<TerrainTreePart>,
+    /// `m_NoiseSpread`: how quickly the healthy/dry colour mix varies
+    /// across the terrain.
+    pub noise_spread: f32,
+    /// `m_Density` coverage factor (1 when the field is absent).
+    pub density: f32,
 }
 
 impl Default for TerrainDetailPrototype {
@@ -1456,13 +1491,83 @@ impl Default for TerrainDetailPrototype {
             healthy_color: [1.0; 4],
             dry_color: [1.0; 4],
             render_mode: 0,
+            parts: Vec::new(),
+            noise_spread: 0.1,
+            density: 1.0,
+        }
+    }
+}
+
+impl TerrainDetailPrototype {
+    /// Whether this prototype draws as a mesh (authored mesh parts)
+    /// rather than a textured quad.
+    pub fn is_mesh(&self) -> bool {
+        (self.use_prototype_mesh || self.render_mode == 2)
+            && self
+                .parts
+                .iter()
+                .any(|p| p.vertex_count > 0 && !p.indices.is_empty())
+    }
+}
+
+/// One painted detail layer: the density grid of one prototype over the
+/// whole terrain, assembled from the asset's per-patch grids by the
+/// loader. Row-major with `x` varying fastest; each byte is the number
+/// of instances painted in that cell.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct TerrainDetailLayer {
+    /// Index into [`Terrain::detail_prototypes`].
+    pub prototype: usize,
+    /// Cells per side over the whole terrain
+    /// (`patch_count * patch_resolution` as authored).
+    pub resolution: u32,
+    /// `resolution * resolution` density bytes.
+    pub densities: Vec<u8>,
+}
+
+impl TerrainDetailLayer {
+    /// Whether the grid is fully populated and paints anything.
+    pub fn is_usable(&self) -> bool {
+        self.resolution > 0
+            && self.densities.len() == (self.resolution as usize) * (self.resolution as usize)
+            && self.densities.iter().any(|d| *d > 0)
+    }
+
+    /// The total painted instance count before density scaling.
+    pub fn painted_count(&self) -> usize {
+        self.densities.iter().map(|d| *d as usize).sum()
+    }
+}
+
+/// One explicitly placed detail instance (the instance form of the
+/// painted patch data, already converted to terrain-normalised
+/// coordinates by the loader).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TerrainDetailInstance {
+    /// Normalised terrain coordinates (`x`/`z` across the terrain).
+    pub position: [f32; 3],
+    /// Scale multiplier on the prototype's size range.
+    pub scale: f32,
+    /// Instance colour.
+    pub color: [f32; 4],
+    /// Index into [`Terrain::detail_prototypes`].
+    pub prototype: usize,
+}
+
+impl Default for TerrainDetailInstance {
+    fn default() -> TerrainDetailInstance {
+        TerrainDetailInstance {
+            position: [0.0; 3],
+            scale: 1.0,
+            color: [1.0; 4],
+            prototype: 0,
         }
     }
 }
 
 /// A `Terrain`: a heightmap surface with splat-blended layers, instanced
-/// trees and (parsed-only) detail prototypes. Evaluation (mesh generation,
-/// tree placement) lives in `unity-scene`; this is only the data.
+/// trees and painted detail (grass). Evaluation (mesh generation, tree
+/// and detail placement) lives in `unity-scene`; this is only the data.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Terrain {
     /// Local-to-world matrix of the terrain's transform. The heightmap
@@ -1480,8 +1585,19 @@ pub struct Terrain {
     pub tree_prototypes: Vec<TerrainTreePrototype>,
     /// Placed trees.
     pub trees: Vec<TerrainTreeInstance>,
-    /// Detail prototypes (parsed only; grass is not drawn yet).
+    /// Detail prototypes the painted layers reference.
     pub detail_prototypes: Vec<TerrainDetailPrototype>,
+    /// Painted detail density layers, one per prototype that painted.
+    pub detail_layers: Vec<TerrainDetailLayer>,
+    /// Explicitly placed detail instances, when the patches carried the
+    /// instance form instead of density grids.
+    pub detail_instances: Vec<TerrainDetailInstance>,
+    /// Detail samples per patch side as authored (`m_PatchResolution`).
+    pub detail_patch_resolution: u32,
+    /// Patches per side as authored (`m_PatchCount`).
+    pub detail_patch_count: u32,
+    /// Overall detail density scale (`m_DetailObjectDensity`, 1 default).
+    pub detail_density: f32,
     /// `m_DrawHeightmap`.
     pub draw_heightmap: bool,
     /// `m_DrawTreesAndFoliage`.
@@ -1490,10 +1606,14 @@ pub struct Terrain {
     pub casts_shadow: bool,
     /// Trees draw within this distance (`m_TreeDistance`; 0 = unlimited).
     pub tree_distance: f32,
-    /// Past this distance Unity swaps trees for billboards
-    /// (`m_TreeBillboardDistance`); billboards are not drawn yet, the mesh
-    /// keeps drawing until `tree_distance`.
+    /// Past this distance trees draw as billboards
+    /// (`m_TreeBillboardDistance`; 0 = never, the mesh keeps drawing
+    /// until `tree_distance`).
     pub tree_billboard_distance: f32,
+    /// Distance past the billboard distance over which mesh trees
+    /// cross-fade into billboards (`m_TreeCrossFadeLength`; 0 = switch
+    /// immediately).
+    pub tree_cross_fade_length: f32,
     /// Detail draw distance (`m_DetailObjectDistance`).
     pub detail_distance: f32,
     /// Basemap distance (`m_SplatMapDistance`); the basemap itself is
@@ -1518,11 +1638,17 @@ impl Default for Terrain {
             tree_prototypes: Vec::new(),
             trees: Vec::new(),
             detail_prototypes: Vec::new(),
+            detail_layers: Vec::new(),
+            detail_instances: Vec::new(),
+            detail_patch_resolution: 0,
+            detail_patch_count: 0,
+            detail_density: 1.0,
             draw_heightmap: true,
             draw_trees: true,
             casts_shadow: true,
             tree_distance: 0.0,
             tree_billboard_distance: 0.0,
+            tree_cross_fade_length: 0.0,
             detail_distance: 0.0,
             basemap_distance: 0.0,
             lightmap: None,
@@ -1535,6 +1661,13 @@ impl Terrain {
     /// Whether the heightmap surface can draw.
     pub fn is_usable(&self) -> bool {
         self.draw_heightmap && self.heightmap.is_usable()
+    }
+
+    /// Whether any painted detail (density or explicit) can draw.
+    pub fn has_detail(&self) -> bool {
+        self.draw_trees
+            && (!self.detail_instances.is_empty()
+                || self.detail_layers.iter().any(TerrainDetailLayer::is_usable))
     }
 
     /// How many splat passes the surface needs (four layers per pass, at

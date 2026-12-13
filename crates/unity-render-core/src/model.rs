@@ -291,8 +291,16 @@ impl RenderScene {
                     if let Some(index) = &mut detail.texture {
                         *index += texture_offset;
                     }
+                    for part in &mut detail.parts {
+                        for submesh in &mut part.submeshes {
+                            submesh.material += material_offset;
+                        }
+                    }
                 }
                 for prototype in &mut terrain.tree_prototypes {
+                    if let Some(index) = &mut prototype.billboard_texture {
+                        *index += texture_offset;
+                    }
                     for part in &mut prototype.parts {
                         for submesh in &mut part.submeshes {
                             submesh.material += material_offset;
