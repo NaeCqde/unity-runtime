@@ -101,6 +101,29 @@ impl Class for Canvas {
     const CLASS_ID: i32 = ids::CANVAS;
 }
 
+/// How a [`Canvas`] is positioned and projected (`Canvas.renderMode`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum CanvasRenderMode {
+    /// Drawn directly in screen space on top of the 3D scene (`0`).
+    #[default]
+    ScreenSpaceOverlay,
+    /// Drawn in screen space at `plane_distance` in front of a camera (`1`).
+    ScreenSpaceCamera,
+    /// Placed in 3D world space using the canvas transform (`2`).
+    WorldSpace,
+}
+
+impl Canvas {
+    /// The render mode as an enum instead of the raw `m_RenderMode` int.
+    pub fn render_mode_kind(&self) -> CanvasRenderMode {
+        match self.render_mode {
+            1 => CanvasRenderMode::ScreenSpaceCamera,
+            2 => CanvasRenderMode::WorldSpace,
+            _ => CanvasRenderMode::ScreenSpaceOverlay,
+        }
+    }
+}
+
 /// A typed `CanvasRenderer` (class 222).
 #[derive(Clone, Debug, PartialEq)]
 pub struct CanvasRenderer {

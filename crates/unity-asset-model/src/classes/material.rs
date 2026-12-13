@@ -438,3 +438,295 @@ mod tests {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// Unity surface / shader policy
+//
+// The property-name rules a renderer needs to approximate a Unity material live here, next to the
+// typed sheet they read, so no consumer repeats Unity's naming conventions.
+// ---------------------------------------------------------------------------
+
+/// Which texture slot of a material a consumer wants, and the property names each shader family
+/// spells it under. The key lists live here so a renderer never repeats Unity's naming rules.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TexSlot {
+    /// Albedo / base colour map (`_MainTex`, `_BaseMap`, `_MainTexture`, `_Albedo`).
+    Main,
+    /// Normal map (`_BumpMap`, `_NormalMap`, `_BumpTex`, `_NormalTex`).
+    Normal,
+    /// Metallic / smoothness mask (`_MetallicGlossMap`, `_MaskMap`, `_SpecGlossMap`, `_SmoothnessMap`).
+    Mask,
+    /// Emission map (`_EmissionMap`, `_Emission`, `_EmissiveMap`, `_Emissive`).
+    Emission,
+}
+
+impl TexSlot {
+    /// The property names this slot is known under, in priority order.
+    pub fn keys(self) -> &'static [&'static str] {
+        match self {
+            TexSlot::Main => &["_MainTex", "_BaseMap", "_MainTexture", "_Albedo"],
+            TexSlot::Normal => &["_BumpMap", "_NormalMap", "_BumpTex", "_NormalTex"],
+            TexSlot::Mask => &[
+                "_MetallicGlossMap",
+                "_MaskMap",
+                "_SpecGlossMap",
+                "_SmoothnessMap",
+            ],
+            TexSlot::Emission => &["_EmissionMap", "_Emission", "_EmissiveMap", "_Emissive"],
+        }
+    }
+}
+
+/// How a material blends with what is behind it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SurfaceMode {
+    /// Writes depth, ignores alpha.
+    Opaque,
+    /// Discards fragments below the cutoff; still writes depth.
+    Cutout,
+    /// Blends with the background; drawn after opaque geometry.
+    Transparent,
+}
+
+impl Material {
+    /// The base colour: `_Color` (Standard), then `_BaseColor` / `_Base_Color` (URP/lilToon), else white.
+    pub fn base_color(&self) -> [f32; 4] {
+        self.saved
+            .color("_Color")
+            .or_else(|| self.saved.color("_BaseColor"))
+            .or_else(|| self.saved.color("_Base_Color"))
+            .map(|c| [c.r, c.g, c.b, c.a])
+            .unwrap_or([1.0, 1.0, 1.0, 1.0])
+    }
+
+    /// The texture of one slot: the first of its property names that carries a non-null reference.
+    pub fn texture_slot(&self, slot: TexSlot) -> Option<PPtr> {
+        slot.keys()
+            .iter()
+            .filter_map(|key| self.saved.tex_env(key))
+            .find(|t| !t.texture.is_null())
+            .map(|t| t.texture)
+    }
+
+    /// Whether the shader stores an emission map at all: the `_EMISSION` keyword for Standard and
+    /// URP, or the toon shaders' `_EnableEmission` / `_UseEmission` flag set to 1. Without this gate a
+    /// material whose shader keeps a white `_EmissionColor` but leaves emission off would glow.
+    pub fn emission_enabled(&self) -> bool {
+        self.valid_keywords
+            .iter()
+            .any(|k| k.eq_ignore_ascii_case("_EMISSION") || k.eq_ignore_ascii_case("EMISSION"))
+            || self.saved.int("_EnableEmission").is_some_and(|v| v == 1)
+            || self.saved.int("_UseEmission").is_some_and(|v| v == 1)
+    }
+
+    /// The emission colour with alpha forced to 1 (Unity shows emission unlit), or black when the
+    /// material does not enable emission.
+    pub fn emission_color(&self) -> [f32; 4] {
+        if !self.emission_enabled() {
+            return [0.0, 0.0, 0.0, 1.0];
+        }
+        self.saved
+            .color("_EmissionColor")
+            .or_else(|| self.saved.color("_EmissiveColor"))
+            .map(|c| [c.r, c.g, c.b, 1.0])
+            .unwrap_or([0.0, 0.0, 0.0, 1.0])
+    }
+
+    /// Metallic factor (`_Metallic`, default 0).
+    pub fn metallic(&self) -> f32 {
+        self.saved.float("_Metallic").unwrap_or(0.0)
+    }
+
+    /// Smoothness: `_Glossiness` (Standard) then `_Smoothness` (URP), default 0.5.
+    pub fn smoothness(&self) -> f32 {
+        self.saved
+            .float("_Glossiness")
+            .or_else(|| self.saved.float("_Smoothness"))
+            .unwrap_or(0.5)
+    }
+
+    /// Alpha cutoff (`_Cutoff`, default 0.5).
+    pub fn cutoff(&self) -> f32 {
+        self.saved.float("_Cutoff").unwrap_or(0.5)
+    }
+
+    /// The render queue: the material's own when it sets one, otherwise Unity's opaque default 2000.
+    pub fn render_queue(&self) -> i32 {
+        if self.custom_render_queue >= 0 {
+            return self.custom_render_queue;
+        }
+        2000
+    }
+
+    /// How this material blends: Standard spells the surface with `_Mode` (0 Opaque, 1 Cutout,
+    /// 2/3 Transparent), URP with `_Surface` plus `_AlphaClip`, lilToon with `_UseCutout`; a queue of
+    /// 3000 or above is what Unity draws after opaque geometry and therefore transparent.
+    pub fn surface_mode(&self) -> SurfaceMode {
+        match self.saved.int("_Mode").unwrap_or(-1) {
+            1 => SurfaceMode::Cutout,
+            2 | 3 => SurfaceMode::Transparent,
+            0 => SurfaceMode::Opaque,
+            _ => match self.saved.int("_Surface").unwrap_or(0) {
+                1 => SurfaceMode::Transparent,
+                _ if self.saved.int("_AlphaClip").is_some_and(|v| v == 1)
+                    || self.saved.int("_UseCutout").is_some_and(|v| v == 1) =>
+                {
+                    SurfaceMode::Cutout
+                }
+                _ if self.render_queue() >= 3000 => SurfaceMode::Transparent,
+                _ => SurfaceMode::Opaque,
+            },
+        }
+    }
+
+    /// A guess at the shader family from the property names the material carries. Kept for diagnostics
+    /// and for a host that wants to know how faithful an approximation is.
+    pub fn shader_family(&self) -> &'static str {
+        let has = |key: &str| self.saved.tex_env(key).is_some() || self.saved.float(key).is_some();
+        if has("_BaseMap") || has("_BaseColor") || has("_Smoothness") || has("_WorkflowMode") {
+            "Universal Render Pipeline/Lit"
+        } else if has("_UseCutout") || has("_ShadowColor") || has("_LightMinLimit") {
+            "lilToon"
+        } else if has("_RimColor") || has("_MatCapTex") {
+            "MToon"
+        } else {
+            "Standard"
+        }
+    }
+}
+
+#[cfg(test)]
+mod policy_tests {
+    use super::*;
+
+    fn material(sheet: PropertySheet, keywords: &[&str], queue: i32) -> Material {
+        Material {
+            name: String::new(),
+            shader: PPtr {
+                file_id: 0,
+                path_id: 0,
+            },
+            valid_keywords: keywords.iter().map(|k| k.to_string()).collect(),
+            lightmap_flags: 0,
+            custom_render_queue: queue,
+            saved: sheet,
+            rest: Residual::default(),
+        }
+    }
+
+    #[test]
+    fn base_color_falls_back_through_the_family_names() {
+        let m = material(PropertySheet::default(), &[], -1);
+        assert_eq!(m.base_color(), [1.0, 1.0, 1.0, 1.0]);
+        let mut sheet = PropertySheet::default();
+        sheet.colors.push((
+            "_BaseColor".to_string(),
+            Color {
+                r: 0.2,
+                g: 0.4,
+                b: 0.6,
+                a: 0.8,
+            },
+        ));
+        assert_eq!(material(sheet, &[], -1).base_color(), [0.2, 0.4, 0.6, 0.8]);
+    }
+
+    #[test]
+    fn texture_slot_picks_the_first_named_property() {
+        let mut sheet = PropertySheet::default();
+        sheet.tex_envs.push((
+            "_BumpMap".to_string(),
+            TexEnv {
+                texture: PPtr {
+                    file_id: 1,
+                    path_id: 7,
+                },
+                scale: Vec2 { x: 0.0, y: 0.0 },
+                offset: Vec2 { x: 0.0, y: 0.0 },
+            },
+        ));
+        let m = material(sheet, &[], -1);
+        assert_eq!(
+            m.texture_slot(TexSlot::Normal),
+            Some(PPtr {
+                file_id: 1,
+                path_id: 7
+            })
+        );
+        assert_eq!(m.texture_slot(TexSlot::Main), None);
+    }
+
+    #[test]
+    fn emission_is_gated_by_keyword_or_flag() {
+        let mut sheet = PropertySheet::default();
+        sheet.colors.push((
+            "_EmissionColor".to_string(),
+            Color {
+                r: 1.0,
+                g: 1.0,
+                b: 1.0,
+                a: 1.0,
+            },
+        ));
+        let off = material(sheet.clone(), &[], -1);
+        assert!(!off.emission_enabled());
+        assert_eq!(off.emission_color(), [0.0, 0.0, 0.0, 1.0]);
+        let on = material(sheet, &["_EMISSION"], -1);
+        assert!(on.emission_enabled());
+        assert_eq!(on.emission_color(), [1.0, 1.0, 1.0, 1.0]);
+    }
+
+    #[test]
+    fn surface_mode_follows_each_shaders_spelling() {
+        // Standard `_Mode`.
+        let mut sheet = PropertySheet::default();
+        sheet.ints.push(("_Mode".to_string(), 2));
+        assert_eq!(
+            material(sheet.clone(), &[], -1).surface_mode(),
+            SurfaceMode::Transparent
+        );
+        sheet.ints.clear();
+        sheet.ints.push(("_Mode".to_string(), 1));
+        assert_eq!(
+            material(sheet.clone(), &[], -1).surface_mode(),
+            SurfaceMode::Cutout
+        );
+        // URP `_Surface` plus `_AlphaClip`.
+        sheet.ints.clear();
+        sheet.ints.push(("_Surface".to_string(), 0));
+        sheet.ints.push(("_AlphaClip".to_string(), 1));
+        assert_eq!(
+            material(sheet.clone(), &[], -1).surface_mode(),
+            SurfaceMode::Cutout
+        );
+        // A queue of 3000 or above is transparent even without a mode property.
+        sheet.ints.clear();
+        assert_eq!(
+            material(sheet, &[], 3000).surface_mode(),
+            SurfaceMode::Transparent
+        );
+    }
+
+    #[test]
+    fn render_queue_defaults_to_opaque_2000() {
+        assert_eq!(
+            material(PropertySheet::default(), &[], -1).render_queue(),
+            2000
+        );
+        assert_eq!(
+            material(PropertySheet::default(), &[], 3500).render_queue(),
+            3500
+        );
+    }
+
+    #[test]
+    fn shader_family_reads_the_property_names() {
+        let mut sheet = PropertySheet::default();
+        assert_eq!(material(sheet.clone(), &[], -1).shader_family(), "Standard");
+        sheet.floats.push(("_BaseMap".to_string(), 1.0));
+        assert_eq!(
+            material(sheet, &[], -1).shader_family(),
+            "Universal Render Pipeline/Lit"
+        );
+    }
+}

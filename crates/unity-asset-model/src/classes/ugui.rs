@@ -41,9 +41,10 @@ pub enum UguiComponent {
 }
 
 /// Scaling mode of `CanvasScaler` (`CanvasScaler.ScaleMode`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum UiScaleMode {
     /// `0`: keep UI elements the same size in pixels regardless of screen size.
+    #[default]
     ConstantPixelSize,
     /// `1`: scale UI elements with screen size relative to `reference_resolution`.
     ScaleWithScreenSize,
@@ -52,9 +53,10 @@ pub enum UiScaleMode {
 }
 
 /// Screen matching mode of `CanvasScaler` (`CanvasScaler.ScreenMatchMode`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum ScreenMatchMode {
     /// `0`: blend between matching width (`0.0`) and height (`1.0`).
+    #[default]
     MatchWidthOrHeight,
     /// `1`: expand the canvas area so it is never smaller than the reference.
     Expand,
@@ -80,9 +82,10 @@ pub struct CanvasScaler {
 }
 
 /// Rendering mode of `UnityEngine.UI.Image` (`Image.Type`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum ImageType {
     /// `0`: stretch the whole sprite across the rect.
+    #[default]
     Simple,
     /// `1`: 9-slice using `Sprite::border`.
     Sliced,
@@ -93,9 +96,10 @@ pub enum ImageType {
 }
 
 /// Fill mode of a `Filled` `UnityEngine.UI.Image` (`Image.FillMethod`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum FillMethod {
     /// `0`: horizontal fill.
+    #[default]
     Horizontal,
     /// `1`: vertical fill.
     Vertical,
@@ -156,9 +160,10 @@ pub struct UiRawImage {
 }
 
 /// Nine-point alignment shared by Unity `TextAnchor`, layout groups and TMP text.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum TextAlignment {
     /// Upper-left (`0`).
+    #[default]
     UpperLeft,
     /// Upper-center (`1`).
     UpperCenter,
@@ -194,6 +199,28 @@ pub enum VerticalOverflow {
     Truncate,
     /// Allow text to extend past the vertical bounds (`1`).
     Overflow,
+}
+
+impl TextAlignment {
+    /// Horizontal anchor: `0` = left, `1` = center, `2` = right.
+    #[inline]
+    pub const fn horizontal(self) -> u8 {
+        match self {
+            Self::UpperLeft | Self::MiddleLeft | Self::LowerLeft => 0,
+            Self::UpperCenter | Self::MiddleCenter | Self::LowerCenter => 1,
+            Self::UpperRight | Self::MiddleRight | Self::LowerRight => 2,
+        }
+    }
+
+    /// Vertical anchor: `0` = upper, `1` = middle, `2` = lower.
+    #[inline]
+    pub const fn vertical(self) -> u8 {
+        match self {
+            Self::UpperLeft | Self::UpperCenter | Self::UpperRight => 0,
+            Self::MiddleLeft | Self::MiddleCenter | Self::MiddleRight => 1,
+            Self::LowerLeft | Self::LowerCenter | Self::LowerRight => 2,
+        }
+    }
 }
 
 /// Parsed fields of `UnityEngine.UI.Text` or `TMPro.TextMeshProUGUI`.
@@ -317,9 +344,10 @@ pub struct UiLayoutElement {
 }
 
 /// Specific `UnityEngine.UI.Selectable` subclass represented by [`UiSelectable`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum SelectableKind {
     /// `UnityEngine.UI.Button`.
+    #[default]
     Button,
     /// `UnityEngine.UI.Toggle`.
     Toggle,
