@@ -3,6 +3,22 @@
 //! Both shaders expose the same entry points (`vs_static`, `vs_skinned`, `fs`) and bind-group
 //! layout so switching between [`ShaderMode::Pbr`] and [`ShaderMode::Lite`] at runtime requires
 //! no re-upload of scene buffers or bind groups.
+//!
+//! # Which path renders what, and for which machine
+//!
+//! There are two rendering paths in this crate and they serve different hardware:
+//!
+//! - **The reproduction path** is the hand-written WGSL below (`sample.wgsl` as [`ShaderMode::Pbr`]
+//!   and `sample_lite.wgsl` as [`ShaderMode::Lite`]). It approximates Unity's own shading with the
+//!   renderer's own code, and it is the path meant for **low-spec machines**: it is built on the
+//!   lite shader, every family except a PBR-capable surface shader is approximated with lite, and
+//!   the heavy elements — extra lights, shadow maps, post-process — are gated by [`QualityTier`] and
+//!   off by default at [`QualityTier::Low`].
+//! - **The real-shader path** (Phase 5 equivalent) runs the asset's own shader: unity-asset parses
+//!   the Unity shader bytecode or SPIR-V and naga transpiles it to WGSL. naga 31.0.1 and the spirv
+//!   crate are already in the dependency tree through wgpu, so this needs no new dependency and no
+//!   C/C++ tool such as SPIRV-Cross. That path is for **machines with performance headroom**; until
+//!   it lands, [`QualityTier::High`] is what selects the heavier of the two reproduction shaders.
 
 /// Which fragment shading model the renderer uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -76,3 +92,109 @@ pub const UI_2D_VERTEX: &str = "vs_ui";
 
 /// 2D UI fragment entry point.
 pub const UI_2D_FRAGMENT: &str = "fs_ui";
+
+/// The quality tier of the reproduction path: how much shading work one frame is allowed to spend.
+///
+/// The reproduction path (the hand-written WGSL shaders in this crate) is the path meant for
+/// low-spec machines, so it defaults to [`QualityTier::Low`] and only spends more when a caller asks
+/// for a higher tier or forces a shader mode explicitly. The real-shader path — unity-asset parsing
+/// the asset's own shader and naga transpiling it to WGSL — is the path for machines with headroom;
+/// see the module docs of this file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum QualityTier {
+    /// Two extra lights, no shadow map sampling, no post-process, lite shading for every family.
+    #[default]
+    Low,
+    /// Four extra lights, shadow map sampling on, still lite shading unless a mode is forced.
+    Medium,
+    /// All eight extra lights, shadows on, and PBR shading allowed for PBR-capable surface shaders.
+    High,
+}
+
+impl QualityTier {
+    /// Parse a tier name from CLI flags or configuration (`low`, `medium`, `high`).
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "low" => Some(QualityTier::Low),
+            "medium" | "mid" => Some(QualityTier::Medium),
+            "high" => Some(QualityTier::High),
+            _ => None,
+        }
+    }
+
+    /// How many scene lights beyond the key light one frame may carry into the shader block.
+    pub fn max_lights(self) -> usize {
+        match self {
+            QualityTier::Low => 2,
+            QualityTier::Medium => 4,
+            QualityTier::High => super::renderer::MAX_LIGHTS,
+        }
+    }
+
+    /// Whether the shadow map is sampled at all. At [`QualityTier::Low`] the renderer writes the
+    /// existing "shadows off" flag instead of recompiling anything, so the PCF branch costs nothing.
+    pub fn shadows(self) -> bool {
+        match self {
+            QualityTier::Low => false,
+            QualityTier::Medium | QualityTier::High => true,
+        }
+    }
+
+    /// Whether post-process passes run. Nothing implements them yet; the knob exists so the call
+    /// sites are in place when bloom and tone mapping land, and it is off at every tier today.
+    pub fn post_process(self) -> bool {
+        false
+    }
+
+    /// The fragment shader this tier reproduces with by default: lite at Low and Medium, PBR at High.
+    pub fn default_shader_mode(self) -> ShaderMode {
+        match self {
+            QualityTier::Low | QualityTier::Medium => ShaderMode::Lite,
+            QualityTier::High => ShaderMode::Pbr,
+        }
+    }
+}
+
+impl std::fmt::Display for QualityTier {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let name = match self {
+            QualityTier::Low => "low",
+            QualityTier::Medium => "medium",
+            QualityTier::High => "high",
+        };
+        f.write_str(name)
+    }
+}
+
+#[cfg(test)]
+mod quality_tier_tests {
+    use super::{QualityTier, ShaderMode};
+
+    #[test]
+    fn the_tier_table_is_the_documented_one() {
+        assert_eq!(QualityTier::default(), QualityTier::Low);
+        assert_eq!(QualityTier::Low.max_lights(), 2);
+        assert_eq!(QualityTier::Medium.max_lights(), 4);
+        assert_eq!(QualityTier::High.max_lights(), 8);
+        assert!(!QualityTier::Low.shadows());
+        assert!(QualityTier::Medium.shadows());
+        assert!(QualityTier::High.shadows());
+        assert!(!QualityTier::Low.post_process());
+        assert!(!QualityTier::Medium.post_process());
+        assert!(!QualityTier::High.post_process());
+        assert_eq!(QualityTier::Low.default_shader_mode(), ShaderMode::Lite);
+        assert_eq!(QualityTier::Medium.default_shader_mode(), ShaderMode::Lite);
+        assert_eq!(QualityTier::High.default_shader_mode(), ShaderMode::Pbr);
+    }
+
+    #[test]
+    fn names_parse_and_display_round_trip() {
+        assert_eq!(QualityTier::from_name("low"), Some(QualityTier::Low));
+        assert_eq!(QualityTier::from_name("MEDIUM"), Some(QualityTier::Medium));
+        assert_eq!(QualityTier::from_name(" mid "), Some(QualityTier::Medium));
+        assert_eq!(QualityTier::from_name("high"), Some(QualityTier::High));
+        assert_eq!(QualityTier::from_name("ultra"), None);
+        assert_eq!(QualityTier::Low.to_string(), "low");
+        assert_eq!(QualityTier::High.to_string(), "high");
+    }
+}

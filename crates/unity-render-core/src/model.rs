@@ -278,6 +278,11 @@ pub struct Material {
     /// The shader name the material came from, e.g. `Universal Render Pipeline/Lit` or
     /// `lilToon` — kept so a caller can see how faithfully the material is being approximated.
     pub shader: String,
+    /// The family [`ShaderFamily::from_shader_name`] classified [`Self::shader`] into. The quality
+    /// tiers and the reproduction path use this to decide whether a material gets the heavy
+    /// metallic-roughness shader or the lightweight one; [`ShaderFamily::Other`] (the default) is
+    /// treated as lite unless a caller forces the heavy path.
+    pub family: ShaderFamily,
     /// Whether the surface is opaque, cutout or transparent.
     pub surface: Surface,
     /// The render queue, used to sort transparent surfaces.
@@ -299,6 +304,80 @@ pub enum Surface {
     Cutout,
     /// Blends with the backdrop, sorted back to front, no depth write.
     Transparent,
+}
+
+/// Which family of Unity shader a material came from, decided from its shader name.
+///
+/// The renderer does not run Unity's own shader code on the reproduction path; it approximates each
+/// material with one of its two hand-written shaders. This enum is the input to that decision: the
+/// approximation quality tiers map families onto [`crate::model::Material`] shading modes, and the
+/// lightweight (lite) reproduction path treats every family except a PBR-capable surface shader as
+/// lite by default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ShaderFamily {
+    /// A lit surface shader: Unity's built-in `Standard`, URP/Lit or an equivalent physically based
+    /// surface. The only family the heavy metallic-roughness path is used for.
+    #[default]
+    Other,
+    /// A standard or surface shader (`Standard`, `Universal Render Pipeline/Lit`, legacy diffuse).
+    Standard,
+    /// An avatar/toon shader family (`lilToon`, NRP and similar): outline passes, toon ramps and
+    /// many extra uniforms that the reproduction path does not model, so it stays lite.
+    Toon,
+    /// A particle shader (`Particles/...`): additive or alpha-blended billboards, never PBR.
+    Particle,
+    /// uGUI or text rendering (`UI/Default`, TextMeshPro): flat unlit quads with vertex colour.
+    UiOrText,
+    /// A skybox or cubemap background shader: drawn as environment, never lit like a mesh.
+    Skybox,
+    /// An explicitly unlit shader: emits its colour and emission only.
+    Unlit,
+}
+
+impl ShaderFamily {
+    /// Classify a Unity shader name into a family.
+    ///
+    /// Matching is case-insensitive substring matching over the name, most specific pattern first:
+    /// toon and particle names are recognised before the generic surface-shader patterns so that
+    /// `lilToon/New Lit Instance` does not land in [`ShaderFamily::Standard`] just because it says
+    /// "Lit". Anything unrecognised is [`ShaderFamily::Other`], which the tiers treat like a custom
+    /// shader: lite unless the caller forces the heavy path.
+    pub fn from_shader_name(name: &str) -> ShaderFamily {
+        let n = name.to_ascii_lowercase();
+        if n.contains("liltoons")
+            || n.contains("liltoon")
+            || n.contains("nrp/")
+            || n.contains("toon")
+        {
+            return ShaderFamily::Toon;
+        }
+        if n.starts_with("particles/") || n.contains("particle") || n.contains("billboard") {
+            return ShaderFamily::Particle;
+        }
+        if n.starts_with("ui/")
+            || n.contains("textmeshpro")
+            || n.contains("ugui")
+            || n.contains("screen space - default")
+        {
+            return ShaderFamily::UiOrText;
+        }
+        if n.contains("skybox") || n.contains("6 sides") || n.contains("cubemap") {
+            return ShaderFamily::Skybox;
+        }
+        if n.contains("unlit") {
+            return ShaderFamily::Unlit;
+        }
+        if n == "standard"
+            || n.starts_with("universal render pipeline/lit")
+            || n.starts_with("legacy shaders/")
+            || n.contains("/lit")
+            || n.contains("specular")
+            || n.contains("physically based")
+        {
+            return ShaderFamily::Standard;
+        }
+        ShaderFamily::Other
+    }
 }
 
 /// A texture: the pixels the renderer samples.
@@ -378,4 +457,93 @@ pub fn trimmed_bounds(positions: impl Iterator<Item = [f32; 3]>) -> ([f32; 3], [
         max[axis] = values[high];
     }
     (min, max)
+}
+
+#[cfg(test)]
+mod shader_family_tests {
+    use super::ShaderFamily;
+
+    #[test]
+    fn toon_families_win_over_the_generic_lit_pattern() {
+        // "lilToon/New Lit Instance" contains "Lit", so the specific patterns must come first.
+        assert_eq!(
+            ShaderFamily::from_shader_name("lilToon/LTC"),
+            ShaderFamily::Toon
+        );
+        assert_eq!(
+            ShaderFamily::from_shader_name("lilToon/New Lit Instance"),
+            ShaderFamily::Toon
+        );
+        assert_eq!(
+            ShaderFamily::from_shader_name("NRP/Outline"),
+            ShaderFamily::Toon
+        );
+        assert_eq!(
+            ShaderFamily::from_shader_name("Custom/Toon Ramp"),
+            ShaderFamily::Toon
+        );
+    }
+
+    #[test]
+    fn particles_ui_skybox_and_unlit_are_recognised() {
+        assert_eq!(
+            ShaderFamily::from_shader_name("Particles/Standard Unlit"),
+            ShaderFamily::Particle
+        );
+        assert_eq!(
+            ShaderFamily::from_shader_name("UI/Default"),
+            ShaderFamily::UiOrText
+        );
+        assert_eq!(
+            ShaderFamily::from_shader_name("TextMeshPro/Mobile/Distance Field"),
+            ShaderFamily::UiOrText
+        );
+        assert_eq!(
+            ShaderFamily::from_shader_name("Skybox/6 Sides"),
+            ShaderFamily::Skybox
+        );
+        assert_eq!(
+            ShaderFamily::from_shader_name("Hidden/VRCShadow/Cube Blend"),
+            ShaderFamily::Other
+        );
+        assert_eq!(
+            ShaderFamily::from_shader_name("Unlit/Color"),
+            ShaderFamily::Unlit
+        );
+    }
+
+    #[test]
+    fn surface_shaders_land_in_standard() {
+        assert_eq!(
+            ShaderFamily::from_shader_name("Standard"),
+            ShaderFamily::Standard
+        );
+        assert_eq!(
+            ShaderFamily::from_shader_name("Universal Render Pipeline/Lit"),
+            ShaderFamily::Standard
+        );
+        assert_eq!(
+            ShaderFamily::from_shader_name("Legacy Shaders/Diffuse"),
+            ShaderFamily::Standard
+        );
+    }
+
+    #[test]
+    fn unknown_names_fall_back_to_other_and_matching_is_case_insensitive() {
+        assert_eq!(ShaderFamily::from_shader_name(""), ShaderFamily::Other);
+        assert_eq!(
+            ShaderFamily::from_shader_name("mystery/shader 42"),
+            ShaderFamily::Other
+        );
+        assert_eq!(
+            ShaderFamily::from_shader_name("STANDARD"),
+            ShaderFamily::Standard
+        );
+        assert_eq!(
+            ShaderFamily::from_shader_name("ui/default"),
+            ShaderFamily::UiOrText
+        );
+        // The default variant is Other, so a material literal that forgets the field stays lite.
+        assert_eq!(ShaderFamily::default(), ShaderFamily::Other);
+    }
 }

@@ -25,14 +25,14 @@ use unity_render_core::culling::{
     select_lod, simplify_indices, vertical_projection_scale, BoundingSphere, Frustum, LodSettings,
 };
 use unity_render_core::math::{self, Mat4};
-use unity_render_core::model::{Material, RenderLayer, RenderScene, Surface};
+use unity_render_core::model::{Material, RenderLayer, RenderScene, ShaderFamily, Surface};
 use unity_render_core::ui::{UiDrawList, UiTexture};
 use unity_scene::anim;
 use unity_scene::skin;
 use unity_scene::ugui::{GlyphAtlas, UguiEvent, UguiInteractionState, UguiLayout, UguiScene};
 use wgpu::util::DeviceExt;
 
-use crate::shaders::{self, ShaderMode};
+use crate::shaders::{self, QualityTier, ShaderMode};
 
 /// The format the offscreen path draws into: sRGB, so the shader works in linear and the hardware
 /// converts on write.
@@ -228,7 +228,7 @@ impl WorldGlobals {
 }
 
 /// The most lights one frame carries into the shader; extras are dropped with a warning at upload.
-const MAX_LIGHTS: usize = 8;
+pub(crate) const MAX_LIGHTS: usize = 8;
 
 /// Uniform parameters for the foveated composite pass (`foveate_composite.wgsl`).
 #[repr(C)]
@@ -321,6 +321,11 @@ pub struct Renderer {
     palette_flat: RefCell<Vec<f32>>,
     /// Runtime-switchable shading model (`Pbr` or `Lite`).
     shader_mode: Cell<ShaderMode>,
+    /// The reproduction-path quality tier: light cap, shadow gating and the default shader mode.
+    quality: Cell<QualityTier>,
+    /// An explicit shader-mode override set through [`Renderer::set_shader_mode`]; `None` means the
+    /// tier and the materials' families decide every pass.
+    shader_override: Cell<Option<ShaderMode>>,
     /// Runtime-switchable frustum culling and distance LOD settings.
     lod_settings: Cell<LodSettings>,
     /// Runtime-switchable foveated rendering config (applied to `RenderLayer::World` only).
@@ -426,9 +431,35 @@ impl Renderer {
         self.shader_mode.get()
     }
 
-    /// Switch between [`ShaderMode::Pbr`] and [`ShaderMode::Lite`] at runtime.
+    /// Switch between [`ShaderMode::Pbr`] and [`ShaderMode::Lite`] at runtime. This is an explicit
+    /// override: it wins over the quality tier and over the materials' families until cleared with
+    /// [`Renderer::clear_shader_override`], which puts the decision back on the tier.
     pub fn set_shader_mode(&self, mode: ShaderMode) {
+        self.shader_override.set(Some(mode));
         self.shader_mode.set(mode);
+    }
+
+    /// Drop an explicit [`Renderer::set_shader_mode`] override so the quality tier and the materials'
+    /// families choose the shading model again.
+    pub fn clear_shader_override(&self) {
+        self.shader_override.set(None);
+        self.shader_mode
+            .set(self.quality.get().default_shader_mode());
+    }
+
+    /// Current reproduction-path quality tier (light cap, shadows, post-process, default mode).
+    pub fn quality(&self) -> QualityTier {
+        self.quality.get()
+    }
+
+    /// Set the reproduction-path quality tier at runtime. Lowering a tier caps the lights carried into
+    /// the shader block and stops shadow sampling; raising it to [`QualityTier::High`] additionally
+    /// allows PBR shading for PBR-capable surface shaders when no mode override is set.
+    pub fn set_quality(&self, tier: QualityTier) {
+        self.quality.set(tier);
+        if self.shader_override.get().is_none() {
+            self.shader_mode.set(tier.default_shader_mode());
+        }
     }
 
     /// Current frustum culling and distance LOD settings.
@@ -1094,7 +1125,9 @@ impl Renderer {
             instance_scratch: RefCell::new(Vec::with_capacity(initial_cap)),
             palette: RefCell::new(Vec::new()),
             palette_flat: RefCell::new(Vec::new()),
-            shader_mode: Cell::new(ShaderMode::Pbr),
+            shader_mode: Cell::new(QualityTier::default().default_shader_mode()),
+            quality: Cell::new(QualityTier::default()),
+            shader_override: Cell::new(None),
             lod_settings: Cell::new(LodSettings::default()),
             foveation: Cell::new(FoveationConfig::disabled()),
             ugui_enabled: Cell::new(true),
@@ -1151,6 +1184,7 @@ impl Renderer {
 
         // One GPU bind group per scene material, plus a trailing default fallback.
         let mut materials = Vec::with_capacity(scene.materials.len() + 1);
+        let mut material_families = Vec::with_capacity(scene.materials.len() + 1);
         for mat in &scene.materials {
             materials.push(self.material_group(
                 mat,
@@ -1159,6 +1193,7 @@ impl Renderer {
                 &white_linear,
                 &flat_normal,
             ));
+            material_families.push(mat.family);
         }
         let default_mat_idx = materials.len();
         materials.push(self.material_group(
@@ -1168,6 +1203,9 @@ impl Renderer {
             &white_linear,
             &flat_normal,
         ));
+        // The fallback group shades an unlabelled material, so it counts as an unknown family and the
+        // tiers keep it on the lite reproduction shader.
+        material_families.push(ShaderFamily::Other);
 
         let mut geometries: Vec<GpuGeometry> = Vec::new();
         let mut geo_by_id: HashMap<(u64, RenderLayer), usize> = HashMap::new();
@@ -1425,6 +1463,7 @@ impl Renderer {
             world_lights_forward,
             #[cfg(feature = "world")]
             world_fog,
+            material_families,
             _shadow_texture: shadow_texture,
         })
     }
@@ -2071,6 +2110,7 @@ impl Renderer {
         clear: bool,
     ) -> FrameStats {
         let is_ui = layer == RenderLayer::Ui;
+        let tier = self.quality.get();
         self.queue.write_buffer(
             &self.globals_buffer,
             0,
@@ -2083,10 +2123,10 @@ impl Renderer {
                 shadow: [
                     1.0 / SHADOW_SIZE as f32,
                     0.0012,
-                    if is_ui { 0.0 } else { 1.0 },
+                    shadow_enabled_flag(is_ui, tier),
                     0.0,
                 ],
-                world: world_globals_for(scene),
+                world: world_globals_for(scene, tier.max_lights()),
             }),
         );
 
@@ -2170,7 +2210,7 @@ impl Renderer {
         }
 
         let instance_buf = self.instance_buffer.borrow();
-        let shader_mode = self.shader_mode.get();
+        let shader_mode = self.pass_shader_mode(scene, &batch_plans, &skinned_plans, tier);
 
         let color_load = if clear {
             wgpu::LoadOp::Clear(wgpu::Color {
@@ -2309,6 +2349,43 @@ impl Renderer {
         }
         self.queue.submit(Some(encoder.finish()));
         stats
+    }
+
+    /// Choose the fragment shader for one pass of [`Self::draw_into`].
+    ///
+    /// An explicit [`Self::set_shader_mode`] override wins outright. Otherwise the quality tier sets
+    /// the baseline — lite at [`QualityTier::Low`] and [`QualityTier::Medium`] whatever the materials
+    /// are — and only [`QualityTier::High`] may reach PBR, and then only when every material this pass
+    /// draws belongs to a PBR-capable surface family ([`ShaderFamily::Standard`]). Toon, particle, uGUI,
+    /// skybox and unlit families stay on the lite reproduction shader at every tier, which is what keeps
+    /// a low-spec machine cheap on avatar-heavy scenes where most materials are not surface shaders.
+    fn pass_shader_mode(
+        &self,
+        scene: &GpuScene,
+        batch_plans: &[[(u32, u32); 3]],
+        skinned_plans: &[(usize, u32)],
+        tier: QualityTier,
+    ) -> ShaderMode {
+        // The scan covers every batch and skinned mesh rather than only the culled ones, so the choice
+        // stays stable for a whole frame instead of flipping as instances leave the frustum.
+        let families = scene
+            .static_batches
+            .iter()
+            .enumerate()
+            .filter(|(batch_idx, _)| {
+                let plan = &batch_plans[*batch_idx];
+                !(plan[0].1 == 0 && plan[1].1 == 0 && plan[2].1 == 0)
+            })
+            .flat_map(|(_, batch)| batch.submeshes.iter())
+            .filter_map(|sub| scene.material_families.get(sub.material).copied())
+            .chain(skinned_plans.iter().flat_map(|&(mesh_idx, _)| {
+                scene.skinned_meshes[mesh_idx]
+                    .submeshes
+                    .iter()
+                    .filter_map(|sub| scene.material_families.get(sub.material).copied())
+            }));
+        let has_geometry = !scene.static_batches.is_empty() || !skinned_plans.is_empty();
+        pass_mode_for(tier, self.shader_override.get(), families, has_geometry)
     }
 
     /// Draw `views` (one for mono, two for stereo) at time `time`, returning one RGBA8 image per
@@ -3514,6 +3591,7 @@ fn quat_rotate(q: [f32; 4], v: [f32; 3]) -> [f32; 3] {
 }
 
 /// The four per-light arrays plus the fog record the shader block carries out of one scene.
+#[cfg(feature = "world")]
 type WorldSnapshot = (
     Vec<[f32; 4]>,
     Vec<[f32; 4]>,
@@ -3521,13 +3599,6 @@ type WorldSnapshot = (
     Vec<[f32; 4]>,
     [f32; 8],
 );
-
-/// Builds without the `world` feature: nothing to pack, and the shader block stays all-zero.
-/// Builds without the `world` feature: nothing to pack, and the shader block stays all-zero.
-#[cfg(not(feature = "world"))]
-fn pack_world_snapshot(_scene: &unity_render_core::model::RenderScene) -> WorldSnapshot {
-    (Vec::new(), Vec::new(), Vec::new(), Vec::new(), [0.0f32; 8])
-}
 
 /// Pack a scene's lights and fog into the four per-light arrays and the eight-float fog record the
 /// shader block carries. Pure on purpose: the upload path and the tests share this one function so
@@ -3591,15 +3662,19 @@ fn pack_world_snapshot(scene: &unity_render_core::model::RenderScene) -> WorldSn
 }
 
 /// Builds the shader block from already-packed arrays; shared by upload and the tests.
+#[cfg(feature = "world")]
 fn world_block_from_packed(
     pos: &[[f32; 4]],
     color: &[[f32; 4]],
     cone: &[[f32; 4]],
     forward: &[[f32; 4]],
     fog: &[f32; 8],
+    max_lights: usize,
 ) -> WorldGlobals {
     let mut world = WorldGlobals::zeroed();
-    let count = pos.len().min(MAX_LIGHTS);
+    // The quality tier caps how many lights one frame may carry, on top of the hard shader limit, so a
+    // low-spec machine shades two lights instead of eight without re-uploading anything.
+    let count = pos.len().min(MAX_LIGHTS).min(max_lights.max(1));
     world.lights_pos[..count].copy_from_slice(&pos[..count]);
     world.lights_color[..count].copy_from_slice(&color[..count]);
     world.lights_cone[..count].copy_from_slice(&cone[..count]);
@@ -3610,7 +3685,52 @@ fn world_block_from_packed(
     world
 }
 
-fn world_globals_for(scene: &GpuScene) -> WorldGlobals {
+/// The `shadow.z` component written into [`Globals`] for one pass.
+///
+/// Both reproduction shaders early-out on this component (`sample.wgsl` and `sample_lite.wgsl`
+/// return an unshadowed factor when it is below 0.5), so a tier without shadows costs nothing beyond
+/// one float and needs no shader recompile. The UI layer never samples the shadow map at all.
+pub(crate) fn shadow_enabled_flag(is_ui: bool, tier: QualityTier) -> f32 {
+    if is_ui || !tier.shadows() {
+        0.0
+    } else {
+        1.0
+    }
+}
+
+/// Decide which reproduction shader one draw pass uses.
+///
+/// An explicit override wins outright. Otherwise the quality tier sets the baseline — lite at Low
+/// and Medium whatever the materials are — and only High may reach PBR, then only when every material
+/// this pass draws belongs to [`ShaderFamily::Standard`]. Toon, particle, uGUI, skybox and unlit
+/// families stay on the lite shader at every tier, which is what keeps an avatar-heavy scene cheap on
+/// a low-spec machine where most materials are not surface shaders.
+pub(crate) fn pass_mode_for(
+    tier: QualityTier,
+    override_mode: Option<ShaderMode>,
+    drawn_families: impl IntoIterator<Item = ShaderFamily>,
+    has_geometry: bool,
+) -> ShaderMode {
+    if let Some(mode) = override_mode {
+        return mode;
+    }
+    if tier.default_shader_mode() == ShaderMode::Lite {
+        return ShaderMode::Lite;
+    }
+    let mut pbr_only = true;
+    for family in drawn_families {
+        if family != ShaderFamily::Standard {
+            pbr_only = false;
+        }
+    }
+    if pbr_only && has_geometry {
+        ShaderMode::Pbr
+    } else {
+        ShaderMode::Lite
+    }
+}
+
+fn world_globals_for(scene: &GpuScene, max_lights: usize) -> WorldGlobals {
     #[cfg(feature = "world")]
     {
         world_block_from_packed(
@@ -3619,11 +3739,12 @@ fn world_globals_for(scene: &GpuScene) -> WorldGlobals {
             &scene.world_lights_cone,
             &scene.world_lights_forward,
             &scene.world_fog,
+            max_lights,
         )
     }
     #[cfg(not(feature = "world"))]
     {
-        let _ = scene;
+        let _ = (scene, max_lights);
         WorldGlobals::zeroed()
     }
 }
@@ -3633,6 +3754,10 @@ pub struct GpuScene {
     static_batches: Vec<GpuStaticBatch>,
     skinned_meshes: Vec<GpuSkinnedMesh>,
     materials: Vec<GpuMaterial>,
+    /// The [`ShaderFamily`] of every material above, in the same order plus one trailing entry for
+    /// the default fallback group. The draw path reads this to decide per pass whether the heavy
+    /// PBR reproduction shader is allowed at all (see `Renderer::pass_shader_mode`).
+    material_families: Vec<ShaderFamily>,
     has_ui_layer: bool,
     ui_scene_groups: Vec<wgpu::BindGroup>,
     ugui: Option<UguiScene>,
@@ -3991,7 +4116,7 @@ mod tests {
         assert_eq!(pos[0][3], 2.0, "point lights carry kind flag 2");
         assert_eq!(color[0][3], 12.0, "range travels in colour.w");
 
-        let block = world_block_from_packed(&pos, &color, &cone, &forward, &fog);
+        let block = world_block_from_packed(&pos, &color, &cone, &forward, &fog, MAX_LIGHTS);
         assert_eq!(block.count_and_flags[0], 1.0);
         assert_eq!(
             block.fog_color[3], 1.0,
@@ -4005,11 +4130,146 @@ mod tests {
         // byte-identical to the pre-world-lighting shader path.
         let bare = primitive_grid_scene(1, Primitive::Cube);
         let (bpos, bcolor, bcone, bforward, bfog) = pack_world_snapshot(&bare);
-        let bare_block = world_block_from_packed(&bpos, &bcolor, &bcone, &bforward, &bfog);
+        let bare_block =
+            world_block_from_packed(&bpos, &bcolor, &bcone, &bforward, &bfog, MAX_LIGHTS);
         assert_eq!(bare_block.count_and_flags[0], 0.0);
         // The default fog colour still travels, but its enabled flag is off so the shader ignores it.
         assert_eq!(bare_block.fog_color[3], 0.0);
         assert_eq!(bare_block.lights_pos[7], [0.0; 4]);
+    }
+
+    #[cfg(feature = "world")]
+    #[test]
+    fn quality_tiers_cap_the_light_block_and_zero_the_unused_slots() {
+        use unity_render_core::world::{FogMode, Light, LightKind};
+
+        let mut scene = primitive_grid_scene(1, Primitive::Cube);
+        for i in 0..5 {
+            scene.world.lights.push(Light {
+                kind: if i % 2 == 0 {
+                    LightKind::Point
+                } else {
+                    LightKind::Spot
+                },
+                color: [1.0, 1.0, 1.0, 1.0],
+                intensity: 1.0 + i as f32,
+                range: 8.0,
+                spot_angle_deg: 30.0,
+                inner_spot_angle_deg: 20.0,
+                position: [i as f32, 1.0, 0.0],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+                casts_shadows: false,
+            });
+        }
+        scene.world.fog.mode = FogMode::Linear;
+
+        let (pos, color, cone, forward, fog) = pack_world_snapshot(&scene);
+        assert_eq!(
+            pos.len(),
+            5,
+            "the snapshot carries every light the scene has"
+        );
+
+        // The tier cap is applied inside the pure packing function, so upload and tests share it.
+        for (tier, expected) in [
+            (QualityTier::Low, 2usize),
+            (QualityTier::Medium, 4),
+            (QualityTier::High, MAX_LIGHTS.min(5)),
+        ] {
+            let block =
+                world_block_from_packed(&pos, &color, &cone, &forward, &fog, tier.max_lights());
+            assert_eq!(
+                block.count_and_flags[0] as usize, expected,
+                "{tier} carries {expected} lights"
+            );
+            assert_eq!(
+                block.lights_pos[expected], [0.0; 4],
+                "{tier} zeroes slot {expected}"
+            );
+            assert_eq!(block.lights_color[expected], [0.0; 4]);
+            assert_eq!(block.lights_cone[expected], [0.0; 4]);
+            assert_eq!(block.lights_forward[expected], [0.0; 4]);
+        }
+
+        // A tier above the hard shader limit still clamps to MAX_LIGHTS rather than overflowing.
+        let over = world_block_from_packed(&pos, &color, &cone, &forward, &fog, MAX_LIGHTS + 3);
+        assert_eq!(over.count_and_flags[0] as usize, MAX_LIGHTS.min(5));
+    }
+
+    #[test]
+    fn shadow_sampling_follows_the_tier_and_never_runs_for_ui() {
+        // Low writes the existing "shadows off" flag instead of recompiling anything.
+        assert_eq!(shadow_enabled_flag(false, QualityTier::Low), 0.0);
+        assert_eq!(shadow_enabled_flag(false, QualityTier::Medium), 1.0);
+        assert_eq!(shadow_enabled_flag(false, QualityTier::High), 1.0);
+        // The UI layer is drawn without a shadow map at every tier.
+        assert_eq!(shadow_enabled_flag(true, QualityTier::High), 0.0);
+    }
+
+    #[test]
+    fn pass_mode_selection_table_covers_every_tier_and_family() {
+        use unity_render_core::model::ShaderFamily;
+
+        // An explicit override wins at every tier and for every family.
+        assert_eq!(
+            pass_mode_for(QualityTier::Low, Some(ShaderMode::Pbr), [], true),
+            ShaderMode::Pbr
+        );
+        assert_eq!(
+            pass_mode_for(
+                QualityTier::High,
+                Some(ShaderMode::Lite),
+                [ShaderFamily::Standard],
+                true
+            ),
+            ShaderMode::Lite
+        );
+
+        // Low and Medium are lite whatever the materials are.
+        assert_eq!(
+            pass_mode_for(QualityTier::Low, None, [ShaderFamily::Standard], true),
+            ShaderMode::Lite
+        );
+        assert_eq!(
+            pass_mode_for(QualityTier::Medium, None, [ShaderFamily::Standard], true),
+            ShaderMode::Lite
+        );
+
+        // High reaches PBR only when everything drawn is a standard surface shader.
+        assert_eq!(
+            pass_mode_for(
+                QualityTier::High,
+                None,
+                [ShaderFamily::Standard, ShaderFamily::Standard],
+                true
+            ),
+            ShaderMode::Pbr
+        );
+        for family in [
+            ShaderFamily::Toon,
+            ShaderFamily::Particle,
+            ShaderFamily::UiOrText,
+            ShaderFamily::Skybox,
+            ShaderFamily::Unlit,
+            ShaderFamily::Other,
+        ] {
+            assert_eq!(
+                pass_mode_for(
+                    QualityTier::High,
+                    None,
+                    [ShaderFamily::Standard, family],
+                    true
+                ),
+                ShaderMode::Lite,
+                "{family:?} keeps the frame on the lite reproduction shader even at high"
+            );
+        }
+
+        // No geometry means no reason to spend the heavy path.
+        assert_eq!(
+            pass_mode_for(QualityTier::High, None, [], false),
+            ShaderMode::Lite
+        );
     }
 
     #[test]

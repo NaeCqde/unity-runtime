@@ -1,6 +1,11 @@
 // Lightweight shader (Lambert + Blinn-Phong + hemispheric ambient + 3x3 PCF shadow map) with
 // GPU instancing and GPU skinning. Shares the exact same bind-group layout as `sample.wgsl` so the
 // renderer can switch between PBR and Lite at zero resource cost.
+//
+// This is the reproduction path's low-spec shader: it never runs Unity's own shader code, it spends
+// at most [`LITE_MAX_LIGHTS`] scene lights per fragment with cheap distance attenuation, no shadow
+// sampling for those extras, and no post-process pass at all. Heavy elements are gated by the
+// renderer's quality tier before they ever reach this file.
 
 // The scene-wide lighting extras: up to 8 lights beyond the single key light plus fog. Every field
 // is zero when the input carried none, which keeps shading identical to the pre-world-lighting path.
@@ -28,7 +33,7 @@ struct Globals {
     light_dir: vec4<f32>,
     params: vec4<f32>,
     shadow: vec4<f32>,
-    // Scene lights and fog; the lite shader reads only the fog block from it.
+    // Scene lights and fog; the lite shader reads fog plus at most LITE_MAX_LIGHTS of the light array.
     world: WorldGlobals,
 };
 
@@ -137,6 +142,61 @@ fn shadow_factor(world: vec3<f32>) -> f32 {
     return lit / 9.0;
 }
 
+// How many scene lights the lite path evaluates per fragment. The renderer caps the uploaded count
+// to this as well at QualityTier::Low, so the loop bound and the buffer contents agree.
+const LITE_MAX_LIGHTS: u32 = 2u;
+
+/// Cheap diffuse plus Blinn-Phong specular from up to [`LITE_MAX_LIGHTS`] scene lights.
+///
+/// Deliberately cheaper than `sample.wgsl`'s loop: no shadow term for these extras, no normal maps,
+/// no energy compensation, and a linear-by-range falloff instead of an inverse-square one. Kind flags
+/// match WorldGlobals: 0 spot, 1 directional, 2 point, 3 rectangle (treated as point here).
+fn scene_lights(world_pos: vec3<f32>, n: vec3<f32>, v: vec3<f32>) -> vec3<f32> {
+    let count = min(u32(globals.world.count_and_flags.x), LITE_MAX_LIGHTS);
+    var acc = vec3<f32>(0.0);
+    for (var i = 0u; i < count; i++) {
+        let kind = globals.world.lights_pos[i].w;
+        let lp = globals.world.lights_pos[i].xyz;
+        let radiance = globals.world.lights_color[i];
+        let range = radiance.w;
+        var attenuation = 1.0;
+        var l_dir = vec3<f32>(0.0);
+
+        if (kind > 0.5 && kind < 1.5) {
+            // Directional: forward axis points along the light's travel direction.
+            l_dir = normalize(-globals.world.lights_forward[i].xyz);
+        } else {
+            // Point / spot / rectangle all fall off from their position; a zero range means unlimited.
+            let to_light = lp - world_pos;
+            let dist = length(to_light);
+            l_dir = to_light / max(dist, 1e-4);
+            if (range > 0.0) {
+                attenuation = clamp(1.0 - dist / range, 0.0, 1.0);
+                attenuation = attenuation * attenuation;
+            }
+            if (kind < 0.5) {
+                // Spot cone: full inside the inner angle, fading to zero at the outer angle.
+                let axis = normalize(globals.world.lights_forward[i].xyz);
+                let cos_angle = dot(-l_dir, axis);
+                let outer_cos = cos(globals.world.lights_cone[i].x);
+                let inner_cos = cos(globals.world.lights_cone[i].y);
+                let cone = smoothstep(outer_cos, inner_cos, cos_angle);
+                attenuation = attenuation * cone;
+            }
+        }
+
+        let ndl = max(dot(n, l_dir), 0.0);
+        if (ndl <= 0.0 || attenuation <= 0.0) {
+            continue;
+        }
+        let h = normalize(l_dir + v);
+        let shininess = mix(4.0, 64.0, clamp(mat.params.w, 0.0, 1.0));
+        let spec = pow(max(dot(n, h), 0.0), shininess) * 0.2;
+        acc = acc + radiance.rgb * attenuation * (ndl + spec);
+    }
+    return acc;
+}
+
 @fragment
 fn fs(in: VsOut) -> @location(0) vec4<f32> {
     let base = mat.tint * textureSample(base_tex, base_sampler, in.uv);
@@ -165,7 +225,10 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
     let h = normalize(l + v);
     let spec = pow(max(dot(n, h), 0.0), shininess) * direct * 0.2;
 
-    let color = base.rgb * (ambient + direct) + vec3<f32>(spec) + mat.emission.rgb;
+    // The key light stays shadowed and analytic; scene lights add on top without any shadow term so a
+    // low-spec machine pays one extra loop of at most LITE_MAX_LIGHTS iterations instead of more.
+    let extra = scene_lights(in.world, n, v);
+    let color = base.rgb * (ambient + direct) + base.rgb * extra + vec3<f32>(spec) + mat.emission.rgb;
     if (mat.emission.w > 0.5) {
         return vec4<f32>(color, base.a);
     }

@@ -24,7 +24,8 @@
 //! - `[` / `]` (or `-` / `=`): adjust movement speed
 //! - `1`..`7`: camera viewpoint presets (Front, Back, Left, Right, Top, Bottom, Isometric)
 //! - Left drag: orbit; Right / Middle / Shift+Left drag: pan; Wheel: zoom; `R`: refocus
-//! - `P`: toggle shader (`Pbr` <-> `Lite`); `F`: toggle foveated rendering (World only); `U`: toggle uGUI
+//! - `P`: toggle shader (`Pbr` <-> `Lite`) on top of the quality tier's default; `F`: toggle
+//!   foveated rendering (World only); `U`: toggle uGUI
 //! - `C`: toggle frustum culling; `L`: toggle distance LOD; `I`: print render stats
 //! - `F11` borderless, `Alt+Enter` exclusive, `F10` windowed, `Space` pause, `Esc` quit
 
@@ -37,7 +38,7 @@ use unity_render_core::culling::LodSettings;
 use unity_render_core::model::RenderScene;
 use unity_render_core::ui::UiDrawList;
 use unity_render_gpu::renderer::GpuScene;
-use unity_render_gpu::{wgpu, FoveationConfig, FrameStats, Renderer, ShaderMode};
+use unity_render_gpu::{wgpu, FoveationConfig, FrameStats, QualityTier, Renderer, ShaderMode};
 use unity_scene::ugui::{UguiEvent, UguiInteractionState};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
@@ -71,8 +72,14 @@ pub struct Options {
     /// A host that embeds the viewer — a game, a tool with its own input — sets this to `false` and
     /// drives [`Camera`] and the renderer itself; the window then only opens, resizes and draws.
     pub controls: bool,
-    /// Initial shading model (`ShaderMode::Pbr` or `ShaderMode::Lite`).
+    /// Initial shading model (`ShaderMode::Pbr` or `ShaderMode::Lite`). This is an explicit
+    /// override: it wins over [`Self::quality`]’s default mode until the host clears it with
+    /// [`Renderer::clear_shader_override`].
     pub shader: ShaderMode,
+    /// Initial reproduction-path quality tier: how many scene lights a frame may carry, whether the
+    /// shadow map is sampled and whether PBR shading is allowed at all. Defaults to
+    /// [`QualityTier::Low`] because this path is the one meant for low-spec machines.
+    pub quality: QualityTier,
     /// Initial frustum culling and distance LOD settings.
     pub lod: LodSettings,
     /// Initial foveated rendering configuration (applied to `RenderLayer::World` only; UI stays
@@ -91,6 +98,7 @@ impl Default for Options {
             speed: 1.0,
             controls: true,
             shader: ShaderMode::Pbr,
+            quality: QualityTier::Low,
             lod: LodSettings::default(),
             foveation: FoveationConfig::disabled(),
             ugui: true,
@@ -228,6 +236,7 @@ where
         options,
         mode: options.mode,
         shader: options.shader,
+        quality: options.quality,
         lod: options.lod,
         foveation: options.foveation,
         ugui_enabled: options.ugui,
@@ -270,6 +279,7 @@ struct App<'a, H> {
     options: Options,
     mode: ScreenMode,
     shader: ShaderMode,
+    quality: QualityTier,
     lod: LodSettings,
     foveation: FoveationConfig,
     ugui_enabled: bool,
@@ -298,20 +308,19 @@ struct App<'a, H> {
 
 impl<H: CustomUiHandler> App<'_, H> {
     fn window_title(&self) -> String {
+        // The tier is shown beside the mode because at low and medium the mode is forced to lite by
+        // the tier, and a reader of the title bar should be able to tell an override from a default.
+        let mut parts = vec![
+            format!("quality={}", self.quality),
+            format!("shader={}", self.shader.as_str()),
+        ];
         if self.foveation.is_active() {
-            format!(
-                "unity-render — {} [{} | foveated {:.0}%]",
-                self.scene.name,
-                self.shader.as_str(),
-                self.foveation.outer_scale * 100.0,
-            )
-        } else {
-            format!(
-                "unity-render — {} [{}]",
-                self.scene.name,
-                self.shader.as_str()
-            )
+            parts.push(format!(
+                "foveated {:.0}%",
+                self.foveation.outer_scale * 100.0
+            ));
         }
+        format!("unity-render — {} [{}]", self.scene.name, parts.join(" | "))
     }
 
     /// Create the window, the surface and the GPU copy of the scene.
@@ -324,6 +333,7 @@ impl<H: CustomUiHandler> App<'_, H> {
             ));
         let window = Arc::new(event_loop.create_window(attributes)?);
         let (renderer, surface, mut config) = Renderer::for_surface(window.clone())?;
+        renderer.set_quality(self.quality);
         renderer.set_shader_mode(self.shader);
         renderer.set_lod_settings(self.lod);
         renderer.set_foveation(self.foveation);
@@ -564,6 +574,7 @@ impl<H: CustomUiHandler> App<'_, H> {
 
     fn sync_renderer_settings(&self) {
         if let Some(state) = self.state.as_ref() {
+            state.renderer.set_quality(self.quality);
             state.renderer.set_shader_mode(self.shader);
             state.renderer.set_lod_settings(self.lod);
             state.renderer.set_foveation(self.foveation);

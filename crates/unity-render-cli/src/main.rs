@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use anyhow::bail;
 use clap::Parser;
 use unity_render_core::{camera, load, CameraPreset, LodSettings};
-use unity_render_gpu::{FoveationConfig, Renderer, ShaderMode};
+use unity_render_gpu::{FoveationConfig, QualityTier, Renderer, ShaderMode};
 
 /// Load a Unity input and render it, in a window, to PNG(s) or to an animated GIF.
 #[derive(Parser)]
@@ -59,10 +59,21 @@ struct Cli {
     #[arg(long, default_value = "1280x720")]
     size: String,
 
-    /// Fragment shader quality: `pbr` (metallic-roughness GGX + normal/mask/emission) or `lite`
-    /// (lightweight Lambert + Blinn-Phong). Toggle at runtime in the window with `P`.
-    #[arg(long, default_value = "pbr")]
-    shader: String,
+    /// Fragment shader override: `pbr` (metallic-roughness GGX + normal/mask/emission) or `lite`
+    /// (lightweight Lambert + Blinn-Phong plus up to two scene lights). When absent the
+    /// [`--quality`] tier decides — lite at low and medium, pbr only at high — so this flag is an
+    /// explicit override that wins over the tier. Toggle at runtime in the window with `P`.
+    #[arg(long)]
+    shader: Option<String>,
+
+    /// Reproduction-path quality tier: `low`, `medium` or `high`. The reproduction path is the one
+    /// meant for low-spec machines, so it defaults to `low`: two extra lights, no shadow sampling,
+    /// no post-process and lite shading for every material family. `medium` adds shadow sampling and
+    /// four lights; `high` carries all eight lights and lets PBR-capable surface shaders use the
+    /// heavy metallic-roughness path. Post-process stays off at every tier until bloom and tone
+    /// mapping land.
+    #[arg(long, default_value = "low")]
+    quality: String,
 
     /// Initial camera viewpoint preset: `front`, `back`, `left`, `right`, `top`, `bottom` or `iso`.
     #[arg(long)]
@@ -114,8 +125,18 @@ fn main() -> anyhow::Result<()> {
     env_logger::init();
     let cli = Cli::parse();
 
-    let shader = ShaderMode::from_name(&cli.shader)
-        .ok_or_else(|| anyhow::anyhow!("unknown --shader {:?}: use pbr or lite", cli.shader))?;
+    let quality = QualityTier::from_name(&cli.quality).ok_or_else(|| {
+        anyhow::anyhow!(
+            "unknown --quality {:?}: use low, medium or high",
+            cli.quality
+        )
+    })?;
+    // An explicit --shader overrides the tier's default mode; without one the tier decides.
+    let shader = match &cli.shader {
+        Some(name) => ShaderMode::from_name(name)
+            .ok_or_else(|| anyhow::anyhow!("unknown --shader {name:?}: use pbr or lite"))?,
+        None => quality.default_shader_mode(),
+    };
     let foveation = FoveationConfig::from_name(&cli.foveation).ok_or_else(|| {
         anyhow::anyhow!(
             "unknown --foveation {:?}: use off, balanced, aggressive or a scale in 0.2..=1.0",
@@ -155,6 +176,7 @@ fn main() -> anyhow::Result<()> {
 
     if cli.png.is_some() || cli.gif.is_some() {
         let renderer = Renderer::new()?;
+        renderer.set_quality(quality);
         renderer.set_shader_mode(shader);
         renderer.set_lod_settings(lod);
         renderer.set_foveation(foveation);
@@ -223,6 +245,7 @@ fn main() -> anyhow::Result<()> {
             speed: cli.speed,
             controls: !cli.no_controls,
             shader,
+            quality,
             lod,
             foveation,
             ugui: !cli.no_ugui,
@@ -239,6 +262,7 @@ fn main() -> anyhow::Result<()> {
             &cli.fullscreen,
             cli.no_controls,
             shader,
+            quality,
             lod,
             foveation,
             cli.no_ugui,

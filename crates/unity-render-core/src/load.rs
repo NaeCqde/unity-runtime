@@ -62,7 +62,7 @@ use crate::model::Texture;
 use crate::model::{Animation, BoneTrack};
 #[cfg(feature = "bundle")]
 use crate::model::{
-    Bone, Material as RenderMaterial, RenderLayer, RenderMesh, SkinWeights,
+    Bone, Material as RenderMaterial, RenderLayer, RenderMesh, ShaderFamily, SkinWeights,
     SubMesh as RenderSubMesh, Surface,
 };
 
@@ -622,6 +622,7 @@ fn add_material(
         smoothness: mat.smoothness(),
         cutoff: mat.cutoff(),
         shader: mat.shader_family().to_string(),
+        family: ShaderFamily::from_shader_name(mat.shader_family()),
         surface: match mat.surface_mode() {
             SurfaceMode::Opaque => Surface::Opaque,
             SurfaceMode::Cutout => Surface::Cutout,
