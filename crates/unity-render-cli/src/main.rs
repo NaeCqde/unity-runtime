@@ -136,8 +136,11 @@ fn main() -> anyhow::Result<()> {
         scene.append_beside(other);
     }
     // Frame the camera before the upload: the bounds are read from the CPU scene, which is dropped
-    // once the GPU copy exists.
-    let mut camera = camera::frame_scene(&scene);
+    // once the GPU copy exists. The distance is fitted for the output's real aspect ratio, so a
+    // portrait or square render is not cropped on the narrow axis.
+    let (width, height) = parse_size(&cli.size)?;
+    let aspect = width as f32 / height as f32;
+    let mut camera = camera::frame_scene_at(&scene, cli.time, aspect);
     camera.move_speed = cli.move_speed.clamp(0.05, 20.0);
     if let Some(ref view_name) = cli.view {
         let preset = CameraPreset::from_name(view_name).ok_or_else(|| {
@@ -149,7 +152,6 @@ fn main() -> anyhow::Result<()> {
     }
 
     if cli.png.is_some() || cli.gif.is_some() {
-        let (width, height) = parse_size(&cli.size)?;
         let renderer = Renderer::new()?;
         renderer.set_shader_mode(shader);
         renderer.set_lod_settings(lod);
@@ -215,7 +217,7 @@ fn main() -> anyhow::Result<()> {
         };
         let options = unity_render_cli::Options {
             mode,
-            size: parse_size(&cli.size).unwrap_or((1280, 720)),
+            size: (width, height),
             speed: cli.speed,
             controls: !cli.no_controls,
             shader,

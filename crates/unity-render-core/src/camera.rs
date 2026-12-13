@@ -269,8 +269,11 @@ impl View {
 /// whole box in view from a comfortable three-quarter angle, with the near and far planes set to
 /// bracket the box.
 /// Frame a scene's trimmed bounds, the way a viewer should open on a model.
+///
+/// The distance is fitted for a 16:9 view; use [`frame_scene_at`] with the real aspect ratio when
+/// the output is not 16:9, or the model is cropped on the narrower axis.
 pub fn frame_scene(scene: &crate::model::RenderScene) -> Camera {
-    frame_scene_at(scene, 0.0)
+    frame_scene_at(scene, 0.0, 16.0 / 9.0)
 }
 
 /// Frame the geometry as it is actually drawn at `time`.
@@ -279,7 +282,7 @@ pub fn frame_scene(scene: &crate::model::RenderScene) -> Camera {
 /// applied: an idle pose can stand a model well off the centre of its bind-pose bounds, so framing
 /// from the bind pose leaves the model off-centre in the view. This skins the vertices on the CPU at
 /// `time` (the same palette the renderer builds) and frames those positions.
-pub fn frame_scene_at(scene: &crate::model::RenderScene, time: f32) -> Camera {
+pub fn frame_scene_at(scene: &crate::model::RenderScene, time: f32, aspect: f32) -> Camera {
     let mut positions: Vec<[f32; 3]> = Vec::new();
     for mesh in &scene.meshes {
         let skinned = (mesh.skin.is_some() && !mesh.bones.is_empty()).then(|| {
@@ -307,10 +310,10 @@ pub fn frame_scene_at(scene: &crate::model::RenderScene, time: f32) -> Camera {
             ),
         }
     }
-    frame(crate::model::trimmed_bounds(positions.into_iter()))
+    frame(crate::model::trimmed_bounds(positions.into_iter()), aspect)
 }
 
-pub fn frame(bounds: ([f32; 3], [f32; 3])) -> Camera {
+pub fn frame(bounds: ([f32; 3], [f32; 3]), aspect: f32) -> Camera {
     let (min, max) = bounds;
     let center = [
         (min[0] + max[0]) * 0.5,
@@ -323,9 +326,11 @@ pub fn frame(bounds: ([f32; 3], [f32; 3])) -> Camera {
     // the camera looks along, so it costs nothing.
     let widest = extent[0].max(extent[1]).max(extent[2]);
     let radius = (widest * 0.5).max(length(extent) * 0.25).max(1e-4);
-    // Fit the bounding sphere in the smaller of the vertical and horizontal fields of view.
+    // Fit the bounding sphere in the smaller of the vertical and horizontal fields of view. The
+    // horizontal field narrows with the aspect ratio, so a portrait or square view needs a larger
+    // distance than a wide one: fitting for a fixed 16:9 would crop the model on the narrow axis.
     let fov = std::f32::consts::FRAC_PI_4;
-    let aspect = 16.0 / 9.0;
+    let aspect = aspect.max(1e-6);
     let fov_h = 2.0 * ((fov * 0.5).tan() * aspect).atan();
     let fov_eff = fov.min(fov_h);
     let distance = (radius / (fov_eff * 0.5).sin()) * 1.15;

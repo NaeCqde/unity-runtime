@@ -414,6 +414,23 @@ impl<H: CustomUiHandler> App<'_, H> {
             &self.camera,
             width as f32 / height.max(1) as f32,
         );
+        {
+            static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if std::env::var_os("UNITY_RENDER_DEBUG").is_some()
+                && N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 5
+            {
+                eprintln!(
+                    "draw {}x{} fmt={:?} cam yaw={:.2} pitch={:.2} dist={:.2} eye={:?}",
+                    width,
+                    height,
+                    state.config.format,
+                    self.camera.yaw,
+                    self.camera.pitch,
+                    self.camera.distance,
+                    view.eye,
+                );
+            }
+        }
         let frame = match state.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame) => frame,
             wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
@@ -449,6 +466,22 @@ impl<H: CustomUiHandler> App<'_, H> {
             width,
             height,
         )?;
+        {
+            static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if std::env::var_os("UNITY_RENDER_DEBUG").is_some()
+                && N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 5
+            {
+                let st = state.renderer.last_stats();
+                eprintln!(
+                    "draw stats total={} drawn={} frustum_culled={} distance_culled={} draws={}",
+                    st.total_instances,
+                    st.drawn_instances,
+                    st.frustum_culled,
+                    st.distance_culled,
+                    st.draw_calls,
+                );
+            }
+        }
         self.ui_list.clear();
         {
             let mut ctx = UiContext {

@@ -600,7 +600,8 @@ fn add_material(
     // without needing to know which shader the material came from.
     let mut first_texture = |keys: &[&str], srgb: bool| {
         keys.iter()
-            .find_map(|key| mat.saved.tex_env(key))
+            .filter_map(|key| mat.saved.tex_env(key))
+            .find(|t| !t.texture.is_null())
             .and_then(|t| add_texture(resolver, out, cache, &t.texture, from_file, srgb).ok())
     };
     let main_texture = first_texture(&["_MainTex", "_BaseMap", "_MainTexture", "_Albedo"], true);
@@ -743,7 +744,30 @@ fn add_texture(
 
     let format = Format::from_unity_texture_format(tex.texture_format)
         .ok_or_else(|| anyhow::anyhow!("unknown texture format {}", tex.texture_format))?;
-    let data = decode_texture(format, tex.width as u32, tex.height as u32, &tex.image_data)
+    // The pixel bytes are inline (`image data`) for small textures and streamed into a `.resS`
+    // resource for the rest: a streamed Texture2D carries an empty `image_data` and a
+    // `m_StreamData` {offset, size, path} instead. Read whichever the texture actually carries.
+    let pixels: &[u8] = if !tex.image_data.is_empty() {
+        &tex.image_data
+    } else if tex.stream_data.size > 0 && !tex.stream_data.path.is_empty() {
+        let start = tex.stream_data.offset as usize;
+        let end = start.saturating_add(tex.stream_data.size as usize);
+        resolver
+            .resource(&tex.stream_data.path)
+            .and_then(|res| res.get(start..end))
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "streamed texture {} ({} bytes at offset {} in {:?}) is not in the bundle",
+                    tex.name,
+                    tex.stream_data.size,
+                    tex.stream_data.offset,
+                    tex.stream_data.path
+                )
+            })?
+    } else {
+        &[]
+    };
+    let data = decode_texture(format, tex.width as u32, tex.height as u32, pixels)
         .context("decoding the texture")?;
 
     out.textures.push(Texture {
