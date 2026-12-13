@@ -187,8 +187,10 @@ impl Model for Heights {
             // binary serialized file can carry for a `vector<UInt16>`).
             Val::Bytes(bytes) | Val::Typeless(bytes) => Ok(Heights::U16(
                 bytes
-                    .chunks_exact(2)
-                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| u16::from_le_bytes(*c))
                     .collect(),
             )),
             _ => Err(anyhow!("`m_Heights` is not an array")),
@@ -739,7 +741,7 @@ impl Model for TreePrototype {
 }
 
 /// A typed `TerrainData` (class 156): the asset a [`Terrain`] draws.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct TerrainData {
     /// `m_Name`.
     pub name: String,
@@ -765,25 +767,6 @@ pub struct TerrainData {
     pub thickness: Option<f32>,
     /// Fields not modelled above.
     pub rest: Residual,
-}
-
-impl Default for TerrainData {
-    fn default() -> TerrainData {
-        TerrainData {
-            name: String::new(),
-            heightmap: Heightmap::default(),
-            splat_database: SplatDatabase::default(),
-            detail_database: DetailDatabase::default(),
-            tree_instances: Vec::new(),
-            tree_prototypes: Vec::new(),
-            waving_grass_strength: None,
-            waving_grass_amount: None,
-            waving_grass_speed: None,
-            waving_grass_tint: None,
-            thickness: None,
-            rest: Residual::default(),
-        }
-    }
 }
 
 const TERRAIN_DATA_MODELLED: &[&str] = &[
