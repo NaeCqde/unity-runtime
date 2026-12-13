@@ -1392,22 +1392,13 @@ impl Renderer {
 
         // Scene lighting snapshot for the shader's extra-light loop and fog mix.
         #[cfg(feature = "world")]
-        #[cfg(feature = "world")]
         let (
             world_lights_pos,
             world_lights_color,
             world_lights_cone,
             world_lights_forward,
             world_fog,
-        ) = pack_world_snapshot(&scene);
-        #[cfg(not(feature = "world"))]
-        let (
-            world_lights_pos,
-            world_lights_color,
-            world_lights_cone,
-            world_lights_forward,
-            world_fog,
-        ) = pack_world_snapshot(&scene);
+        ) = pack_world_snapshot(scene);
 
         Ok(GpuScene {
             geometries,
@@ -3522,21 +3513,27 @@ fn quat_rotate(q: [f32; 4], v: [f32; 3]) -> [f32; 3] {
     ]
 }
 
-/// Pack the uploaded scene snapshot into the per-frame [`WorldGlobals`] block.
-#[cfg(feature = "world")]
-/// Pack a scene's lights and fog into the four per-light arrays and the eight-float fog record the
-/// shader block carries. Pure on purpose: the upload path and the tests share this one function so
-/// the packing rules are verified without a GPU adapter.
-#[cfg(feature = "world")]
-fn pack_world_snapshot(
-    scene: &unity_render_core::model::RenderScene,
-) -> (
+/// The four per-light arrays plus the fog record the shader block carries out of one scene.
+type WorldSnapshot = (
     Vec<[f32; 4]>,
     Vec<[f32; 4]>,
     Vec<[f32; 4]>,
     Vec<[f32; 4]>,
     [f32; 8],
-) {
+);
+
+/// Builds without the `world` feature: nothing to pack, and the shader block stays all-zero.
+/// Builds without the `world` feature: nothing to pack, and the shader block stays all-zero.
+#[cfg(not(feature = "world"))]
+fn pack_world_snapshot(_scene: &unity_render_core::model::RenderScene) -> WorldSnapshot {
+    (Vec::new(), Vec::new(), Vec::new(), Vec::new(), [0.0f32; 8])
+}
+
+/// Pack a scene's lights and fog into the four per-light arrays and the eight-float fog record the
+/// shader block carries. Pure on purpose: the upload path and the tests share this one function so
+/// the packing rules are verified without a GPU adapter.
+#[cfg(feature = "world")]
+fn pack_world_snapshot(scene: &unity_render_core::model::RenderScene) -> WorldSnapshot {
     let mut pos = Vec::new();
     let mut color = Vec::new();
     let mut cone = Vec::new();
@@ -3603,12 +3600,10 @@ fn world_block_from_packed(
 ) -> WorldGlobals {
     let mut world = WorldGlobals::zeroed();
     let count = pos.len().min(MAX_LIGHTS);
-    for i in 0..count {
-        world.lights_pos[i] = pos[i];
-        world.lights_color[i] = color[i];
-        world.lights_cone[i] = cone[i];
-        world.lights_forward[i] = forward[i];
-    }
+    world.lights_pos[..count].copy_from_slice(&pos[..count]);
+    world.lights_color[..count].copy_from_slice(&color[..count]);
+    world.lights_cone[..count].copy_from_slice(&cone[..count]);
+    world.lights_forward[..count].copy_from_slice(&forward[..count]);
     world.count_and_flags[0] = count as f32;
     world.fog_color[..4].copy_from_slice(&fog[..4]);
     world.fog_params.copy_from_slice(&fog[4..8]);
@@ -3631,12 +3626,6 @@ fn world_globals_for(scene: &GpuScene) -> WorldGlobals {
         let _ = scene;
         WorldGlobals::zeroed()
     }
-}
-
-/// An empty world block for builds without the `world` feature or scenes without lights.
-#[cfg(not(feature = "world"))]
-fn world_globals_for(_scene: &GpuScene) -> WorldGlobals {
-    WorldGlobals::zeroed()
 }
 
 pub struct GpuScene {
