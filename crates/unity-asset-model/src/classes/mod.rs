@@ -7,11 +7,14 @@ pub mod animator;
 pub mod avatar;
 pub mod canvas;
 pub mod cubemap;
+pub mod curves;
 pub mod font;
 pub mod game_object;
 pub mod light;
 pub mod light_probes;
 pub mod lightmap_settings;
+pub mod line_renderer;
+pub mod lod_group;
 pub mod material;
 pub mod mesh;
 pub mod mesh_data;
@@ -22,9 +25,12 @@ pub mod rect_transform;
 pub mod reflection_probe;
 pub mod render_settings;
 pub mod renderer;
+pub mod ribbon;
 pub mod shader;
 pub mod sprite;
+pub mod sprite_renderer;
 pub mod texture;
+pub mod trail_renderer;
 pub mod transform;
 pub mod ugui;
 
@@ -60,6 +66,14 @@ pub mod ids {
     pub const RENDER_SETTINGS: i32 = 104;
     /// `Light`.
     pub const LIGHT: i32 = 108;
+    /// `TrailRenderer`.
+    pub const TRAIL_RENDERER: i32 = 96;
+    /// `LineRenderer`.
+    pub const LINE_RENDERER: i32 = 120;
+    /// `LODGroup`.
+    pub const LOD_GROUP: i32 = 205;
+    /// `SpriteRenderer`.
+    pub const SPRITE_RENDERER: i32 = 212;
     /// `MonoBehaviour`.
     pub const MONO_BEHAVIOUR: i32 = 114;
     /// `MonoScript`.

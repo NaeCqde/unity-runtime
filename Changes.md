@@ -2,6 +2,8 @@
 
 ## 次の版
 
+- `unity-asset-model` に `LODGroup`(205)/`LineRenderer`(120)/`TrailRenderer`(96)/`SpriteRenderer`(212) の型付きクラスと、共有の `AnimationCurve`/`Gradient`(`classes::curves`、評価付き)と line/trail 共通の `m_Parameters`(`classes::ribbon`)を足した。欠けた任意フィールドは既定値で読み、未モデル化フィールドは residual に残る
+
 - VRChat 専用だった `crates/unity-asset-vrc` を `vrchat-toolkit` の `crates/vrchat-toolkit-vrc` に移した(`unity-asset` に VRChat 専用コードを入れない方針)。ワークスペースの `members` から外し、README のクレート一覧からも消した。中身は変えていない
 
 - `unity-asset retarget --to 6000.0` と `unity-asset retarget check --at 6000.0` を足した。選べる変換先は `2019.4`、`2022.3`、`6000.0` だけで、6000.0 は 2022.3 からの 1 段だけ(2019.4 からは拒否)。判定は変換元と変換先の組(`Step::Up` / `Down` / `Up6` / `Down6`)で持つようにした
