@@ -8,6 +8,7 @@ pub mod avatar;
 pub mod canvas;
 pub mod font;
 pub mod game_object;
+pub mod light;
 pub mod material;
 pub mod mesh;
 pub mod mesh_data;
@@ -15,6 +16,8 @@ pub mod mesh_shapes;
 pub mod mono_behaviour;
 pub mod mono_script;
 pub mod rect_transform;
+pub mod reflection_probe;
+pub mod render_settings;
 pub mod renderer;
 pub mod shader;
 pub mod sprite;
@@ -48,6 +51,10 @@ pub mod ids {
     pub const ANIMATOR_CONTROLLER: i32 = 91;
     /// `Animator`.
     pub const ANIMATOR: i32 = 95;
+    /// `RenderSettings`.
+    pub const RENDER_SETTINGS: i32 = 104;
+    /// `Light`.
+    pub const LIGHT: i32 = 108;
     /// `MonoBehaviour`.
     pub const MONO_BEHAVIOUR: i32 = 114;
     /// `MonoScript`.
@@ -58,6 +65,8 @@ pub mod ids {
     pub const SKINNED_MESH_RENDERER: i32 = 137;
     /// `Sprite`.
     pub const SPRITE: i32 = 213;
+    /// `ReflectionProbe`.
+    pub const REFLECTION_PROBE: i32 = 215;
     /// `CanvasRenderer`.
     pub const CANVAS_RENDERER: i32 = 222;
     /// `Canvas`.
