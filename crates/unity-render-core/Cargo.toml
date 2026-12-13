@@ -8,8 +8,10 @@ publish.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+# The typed Unity classes are always linked: the render-scene model and the uGUI canvas data model
+# re-export their enums, and those stay compiled even when no reader format is selected.
+unity-asset-model.workspace = true
 unity-asset-io = { workspace = true, optional = true }
-unity-asset-model = { workspace = true, optional = true }
 unity-asset-textures = { workspace = true, optional = true }
 
 [features]
@@ -25,7 +27,7 @@ unity-asset-textures = { workspace = true, optional = true }
 default = ["bundle", "textures", "animation", "fs", "world"]
 
 # UnityFS bundles: `.bundle`, `.assets` and `.vrca`. Pulls in the Unity reader (unity-asset).
-bundle = ["dep:unity-asset-io", "dep:unity-asset-model"]
+bundle = ["dep:unity-asset-io"]
 
 # The scene-wide lighting and atmosphere (lights, fog, ambient, skybox material index) extracted
 # from a bundle's Light components and its RenderSettings object. It sits in `default` above; a

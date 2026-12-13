@@ -1461,7 +1461,15 @@ impl Renderer {
             world_lights_cone,
             world_lights_forward,
             world_fog,
-        ) = { (Vec::new(), Vec::new(), Vec::new(), Vec::new(), [0.0f32; 8]) };
+        ) = {
+            (
+                Vec::<[f32; 4]>::new(),
+                Vec::<[f32; 4]>::new(),
+                Vec::<[f32; 4]>::new(),
+                Vec::<[f32; 4]>::new(),
+                [0.0f32; 8],
+            )
+        };
 
         Ok(GpuScene {
             geometries,
