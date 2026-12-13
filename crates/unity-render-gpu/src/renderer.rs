@@ -4148,8 +4148,6 @@ impl Renderer {
 
     /// Internal: render all meshes matching `layer` in one render pass.
     #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
     fn draw_layer_pass(
         &self,
         scene: &GpuScene,

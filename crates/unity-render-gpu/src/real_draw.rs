@@ -767,8 +767,8 @@ impl Renderer {
         // Collect per material: (geometry, index range, instance record,
         // transparent). The instance records are the planning scratch, in
         // the same order the instanced reproduction draw reads them.
-        let mut per_material: HashMap<usize, Vec<(usize, Range<u32>, InstanceRecord, bool)>> =
-            HashMap::new();
+        type Candidate = (usize, Range<u32>, InstanceRecord, bool);
+        let mut per_material: HashMap<usize, Vec<Candidate>> = HashMap::new();
         {
             let scratch = self.instance_scratch.borrow();
             for (batch_idx, batch) in scene.static_batches.iter().enumerate() {
@@ -878,6 +878,7 @@ impl Renderer {
 
     /// Issue one blend phase's real-path draws, then restore the reproduction
     /// pass's globals/shadow groups the following sections rely on.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn draw_real(
         &self,
         pass: &mut wgpu::RenderPass<'_>,
@@ -1031,19 +1032,22 @@ fn vertex_attributes(
                 input.location, input.scalar
             ));
         }
-        let source = channels
+        let from_channels = channels
             .iter()
             .find(|(_, target)| *target == i64::from(input.location))
-            .map(|(source, _)| *source)
-            .or_else(|| input.name.as_deref().and_then(channel_from_name))
-            .or_else(|| match input.location {
-                0 => Some(0),
-                1 => Some(1),
-                2 => Some(2),
-                3 => Some(4),
-                4 => Some(5),
-                _ => None,
-            })
+            .map(|(source, _)| *source);
+        let from_name = input.name.as_deref().and_then(channel_from_name);
+        let from_location = match input.location {
+            0 => Some(0),
+            1 => Some(1),
+            2 => Some(2),
+            3 => Some(4),
+            4 => Some(5),
+            _ => None,
+        };
+        let source = from_channels
+            .or(from_name)
+            .or(from_location)
             .ok_or_else(|| {
                 format!(
                     "cannot map vertex input {} ({:?}) to a mesh channel",
@@ -1118,16 +1122,17 @@ fn fill_block(
                 };
                 let base =
                     member.offset as usize + element * member.array_stride as usize + column * 16;
-                for component in 0..usize::from(member.components.min(4)) {
+                let components = usize::from(member.components.min(4));
+                for (component, &component_value) in value.iter().take(components).enumerate() {
                     let at = base + component * 4;
                     if at + 4 > out.len() {
                         continue;
                     }
                     let bits = match member.scalar {
-                        ScalarKind::Float => value[component].to_bits(),
-                        ScalarKind::Int => value[component].round() as i32 as u32,
+                        ScalarKind::Float => component_value.to_bits(),
+                        ScalarKind::Int => component_value.round() as i32 as u32,
                         ScalarKind::Uint | ScalarKind::Bool => {
-                            value[component].round().max(0.0) as u32
+                            component_value.round().max(0.0) as u32
                         }
                     };
                     out[at..at + 4].copy_from_slice(&bits.to_le_bytes());
@@ -1420,7 +1425,7 @@ fn fog_params(frame: &FrameUniforms) -> [f32; 4] {
     let span = (end - start).abs().max(1e-6);
     [
         density * 1.201_122,
-        density * 1.442_695,
+        density * std::f32::consts::LOG2_E,
         -1.0 / span,
         end / span,
     ]
