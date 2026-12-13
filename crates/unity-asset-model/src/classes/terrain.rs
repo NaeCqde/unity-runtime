@@ -8,9 +8,11 @@
 //! engine default when absent, the pre-2018.3 splat prototypes and the
 //! current terrain layers are both read, and anything not modelled stays in
 //! [`Residual`] so `to_val` round-trips the original field tree. The detail
-//! patches are the one part kept wholly in the residual: their layout has
-//! changed across versions and nothing here evaluates grass yet, so the
-//! patches round-trip untouched until a consumer needs them.
+//! patches are kept wholly in the residual — their layout has changed
+//! across versions — and interpreted tolerantly on read
+//! ([`DetailPatch::data`]): the painted density grids and the explicit
+//! instance lists different Unity versions serialize both come out, while
+//! anything unrecognised round-trips untouched.
 
 use super::ids;
 use crate::fields::{
@@ -546,12 +548,45 @@ impl Model for DetailPrototype {
     }
 }
 
+/// One explicitly placed detail instance, as some Unity versions
+/// serialize them inside a patch instead of (or beside) a density grid.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DetailPatchInstance {
+    /// The instance position as serialized: patch-normalised `0..=1`
+    /// coordinates in the form this reader recognises (a consumer treats
+    /// values outside that range as terrain-normalised instead).
+    pub position: Vec3,
+    /// The instance scale (`m_Scale`, default 1).
+    pub scale: f32,
+    /// The instance colour (`m_Color`, default white).
+    pub color: Color32,
+    /// The detail prototype (layer) index, from the instance's own field
+    /// or from the patch's per-layer counts.
+    pub layer: usize,
+}
+
+/// What one [`DetailPatch`] painted, interpreted tolerantly from whichever
+/// layout the writing Unity version used.
+#[derive(Clone, Debug, PartialEq)]
+pub enum DetailPatchData {
+    /// Per-layer density grids: one `patch_resolution²` byte grid per
+    /// detail prototype, row-major with `x` varying fastest, each byte
+    /// the number of instances painted in that cell.
+    Density(Vec<Vec<u8>>),
+    /// Explicitly placed instances.
+    Instances(Vec<DetailPatchInstance>),
+    /// Nothing recognisable (or an empty patch): the residual still
+    /// round-trips, there is just no grass to draw from it.
+    Empty,
+}
+
 /// One detail patch: the painted density data of one terrain tile.
 ///
-/// The patch layout has changed across Unity versions and nothing evaluates
-/// grass yet, so a patch is kept wholly in its residual — it round-trips
-/// untouched, and [`DetailPatch::number_of_objects`] reads the one field
-/// whose name has been stable when it is present.
+/// The patch layout has changed across Unity versions, so a patch is kept
+/// wholly in its residual — it round-trips untouched — and interpreted on
+/// read by [`DetailPatch::data`], which recognises the density-grid and
+/// explicit-instance forms under the field names the versions that write
+/// them use. Anything else stays in the residual for a future reader.
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct DetailPatch {
     /// Every field of the patch, unmodelled.
@@ -565,6 +600,151 @@ impl DetailPatch {
             .get("m_NumberOfObjects")
             .and_then(Val::as_i64)
             .map(|n| n as i32)
+    }
+
+    /// The per-layer instance counts (`m_LayerCounts` and its spellings),
+    /// when the patch carries them: how many of the patch's instances
+    /// belong to each detail prototype, in order.
+    pub fn layer_counts(&self) -> Vec<i32> {
+        for name in ["m_LayerCounts", "m_LayerCount", "m_CountsPerLayer"] {
+            if let Some(Val::Arr(items)) = self.rest.get(name) {
+                let counts: Vec<i32> = items
+                    .iter()
+                    .filter_map(|v| v.as_i64().map(|n| n as i32))
+                    .collect();
+                if counts.len() == items.len() && !counts.is_empty() {
+                    return counts;
+                }
+            }
+        }
+        Vec::new()
+    }
+
+    /// The painted density bytes, when the patch carries a density grid
+    /// under one of its known field names, as a byte blob or an integer
+    /// array.
+    fn density_bytes(&self) -> Option<Vec<u8>> {
+        for name in [
+            "m_LayerData",
+            "m_Density",
+            "m_DetailData",
+            "m_Data",
+            "m_Values",
+            "m_Densities",
+        ] {
+            match self.rest.get(name) {
+                Some(Val::Bytes(bytes) | Val::Typeless(bytes)) if !bytes.is_empty() => {
+                    return Some(bytes.clone());
+                }
+                Some(Val::Arr(items)) if !items.is_empty() => {
+                    let bytes: Vec<u8> = items
+                        .iter()
+                        .filter_map(|v| v.as_i64().map(|n| n.clamp(0, 255) as u8))
+                        .collect();
+                    if bytes.len() == items.len() {
+                        return Some(bytes);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// The explicit instances, when the patch carries an instance list
+    /// under one of its known field names. Each entry is a struct with a
+    /// position (`m_Position`), optional scale/colour, and an optional
+    /// layer index; entries without their own layer take theirs from
+    /// [`DetailPatch::layer_counts`] ranges.
+    fn instances(&self) -> Vec<DetailPatchInstance> {
+        let counts = self.layer_counts();
+        let layer_of = |index: usize| -> usize {
+            let mut seen = 0i64;
+            for (layer, count) in counts.iter().enumerate() {
+                seen += i64::from(*count).max(0);
+                if (index as i64) < seen {
+                    return layer;
+                }
+            }
+            counts.len().saturating_sub(1)
+        };
+        for name in [
+            "m_Instances",
+            "m_DetailInstances",
+            "m_InstanceData",
+            "m_Objects",
+        ] {
+            let Some(Val::Arr(items)) = self.rest.get(name) else {
+                continue;
+            };
+            let mut out = Vec::with_capacity(items.len());
+            for (index, item) in items.iter().enumerate() {
+                let Some(position) = item
+                    .get("m_Position")
+                    .or_else(|| item.get("position"))
+                    .and_then(|v| Vec3::from_val(v).ok())
+                else {
+                    continue;
+                };
+                let scale = item.get("m_Scale").and_then(Val::as_f32).unwrap_or(1.0);
+                let color = item
+                    .get("m_Color")
+                    .and_then(|v| Color32::from_val(v).ok())
+                    .unwrap_or_default();
+                let layer = ["m_PrototypeIndex", "m_LayerIndex", "m_Layer"]
+                    .iter()
+                    .find_map(|key| item.get(key).and_then(Val::as_i64))
+                    .map(|n| n.max(0) as usize)
+                    .unwrap_or_else(|| layer_of(index));
+                out.push(DetailPatchInstance {
+                    position,
+                    scale,
+                    color,
+                    layer,
+                });
+            }
+            if !out.is_empty() {
+                return out;
+            }
+        }
+        Vec::new()
+    }
+
+    /// Interpret the patch: explicit instances when it carries them, else
+    /// the density grids, else [`DetailPatchData::Empty`].
+    ///
+    /// `patch_resolution` is the database's samples per patch side and
+    /// `layer_count` its prototype count; both only size the density
+    /// interpretation. The density bytes are read layer-major (one whole
+    /// grid per prototype, the order `GetDetailLayer` exposes); when the
+    /// byte count does not divide by the grid, the largest whole number
+    /// of grids that fits is taken, and a grid count above `layer_count`
+    /// is truncated to it. A patch whose density is all zero still
+    /// reports its grids (the caller may skip them cheaply).
+    pub fn data(&self, patch_resolution: usize, layer_count: usize) -> DetailPatchData {
+        let instances = self.instances();
+        if !instances.is_empty() {
+            return DetailPatchData::Instances(instances);
+        }
+        let Some(bytes) = self.density_bytes() else {
+            return DetailPatchData::Empty;
+        };
+        let grid = patch_resolution.saturating_mul(patch_resolution);
+        if grid == 0 {
+            return DetailPatchData::Empty;
+        }
+        let mut layers = bytes.len() / grid;
+        if layer_count > 0 {
+            layers = layers.min(layer_count);
+        }
+        if layers == 0 {
+            return DetailPatchData::Empty;
+        }
+        DetailPatchData::Density(
+            (0..layers)
+                .map(|layer| bytes[layer * grid..(layer + 1) * grid].to_vec())
+                .collect(),
+        )
     }
 }
 
@@ -1343,6 +1523,71 @@ mod tests {
         let back = TerrainData::from_val(&data.to_val()).expect("re-parse");
         assert_eq!(back, data);
         assert!(sample_data().identical(&data.to_val()));
+    }
+
+    #[test]
+    fn detail_patch_density_and_instances_are_read_tolerantly() {
+        // Density form: two layers of 2x2 grids in one byte blob.
+        let patch = DetailPatch::from_val(&obj(vec![
+            ("m_NumberOfObjects", i(5)),
+            ("m_LayerData", Val::Bytes(vec![1, 0, 2, 0, 0, 3, 0, 0])),
+            ("m_SomeFutureField", Val::F32(1.5)),
+        ]))
+        .expect("parse density patch");
+        assert_eq!(
+            patch.data(2, 2),
+            DetailPatchData::Density(vec![vec![1, 0, 2, 0], vec![0, 3, 0, 0]])
+        );
+        // The residual still round-trips exactly, future field included.
+        let back = DetailPatch::from_val(&patch.to_val()).expect("re-parse");
+        assert_eq!(back, patch);
+
+        // Integer-array density, truncated to the prototype count.
+        let patch = DetailPatch::from_val(&obj(vec![(
+            "m_Density",
+            Val::Arr(vec![i(1), i(1), i(1), i(1), i(9), i(9), i(9), i(9)]),
+        )]))
+        .expect("parse int density");
+        assert_eq!(
+            patch.data(2, 1),
+            DetailPatchData::Density(vec![vec![1, 1, 1, 1]])
+        );
+
+        // Instance form: layers from the per-layer counts when an entry
+        // carries none of its own.
+        let instance = |x: f32, z: f32| {
+            obj(vec![
+                ("m_Position", Vec3::new(x, 0.0, z).to_val()),
+                ("m_Scale", Val::F32(1.5)),
+            ])
+        };
+        let patch = DetailPatch::from_val(&obj(vec![
+            ("m_NumberOfObjects", i(3)),
+            ("m_LayerCounts", Val::Arr(vec![i(2), i(1)])),
+            (
+                "m_Instances",
+                Val::Arr(vec![
+                    instance(0.1, 0.2),
+                    instance(0.3, 0.4),
+                    instance(0.5, 0.6),
+                ]),
+            ),
+        ]))
+        .expect("parse instance patch");
+        assert_eq!(patch.layer_counts(), vec![2, 1]);
+        let DetailPatchData::Instances(instances) = patch.data(16, 2) else {
+            panic!("expected instances");
+        };
+        assert_eq!(instances.len(), 3);
+        assert_eq!(instances[0].layer, 0);
+        assert_eq!(instances[2].layer, 1);
+        assert_eq!(instances[0].scale, 1.5);
+        assert_eq!(instances[1].position, Vec3::new(0.3, 0.0, 0.4));
+
+        // Nothing recognisable: empty, but still round-tripping.
+        let patch = DetailPatch::from_val(&obj(vec![("m_NumberOfObjects", i(0))]))
+            .expect("parse empty patch");
+        assert_eq!(patch.data(16, 2), DetailPatchData::Empty);
     }
 
     #[test]
