@@ -575,6 +575,8 @@ fn add_material(
     ptr: &unity_asset_model::types::PPtr,
     from_file: usize,
 ) -> Result<usize> {
+    use unity_asset_model::classes::material::{SurfaceMode, TexSlot};
+
     if ptr.is_null() {
         return Ok(out.materials.len());
     }
@@ -586,139 +588,48 @@ fn add_material(
         .typed::<Material>(from_file, *ptr)
         .with_context(|| "reading the material")?;
 
-    let color = mat
-        .saved
-        .color("_Color")
-        .or_else(|| mat.saved.color("_BaseColor"))
-        .or_else(|| mat.saved.color("_Base_Color"))
-        .map(|c| [c.r, c.g, c.b, c.a])
-        .unwrap_or([1.0, 1.0, 1.0, 1.0]);
-
-    // Property names differ by shader family: Unity's built-in Standard and URP/Lit use `_MainTex`
-    // and `_BaseMap`, lilToon uses `_MainTex` too but marks a cutout with `_UseCutout` and
-    // `_Cutoff`, and MToon uses `_MainTex` as well. Trying the whole list covers all of them
-    // without needing to know which shader the material came from.
-    let mut first_texture = |keys: &[&str], srgb: bool| {
-        keys.iter()
-            .filter_map(|key| mat.saved.tex_env(key))
-            .find(|t| !t.texture.is_null())
-            .and_then(|t| add_texture(resolver, out, cache, &t.texture, from_file, srgb).ok())
-    };
-    let main_texture = first_texture(&["_MainTex", "_BaseMap", "_MainTexture", "_Albedo"], true);
-    let normal_map = first_texture(&["_BumpMap", "_NormalMap", "_BumpTex", "_NormalTex"], false);
-    let mask_map = first_texture(
-        &[
-            "_MetallicGlossMap",
-            "_MaskMap",
-            "_SpecGlossMap",
-            "_SmoothnessMap",
-        ],
-        false,
-    );
-    // Emission is HDR in Unity and unlit, and Unity shows it only when the material enables it: the
-    // `_EMISSION` keyword for Standard and URP, `_EnableEmission`/`_UseEmission` for the toon
-    // shaders. Without that gate a material whose shader stores a white `_EmissionColor` but leaves
-    // emission off would be drawn as a glowing white object.
-    let emission_enabled = mat
-        .valid_keywords
-        .iter()
-        .any(|k| k.eq_ignore_ascii_case("_EMISSION") || k.eq_ignore_ascii_case("EMISSION"))
-        || mat.saved.int("_EnableEmission").is_some_and(|v| v == 1)
-        || mat.saved.int("_UseEmission").is_some_and(|v| v == 1);
-    let emission_map = if emission_enabled {
-        first_texture(
-            &["_EmissionMap", "_Emission", "_EmissiveMap", "_Emissive"],
-            true,
-        )
+    // Every Unity property-name rule lives on `Material` in unity-asset; this side only resolves the
+    // texture references it hands back and assembles the render-scene record. Resolve each slot into a
+    // local option first so the push below owns `out` exclusively.
+    let main_texture = mat
+        .texture_slot(TexSlot::Main)
+        .and_then(|t| add_texture(resolver, out, cache, &t, from_file, true).ok());
+    let normal_map = mat
+        .texture_slot(TexSlot::Normal)
+        .and_then(|t| add_texture(resolver, out, cache, &t, from_file, false).ok());
+    let mask_map = mat
+        .texture_slot(TexSlot::Mask)
+        .and_then(|t| add_texture(resolver, out, cache, &t, from_file, false).ok());
+    let emission_map = if mat.emission_enabled() {
+        mat.texture_slot(TexSlot::Emission)
+            .and_then(|t| add_texture(resolver, out, cache, &t, from_file, true).ok())
     } else {
         None
     };
 
-    let emission_color = if emission_enabled {
-        mat.saved
-            .color("_EmissionColor")
-            .or_else(|| mat.saved.color("_EmissiveColor"))
-            .map(|c| [c.r, c.g, c.b, 1.0])
-            .unwrap_or([0.0, 0.0, 0.0, 1.0])
-    } else {
-        [0.0, 0.0, 0.0, 1.0]
-    };
-
-    let metallic = mat.saved.float("_Metallic").unwrap_or(0.0);
-    let smoothness = mat
-        .saved
-        .float("_Glossiness")
-        .or_else(|| mat.saved.float("_Smoothness"))
-        .unwrap_or(0.5);
-    let cutoff = mat.saved.float("_Cutoff").unwrap_or(0.5);
-
-    // The surface mode. Unity's Standand and URP spell it differently: `_Mode` 0=Opaque, 1=Cutout,
-    // 2=Transparent, 3=Fade for Standard; `_Surface` 0=Opaque, 1=Transparent plus `_AlphaClip` for
-    // URP; `_UseCutout`/`_Cutoff` for lilToon. The render queue, when it is set explicitly, wins:
-    // 2450 and above is what Unity draws after the opaque geometry.
-    let surface = match mat.saved.int("_Mode").unwrap_or(-1) {
-        1 => Surface::Cutout,
-        2 | 3 => Surface::Transparent,
-        0 => Surface::Opaque,
-        _ => match mat.saved.int("_Surface").unwrap_or(0) {
-            1 => Surface::Transparent,
-            _ if mat.saved.int("_AlphaClip").is_some_and(|v| v == 1)
-                || mat.saved.int("_UseCutout").is_some_and(|v| v == 1) =>
-            {
-                Surface::Cutout
-            }
-            _ if queue_of(mat) >= 3000 => Surface::Transparent,
-            _ => Surface::Opaque,
-        },
-    };
-    let queue = queue_of(mat);
-
     out.materials.push(RenderMaterial {
-        color,
+        color: mat.base_color(),
         main_texture,
         normal_map,
         mask_map,
         emission_map,
-        emission_color,
-        metallic,
-        smoothness,
-        cutoff,
-        shader: shader_family(mat),
-        surface,
-        queue,
+        emission_color: mat.emission_color(),
+        metallic: mat.metallic(),
+        smoothness: mat.smoothness(),
+        cutoff: mat.cutoff(),
+        shader: mat.shader_family().to_string(),
+        surface: match mat.surface_mode() {
+            SurfaceMode::Opaque => Surface::Opaque,
+            SurfaceMode::Cutout => Surface::Cutout,
+            SurfaceMode::Transparent => Surface::Transparent,
+        },
+        queue: mat.render_queue(),
         name: mat.name.clone(),
         unlit: false,
     });
     let idx = out.materials.len() - 1;
     cache.materials.insert(key, idx);
     Ok(idx)
-}
-
-/// The material's render queue: its own when it sets one, otherwise the default for its surface.
-#[cfg(feature = "bundle")]
-fn queue_of(mat: &Material) -> i32 {
-    if mat.custom_render_queue >= 0 {
-        return mat.custom_render_queue;
-    }
-    2000
-}
-
-/// A guess at the shader family, from the property names the material carries.
-///
-/// The scene keeps it for diagnostics and for a host that wants to know how faithful the
-/// approximation is: the renderer draws one physical model for every family.
-#[cfg(feature = "bundle")]
-fn shader_family(mat: &Material) -> String {
-    let has = |key: &str| mat.saved.tex_env(key).is_some() || mat.saved.float(key).is_some();
-    if has("_BaseMap") || has("_BaseColor") || has("_Smoothness") || has("_WorkflowMode") {
-        "Universal Render Pipeline/Lit".to_string()
-    } else if has("_UseCutout") || has("_ShadowColor") || has("_LightMinLimit") {
-        "lilToon".to_string()
-    } else if has("_RimColor") || has("_MatCapTex") {
-        "MToon".to_string()
-    } else {
-        "Standard".to_string()
-    }
 }
 
 /// Add a texture (and decode it to RGBA8) to the scene, returning its index.
@@ -1021,16 +932,19 @@ fn add_ugui_canvases(
             if let Some(UguiComponent::CanvasScaler(cs)) =
                 parse_ugui_component(&mb, script.as_ref())
             {
-                scaler = convert_canvas_scaler(&cs);
+                scaler = CanvasScalerConfig {
+                    ui_scale_mode: cs.ui_scale_mode,
+                    scale_factor: cs.scale_factor,
+                    reference_resolution: [cs.reference_resolution.x, cs.reference_resolution.y],
+                    screen_match_mode: cs.screen_match_mode,
+                    match_width_or_height: cs.match_width_or_height,
+                    reference_pixels_per_unit: cs.reference_pixels_per_unit,
+                };
                 break;
             }
         }
 
-        let render_mode = match canvas.render_mode {
-            1 => CanvasRenderMode::ScreenSpaceCamera,
-            2 => CanvasRenderMode::WorldSpace,
-            _ => CanvasRenderMode::ScreenSpaceOverlay,
-        };
+        let render_mode = canvas.render_mode_kind();
 
         let (world_transform, world_size) = if render_mode == CanvasRenderMode::WorldSpace {
             let xform = world_matrix(resolver, canvas.game_object, canvas_file)
@@ -1305,10 +1219,10 @@ fn walk_rect_transform(
                         graphic = Some(UguiGraphic::Image(UguiImage {
                             color: [img.color.r, img.color.g, img.color.b, img.color.a],
                             sprite,
-                            image_type: convert_image_type(img.image_type),
+                            image_type: img.image_type,
                             preserve_aspect: img.preserve_aspect,
                             fill_center: img.fill_center,
-                            fill_method: convert_fill_method(img.fill_method),
+                            fill_method: img.fill_method,
                             fill_amount: img.fill_amount,
                             fill_clockwise: img.fill_clockwise,
                             fill_origin: img.fill_origin,
@@ -1371,7 +1285,7 @@ fn walk_rect_transform(
                             color: [txt.color.r, txt.color.g, txt.color.b, txt.color.a],
                             font,
                             font_size: txt.font_size,
-                            alignment: convert_text_alignment(txt.alignment),
+                            alignment: txt.alignment,
                             line_spacing,
                             rich_text: txt.rich_text,
                             wrap: txt.horizontal_overflow == model_ugui::HorizontalOverflow::Wrap,
@@ -1398,7 +1312,7 @@ fn walk_rect_transform(
                                 h.padding[2] as f32,
                                 h.padding[3] as f32,
                             ],
-                            child_alignment: convert_text_alignment(h.child_alignment),
+                            child_alignment: h.child_alignment,
                             spacing: h.spacing,
                             child_force_expand_width: h.child_force_expand_width,
                             child_force_expand_height: h.child_force_expand_height,
@@ -1415,7 +1329,7 @@ fn walk_rect_transform(
                                 v.padding[2] as f32,
                                 v.padding[3] as f32,
                             ],
-                            child_alignment: convert_text_alignment(v.child_alignment),
+                            child_alignment: v.child_alignment,
                             spacing: v.spacing,
                             child_force_expand_width: v.child_force_expand_width,
                             child_force_expand_height: v.child_force_expand_height,
@@ -1432,7 +1346,7 @@ fn walk_rect_transform(
                                 g.padding[2] as f32,
                                 g.padding[3] as f32,
                             ],
-                            child_alignment: convert_text_alignment(g.child_alignment),
+                            child_alignment: g.child_alignment,
                             cell_size: [g.cell_size.x, g.cell_size.y],
                             spacing: [g.spacing.x, g.spacing.y],
                             start_corner: g.start_corner,
@@ -1456,7 +1370,7 @@ fn walk_rect_transform(
                         let (slider_value, slider_min, slider_max) =
                             sel.slider_value.unwrap_or((0.0, 0.0, 1.0));
                         selectable = Some(UguiSelectable {
-                            kind: convert_selectable_kind(sel.kind),
+                            kind: sel.kind,
                             interactable: sel.interactable,
                             normal_color: [
                                 sel.normal_color.r,
@@ -1590,89 +1504,6 @@ fn resolve_sprite_texture(
         (Some(idx), uv_min, uv_max)
     } else {
         (None, [0.0, 0.0], [1.0, 1.0])
-    }
-}
-
-#[cfg(feature = "bundle")]
-fn convert_canvas_scaler(
-    cs: &unity_asset_model::classes::ugui::CanvasScaler,
-) -> crate::ugui::CanvasScalerConfig {
-    use unity_asset_model::classes::ugui as m;
-    crate::ugui::CanvasScalerConfig {
-        ui_scale_mode: match cs.ui_scale_mode {
-            m::UiScaleMode::ConstantPixelSize => crate::ugui::UiScaleMode::ConstantPixelSize,
-            m::UiScaleMode::ScaleWithScreenSize => crate::ugui::UiScaleMode::ScaleWithScreenSize,
-            m::UiScaleMode::ConstantPhysicalSize => crate::ugui::UiScaleMode::ConstantPhysicalSize,
-        },
-        scale_factor: cs.scale_factor,
-        reference_resolution: [cs.reference_resolution.x, cs.reference_resolution.y],
-        screen_match_mode: match cs.screen_match_mode {
-            m::ScreenMatchMode::MatchWidthOrHeight => {
-                crate::ugui::ScreenMatchMode::MatchWidthOrHeight
-            }
-            m::ScreenMatchMode::Expand => crate::ugui::ScreenMatchMode::Expand,
-            m::ScreenMatchMode::Shrink => crate::ugui::ScreenMatchMode::Shrink,
-        },
-        match_width_or_height: cs.match_width_or_height,
-        reference_pixels_per_unit: cs.reference_pixels_per_unit,
-    }
-}
-
-#[cfg(feature = "bundle")]
-fn convert_image_type(
-    t: unity_asset_model::classes::ugui::ImageType,
-) -> crate::ugui::UguiImageType {
-    use unity_asset_model::classes::ugui::ImageType as M;
-    match t {
-        M::Simple => crate::ugui::UguiImageType::Simple,
-        M::Sliced => crate::ugui::UguiImageType::Sliced,
-        M::Tiled => crate::ugui::UguiImageType::Tiled,
-        M::Filled => crate::ugui::UguiImageType::Filled,
-    }
-}
-
-#[cfg(feature = "bundle")]
-fn convert_fill_method(
-    f: unity_asset_model::classes::ugui::FillMethod,
-) -> crate::ugui::UguiFillMethod {
-    use unity_asset_model::classes::ugui::FillMethod as M;
-    match f {
-        M::Horizontal => crate::ugui::UguiFillMethod::Horizontal,
-        M::Vertical => crate::ugui::UguiFillMethod::Vertical,
-        M::Radial90 => crate::ugui::UguiFillMethod::Radial90,
-        M::Radial180 => crate::ugui::UguiFillMethod::Radial180,
-        M::Radial360 => crate::ugui::UguiFillMethod::Radial360,
-    }
-}
-
-#[cfg(feature = "bundle")]
-fn convert_text_alignment(
-    a: unity_asset_model::classes::ugui::TextAlignment,
-) -> crate::ugui::UguiTextAlignment {
-    use unity_asset_model::classes::ugui::TextAlignment as M;
-    match a {
-        M::UpperLeft => crate::ugui::UguiTextAlignment::UpperLeft,
-        M::UpperCenter => crate::ugui::UguiTextAlignment::UpperCenter,
-        M::UpperRight => crate::ugui::UguiTextAlignment::UpperRight,
-        M::MiddleLeft => crate::ugui::UguiTextAlignment::MiddleLeft,
-        M::MiddleCenter => crate::ugui::UguiTextAlignment::MiddleCenter,
-        M::MiddleRight => crate::ugui::UguiTextAlignment::MiddleRight,
-        M::LowerLeft => crate::ugui::UguiTextAlignment::LowerLeft,
-        M::LowerCenter => crate::ugui::UguiTextAlignment::LowerCenter,
-        M::LowerRight => crate::ugui::UguiTextAlignment::LowerRight,
-    }
-}
-
-#[cfg(feature = "bundle")]
-fn convert_selectable_kind(
-    k: unity_asset_model::classes::ugui::SelectableKind,
-) -> crate::ugui::UguiSelectableKind {
-    use unity_asset_model::classes::ugui::SelectableKind as M;
-    match k {
-        M::Button => crate::ugui::UguiSelectableKind::Button,
-        M::Toggle => crate::ugui::UguiSelectableKind::Toggle,
-        M::Slider => crate::ugui::UguiSelectableKind::Slider,
-        M::Selectable => crate::ugui::UguiSelectableKind::Selectable,
     }
 }
 

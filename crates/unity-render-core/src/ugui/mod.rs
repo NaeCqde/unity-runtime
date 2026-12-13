@@ -34,9 +34,16 @@ pub mod tessellate;
 mod tests;
 
 pub use font::{parse_rich_text, GlyphAtlas, PositionedGlyph, RichTextRun};
+// The uGUI component enums are Unity semantics and live in unity-asset next to the typed classes;
+// this crate aliases them so layout and tessellation keep their short local names.
 pub use interact::{UguiEvent, UguiInteractionState};
 pub use layout::{ResolvedNode, UguiLayout};
 pub use tessellate::bake_world_canvases;
+pub use unity_asset_model::classes::canvas::CanvasRenderMode;
+pub use unity_asset_model::classes::ugui::{
+    FillMethod as UguiFillMethod, ImageType as UguiImageType, ScreenMatchMode,
+    SelectableKind as UguiSelectableKind, TextAlignment as UguiTextAlignment, UiScaleMode,
+};
 
 use crate::math::Mat4;
 use crate::model::RenderScene;
@@ -143,42 +150,6 @@ impl UguiScene {
     pub fn bake_world_canvases(scene: &mut RenderScene) {
         tessellate::bake_world_canvases(scene);
     }
-}
-
-/// How a [`UguiCanvas`] is positioned and projected (`Canvas.renderMode`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum CanvasRenderMode {
-    /// Drawn directly in screen space on top of the 3D scene (`0`).
-    #[default]
-    ScreenSpaceOverlay,
-    /// Drawn in screen space at `plane_distance` in front of a camera (`1`).
-    ScreenSpaceCamera,
-    /// Placed in 3D world space using [`UguiCanvas::world_transform`] (`2`).
-    WorldSpace,
-}
-
-/// Scaling mode of `CanvasScaler` (`CanvasScaler.ScaleMode`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum UiScaleMode {
-    /// Keep UI elements the same size in pixels regardless of viewport size (`0`).
-    #[default]
-    ConstantPixelSize,
-    /// Scale UI elements relative to [`CanvasScalerConfig::reference_resolution`] (`1`).
-    ScaleWithScreenSize,
-    /// Keep UI elements at a constant physical size (`2`).
-    ConstantPhysicalSize,
-}
-
-/// Screen matching strategy when [`UiScaleMode::ScaleWithScreenSize`] is active.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum ScreenMatchMode {
-    /// Log-interpolate between matching width (`0.0`) and height (`1.0`).
-    #[default]
-    MatchWidthOrHeight,
-    /// Expand the canvas so it is never smaller than the reference resolution.
-    Expand,
-    /// Shrink/crop the canvas so it is never larger than the reference resolution.
-    Shrink,
 }
 
 /// Configuration of `UnityEngine.UI.CanvasScaler`.
@@ -315,27 +286,6 @@ impl Default for UguiSprite {
     }
 }
 
-/// Rendering mode of [`UguiImage`] (`Image.Type`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum UguiImageType {
-    #[default]
-    Simple,
-    Sliced,
-    Tiled,
-    Filled,
-}
-
-/// Fill direction/pattern of [`UguiImageType::Filled`] (`Image.FillMethod`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum UguiFillMethod {
-    #[default]
-    Horizontal,
-    Vertical,
-    Radial90,
-    Radial180,
-    Radial360,
-}
-
 /// `UnityEngine.UI.Image` component data.
 #[derive(Debug, Clone, PartialEq)]
 pub struct UguiImage {
@@ -387,43 +337,6 @@ impl Default for UguiRawImage {
             texture: None,
             uv_rect: [0.0, 0.0, 1.0, 1.0],
             raycast_target: true,
-        }
-    }
-}
-
-/// Nine-point alignment shared by `Text`, `TextMeshProUGUI` and layout groups.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum UguiTextAlignment {
-    #[default]
-    UpperLeft,
-    UpperCenter,
-    UpperRight,
-    MiddleLeft,
-    MiddleCenter,
-    MiddleRight,
-    LowerLeft,
-    LowerCenter,
-    LowerRight,
-}
-
-impl UguiTextAlignment {
-    /// Horizontal anchor: `0` = left, `1` = center, `2` = right.
-    #[inline]
-    pub const fn horizontal(self) -> u8 {
-        match self {
-            Self::UpperLeft | Self::MiddleLeft | Self::LowerLeft => 0,
-            Self::UpperCenter | Self::MiddleCenter | Self::LowerCenter => 1,
-            Self::UpperRight | Self::MiddleRight | Self::LowerRight => 2,
-        }
-    }
-
-    /// Vertical anchor: `0` = upper, `1` = middle, `2` = lower.
-    #[inline]
-    pub const fn vertical(self) -> u8 {
-        match self {
-            Self::UpperLeft | Self::UpperCenter | Self::UpperRight => 0,
-            Self::MiddleLeft | Self::MiddleCenter | Self::MiddleRight => 1,
-            Self::LowerLeft | Self::LowerCenter | Self::LowerRight => 2,
         }
     }
 }
@@ -582,16 +495,6 @@ impl Default for UguiLayoutElement {
             flexible_height: -1.0,
         }
     }
-}
-
-/// Interactive widget category (`Button`, `Toggle`, `Slider` or generic `Selectable`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum UguiSelectableKind {
-    #[default]
-    Button,
-    Toggle,
-    Slider,
-    Selectable,
 }
 
 /// Interactive `UnityEngine.UI.Selectable` state and color-tint block.
