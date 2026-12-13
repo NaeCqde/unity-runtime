@@ -2,6 +2,8 @@
 
 ## 次の版
 
+- Shader の player 形式を実バンドルに合わせて読めるようにした: `m_PlayerSubPrograms`(プラットフォーム別グループを平坦化、`SubProgramInfo::is_player`)、`m_Platforms` のバイト配列、レンダーステートの実フィールド名(`rtBlend0`/`zTest`/`zWrite`/`culling`/`offsetFactor` 等、定数は名前 `"<noninit>"`)、タグの `m_Tags.tags`。プログラム抽出はセグメント先頭の sub-blob 表(個数+(offset,length) の三つ組でセグメントを敷き詰める)を解釈し、`ExtractedProgram::blob_index` に `m_BlobIndex` に対応する sub-blob 番号を入れる(パラメータ blob とプログラム blob が混在する)。プログラム表の探索は `m_ParsedForm` の後ろにある実レイアウトに合わせ、4 バイト刻みで本文全体を走査する
+
 - Shader パスのレンダーステートの型付き読み取りを足した(`PassInfo::render_state` / `tag`): `m_RtBlend[0]`(blend op・src/dst・alpha 側・color mask)、`m_ZTest`、`m_ZWrite`、`m_Culling`、`m_Offset`、`m_AlphaToMask`、タグ。動的な `[ _Property ]` 値と `m_ZWrite` の `-1`(既定)は定数として読まず `None` にする。ステンシルは raw に残る
 
 - Shader のコンパイル済みプログラム抽出を足した: `unity-asset-codec` に `spirv`(生 SPIR-V モジュールの特定と正確な切り出し)、`unity-asset-model` の `Shader::extracted_programs_from_bytes` / `spirv_programs_from_bytes`(プラットフォーム行・セグメント単位で SPIR-V / DXBC / ソーステキスト / 未分類に分類。SMOL-V 符号化された Vulkan プログラムは未分類として残る)と、サブシェーダ/パス/キーワードバリアントの型付き読み取り(`SubShader::passes`、`PassInfo`、`SubProgramInfo`。未モデル化フィールドは raw に保持)+マテリアルの有効キーワードに対応するバリアント選択(`select_variant`)

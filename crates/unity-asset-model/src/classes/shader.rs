@@ -174,7 +174,11 @@ pub struct SubProgramInfo {
     /// Player builds may move this into the blob instead (`m_PlayerSubPrograms` in
     /// [`Self::raw`]); either way it is preserved, not interpreted, at this layer.
     pub parameters: Option<Val>,
-    /// The whole `SerializedSubProgram` value, for anything not modelled above.
+    /// True when this variant came from `m_PlayerSubPrograms` (the player
+    /// form: blob index and keywords only, no channels or parameters).
+    pub is_player: bool,
+    /// The whole `SerializedSubProgram`/`PlayerSubProgram` value, for anything
+    /// not modelled above.
     pub raw: Val,
 }
 
@@ -216,6 +220,7 @@ impl SubProgramInfo {
                 .unwrap_or(0),
             channels,
             parameters: v.get("m_Parameters").cloned(),
+            is_player: false,
             raw: v.clone(),
         }
     }
@@ -265,6 +270,23 @@ impl PassInfo {
                     .iter()
                     .map(|sp| SubProgramInfo::from_val(stage, sp)),
             );
+            // Player form: `m_SubPrograms` is empty and the variants live in
+            // `m_PlayerSubPrograms`, nested in per-platform groups (most of
+            // them empty). Flatten every group; the bytecode kind, not the
+            // group, decides what a renderer can use.
+            let groups = v
+                .dig(&[stage.field_name(), "m_PlayerSubPrograms"])
+                .and_then(Val::as_arr)
+                .unwrap_or(&[]);
+            for group in groups {
+                if let Some(variants) = group.as_arr() {
+                    programs.extend(variants.iter().map(|sp| {
+                        let mut info = SubProgramInfo::from_val(stage, sp);
+                        info.is_player = true;
+                        info
+                    }));
+                }
+            }
         }
         PassInfo {
             name: v
@@ -272,13 +294,16 @@ impl PassInfo {
                 .and_then(Val::as_str)
                 .unwrap_or("")
                 .to_owned(),
-            platforms: v
-                .get("m_Platforms")
-                .and_then(Val::as_arr)
-                .unwrap_or(&[])
-                .iter()
-                .filter_map(Val::as_i64)
-                .collect(),
+            platforms: match v.get("m_Platforms") {
+                // Player form writes a byte array.
+                Some(Val::Bytes(bytes)) => bytes.iter().map(|b| i64::from(*b)).collect(),
+                other => other
+                    .and_then(Val::as_arr)
+                    .unwrap_or(&[])
+                    .iter()
+                    .filter_map(Val::as_i64)
+                    .collect(),
+            },
             programs,
             raw: v.clone(),
         }
@@ -451,15 +476,16 @@ pub struct PassRenderState {
 }
 
 /// Read one `ShaderFloatValue`-shaped field: a plain number, or a struct
-/// `{val, name}` whose constant counts only when `name` is empty (a named
-/// value is a dynamic material-property reference, not a constant).
+/// `{val, name}` whose constant counts only when `name` is empty or
+/// `"<noninit>"` (any other name is a dynamic material-property reference,
+/// not a constant).
 fn state_number(v: Option<&Val>) -> Option<f32> {
     let v = v?;
     if let Some(n) = v.as_f32() {
         return Some(n);
     }
     let name = v.get("name").and_then(Val::as_str).unwrap_or("");
-    if !name.is_empty() {
+    if !name.is_empty() && name != "<noninit>" {
         return None;
     }
     v.get("val").and_then(Val::as_f32)
@@ -488,10 +514,12 @@ impl PassInfo {
             .get("m_RtBlend")
             .and_then(Val::as_arr)
             .and_then(|rts| rts.first())
+            .or_else(|| state.get("rtBlend0"))
             .map(blend_of)
             .unwrap_or_default();
         let tags = state
             .dig(&["m_Tags", "m_Tags"])
+            .or_else(|| state.dig(&["m_Tags", "tags"]))
             .or_else(|| state.get("m_Tags"))
             .and_then(Val::as_arr)
             .unwrap_or(&[])
@@ -506,28 +534,46 @@ impl PassInfo {
             blend,
             separate_blend: state
                 .get("m_RtSeparateBlend")
+                .or_else(|| state.get("rtSeparateBlend"))
                 .and_then(Val::as_bool)
                 .unwrap_or(false),
-            depth_test: state_int(state.get("m_ZTest")).and_then(CompareFunction::from_unity),
-            depth_write: match state_int(state.get("m_ZWrite")) {
+            depth_test: state_int(state.get("m_ZTest").or_else(|| state.get("zTest")))
+                .and_then(CompareFunction::from_unity),
+            depth_write: match state_int(state.get("m_ZWrite").or_else(|| state.get("zWrite"))) {
                 Some(0) => Some(false),
                 Some(1) => Some(true),
                 _ => None,
             },
-            cull: match state_int(state.get("m_Culling")) {
+            cull: match state_int(state.get("m_Culling").or_else(|| state.get("culling"))) {
                 Some(0) => Some(CullMode::Off),
                 Some(1) => Some(CullMode::Front),
                 Some(2) => Some(CullMode::Back),
                 _ => None,
             },
-            offset: state.get("m_Offset").and_then(|o| {
-                Some((
-                    state_number(o.get("factor"))?,
-                    state_number(o.get("units"))?,
-                ))
-            }),
-            alpha_to_mask: state_int(state.get("m_AlphaToMask")).map(|v| v != 0),
-            lighting: state.get("m_Lighting").and_then(Val::as_bool),
+            offset: state
+                .get("m_Offset")
+                .and_then(|o| {
+                    Some((
+                        state_number(o.get("factor"))?,
+                        state_number(o.get("units"))?,
+                    ))
+                })
+                .or_else(|| {
+                    Some((
+                        state_number(state.get("offsetFactor"))?,
+                        state_number(state.get("offsetUnits"))?,
+                    ))
+                }),
+            alpha_to_mask: state_int(
+                state
+                    .get("m_AlphaToMask")
+                    .or_else(|| state.get("alphaToMask")),
+            )
+            .map(|v| v != 0),
+            lighting: state
+                .get("m_Lighting")
+                .or_else(|| state.get("lighting"))
+                .and_then(Val::as_bool),
             lod: state.get("m_LOD").and_then(Val::as_i64),
             tags,
         }
@@ -715,10 +761,6 @@ const MAX_PROGRAM_BYTES: usize = 256 << 20;
 /// to a match length. A larger `decompressedLengths` entry is not a real block.
 const LZ4_MAX_RATIO: usize = 256;
 
-/// How far the fallback scan looks for the program tables. The known layouts put them right
-/// after `m_Name`, so this only bounds the work a malformed body can cause.
-const MAX_TABLE_SCAN: usize = 64 << 10;
-
 /// Where the program tables of a Shader body sit.
 struct Tables {
     offsets: Table,
@@ -830,10 +872,12 @@ fn find_tables(body: &[u8]) -> Option<Tables> {
             return Some(t);
         }
     }
-    // Fall back to a scan when the body layout differs from the known one. A body can be
-    // attacker-sized, so the scan is bounded rather than quadratic in its length.
-    let scan = body.len().min(MAX_TABLE_SCAN).saturating_sub(16);
-    (0..scan).find_map(|at| tables_at(body, at))
+    // Fall back to a scan when the body layout differs from the known one: a
+    // real Shader body puts `m_ParsedForm` (props, passes) before the tables,
+    // which can be hundreds of kilobytes. The tables are 4-aligned and must
+    // tile the blob exactly, so an aligned scan stays cheap and unambiguous.
+    let scan = body.len().saturating_sub(16);
+    (0..scan).step_by(4).find_map(|at| tables_at(body, at))
 }
 
 impl Tables {
@@ -843,7 +887,8 @@ impl Tables {
     }
 
     /// Every decompressed segment: `(table row, segment index, bytes)` in table order.
-    /// The segment index is what a variant's `m_BlobIndex` refers to within its row.
+    /// A variant's `m_BlobIndex` refers to a sub-blob inside a segment (see
+    /// [`sub_blobs`]), not to the segment itself.
     fn segments(&self, body: &[u8]) -> Result<Vec<(usize, usize, Vec<u8>)>> {
         let blob = self.blob(body);
         let mut out = Vec::new();
@@ -958,8 +1003,14 @@ pub struct ExtractedProgram {
     /// Row of the program tables: one row per platform the shader was compiled for,
     /// in the order the tables list them.
     pub platform_row: usize,
-    /// Segment index within the row: the index a variant's `m_BlobIndex` refers to.
+    /// Segment index within the row (one segment per stage in the tables).
     pub segment_index: usize,
+    /// Index of the sub-blob inside the segment: the index a variant's
+    /// `m_BlobIndex` refers to. A player segment starts with a sub-blob
+    /// table (`u32` count, then `(offset, length, 0)` triples tiling the
+    /// rest of the segment) mixing parameter blobs and program blobs; a
+    /// segment without that table is one blob, index 0.
+    pub blob_index: usize,
     /// Byte offset of this program inside its decompressed segment (a segment can hold
     /// a Unity-side prefix before the program, and more than one program).
     pub offset_in_segment: usize,
@@ -990,6 +1041,38 @@ fn looks_like_source_text(raw: &[u8]) -> bool {
         || text.starts_with("//")
 }
 
+/// Split a decompressed segment into its sub-blobs: `(blob index, offset in
+/// segment, bytes)`. A player segment opens with a table — `u32` count, then
+/// that many `(offset, length, reserved)` triples tiling the rest of the
+/// segment exactly (verified against real player bundles). Anything that
+/// does not tile exactly is one blob covering the whole segment.
+fn sub_blobs(raw: &[u8]) -> Vec<(usize, usize, &[u8])> {
+    let table = (|| {
+        let count = u32_at(raw, 0)? as usize;
+        if count == 0 || count > 100_000 {
+            return None;
+        }
+        let header = 4usize.checked_add(count.checked_mul(12)?)?;
+        if header > raw.len() {
+            return None;
+        }
+        let mut out = Vec::with_capacity(count);
+        let mut expect = header;
+        for i in 0..count {
+            let at = 4 + i * 12;
+            let offset = u32_at(raw, at)? as usize;
+            let length = u32_at(raw, at + 4)? as usize;
+            if offset != expect || offset.checked_add(length)? > raw.len() {
+                return None;
+            }
+            out.push((i, offset, &raw[offset..offset + length]));
+            expect = offset + length;
+        }
+        (expect == raw.len()).then_some(out)
+    })();
+    table.unwrap_or_else(|| vec![(0, 0, raw)])
+}
+
 impl Shader {
     /// Every compiled program in a Shader body, classified by bytecode kind.
     ///
@@ -1005,56 +1088,62 @@ impl Shader {
             .ok_or_else(|| anyhow!("Shader body has no compressed program tables"))?;
         let mut out = Vec::new();
         for (row, segment, raw) in tables.segments(body)? {
-            let mut found = false;
-            for module in spirv::find_modules(&raw) {
-                found = true;
-                out.push(ExtractedProgram {
-                    platform_row: row,
-                    segment_index: segment,
-                    offset_in_segment: module.offset,
-                    kind: BytecodeKind::SpirV {
-                        version: module.header.version_major_minor(),
-                        bound: module.header.bound,
-                    },
-                    bytes: module.bytes.to_vec(),
-                });
-            }
-            // DXBC containers have no offset in the existing scan API, so locate each
-            // container's bytes by its declared total size from the magic positions.
-            let mut at = 0usize;
-            while at + 4 <= raw.len() {
-                let Some(i) = raw[at..].windows(4).position(|w| w == b"DXBC") else {
-                    break;
-                };
-                let start = at + i;
-                match unity_asset_codec::dxbc::parse_container(&raw, start) {
-                    Ok(container) => {
-                        found = true;
-                        let len = (container.total_size as usize).min(raw.len() - start);
-                        out.push(ExtractedProgram {
-                            platform_row: row,
-                            segment_index: segment,
-                            offset_in_segment: start,
-                            kind: BytecodeKind::Dxbc,
-                            bytes: raw[start..start + len].to_vec(),
-                        });
-                        at = start + len.max(4);
-                    }
-                    Err(_) => at = start + 4,
+            for (blob_index, blob_start, blob) in sub_blobs(&raw) {
+                let mut found = false;
+                for module in spirv::find_modules(blob) {
+                    found = true;
+                    out.push(ExtractedProgram {
+                        platform_row: row,
+                        segment_index: segment,
+                        blob_index,
+                        offset_in_segment: blob_start + module.offset,
+                        kind: BytecodeKind::SpirV {
+                            version: module.header.version_major_minor(),
+                            bound: module.header.bound,
+                        },
+                        bytes: module.bytes.to_vec(),
+                    });
                 }
-            }
-            if !found {
-                out.push(ExtractedProgram {
-                    platform_row: row,
-                    segment_index: segment,
-                    offset_in_segment: 0,
-                    kind: if looks_like_source_text(&raw) {
-                        BytecodeKind::SourceText
-                    } else {
-                        BytecodeKind::Unknown
-                    },
-                    bytes: raw,
-                });
+                // DXBC containers have no offset in the existing scan API, so locate
+                // each container's bytes by its declared total size from the magic
+                // positions.
+                let mut at = 0usize;
+                while at + 4 <= blob.len() {
+                    let Some(i) = blob[at..].windows(4).position(|w| w == b"DXBC") else {
+                        break;
+                    };
+                    let start = at + i;
+                    match unity_asset_codec::dxbc::parse_container(blob, start) {
+                        Ok(container) => {
+                            found = true;
+                            let len = (container.total_size as usize).min(blob.len() - start);
+                            out.push(ExtractedProgram {
+                                platform_row: row,
+                                segment_index: segment,
+                                blob_index,
+                                offset_in_segment: blob_start + start,
+                                kind: BytecodeKind::Dxbc,
+                                bytes: blob[start..start + len].to_vec(),
+                            });
+                            at = start + len.max(4);
+                        }
+                        Err(_) => at = start + 4,
+                    }
+                }
+                if !found {
+                    out.push(ExtractedProgram {
+                        platform_row: row,
+                        segment_index: segment,
+                        blob_index,
+                        offset_in_segment: blob_start,
+                        kind: if looks_like_source_text(blob) {
+                            BytecodeKind::SourceText
+                        } else {
+                            BytecodeKind::Unknown
+                        },
+                        bytes: blob.to_vec(),
+                    });
+                }
             }
         }
         Ok(out)
@@ -1485,5 +1574,131 @@ mod tests {
         assert_eq!(dynamic.render_state().cull, None);
         assert_eq!(dynamic.render_state().depth_write, None);
         assert!(dynamic.render_state().blend.is_replace());
+    }
+
+    /// The player form as a real bundle writes it: `m_PlayerSubPrograms`
+    /// nested in platform groups, `m_Platforms` as bytes, render state under
+    /// `rtBlend0`/`zTest`/... with `"<noninit>"` constants, tags under
+    /// `m_Tags.tags`.
+    #[test]
+    fn player_pass_form_reads_variants_state_and_tags() {
+        let fv = |val: f32| {
+            obj(vec![
+                ("val", Val::F32(val)),
+                ("name", Val::Str("<noninit>".into())),
+            ])
+        };
+        let player = |blob: i64, kw: &[i64]| {
+            obj(vec![
+                ("m_BlobIndex", i(blob)),
+                (
+                    "m_KeywordIndices",
+                    Val::Arr(kw.iter().map(|k| Val::UInt(*k as u64)).collect()),
+                ),
+                ("m_GpuProgramType", i(15)),
+            ])
+        };
+        let prog = |variants: Vec<Val>| {
+            obj(vec![
+                ("m_SubPrograms", Val::Arr(Vec::new())),
+                (
+                    "m_PlayerSubPrograms",
+                    Val::Arr(vec![
+                        Val::Arr(Vec::new()),
+                        Val::Arr(Vec::new()),
+                        Val::Arr(Vec::new()),
+                        Val::Arr(variants),
+                    ]),
+                ),
+            ])
+        };
+        let pass = obj(vec![
+            ("m_Platforms", Val::Bytes(vec![4])),
+            (
+                "m_State",
+                obj(vec![
+                    ("m_Name", Val::Str("FORWARD".into())),
+                    (
+                        "rtBlend0",
+                        obj(vec![
+                            ("blendOp", fv(0.0)),
+                            ("srcBlend", fv(5.0)),
+                            ("destBlend", fv(10.0)),
+                            ("blendOpAlpha", fv(0.0)),
+                            ("srcBlendAlpha", fv(5.0)),
+                            ("destBlendAlpha", fv(10.0)),
+                            ("colMask", fv(15.0)),
+                        ]),
+                    ),
+                    ("rtSeparateBlend", Val::Bool(false)),
+                    ("zTest", fv(8.0)),
+                    ("zWrite", fv(0.0)),
+                    ("culling", fv(1.0)),
+                    ("offsetFactor", fv(0.0)),
+                    ("offsetUnits", fv(0.0)),
+                    ("alphaToMask", fv(0.0)),
+                    ("lighting", Val::Bool(false)),
+                    ("m_LOD", i(0)),
+                    (
+                        "m_Tags",
+                        obj(vec![(
+                            "tags",
+                            Val::Arr(vec![obj(vec![
+                                ("first", Val::Str("LightMode".into())),
+                                ("second", Val::Str("ForwardBase".into())),
+                            ])]),
+                        )]),
+                    ),
+                ]),
+            ),
+            ("progVertex", prog(vec![player(3, &[]), player(4, &[0])])),
+            ("progFragment", prog(vec![player(9, &[])])),
+        ]);
+        let info = PassInfo::from_val(&pass);
+        assert_eq!(info.platforms, vec![4]);
+        let vertex: Vec<_> = info.stage_programs(ShaderStage::Vertex).collect();
+        assert_eq!(vertex.len(), 2);
+        assert!(vertex.iter().all(|v| v.is_player));
+        assert_eq!(vertex[1].blob_index, 4);
+        assert_eq!(vertex[1].keyword_indices, vec![0]);
+        let state = info.render_state();
+        assert_eq!(state.blend.src_blend, Some(BlendFactor::SrcAlpha));
+        assert_eq!(state.blend.dst_blend, Some(BlendFactor::OneMinusSrcColor));
+        assert_eq!(state.depth_test, Some(CompareFunction::Always));
+        assert_eq!(state.depth_write, Some(false));
+        assert_eq!(state.cull, Some(CullMode::Front));
+        assert_eq!(info.tag("LightMode").as_deref(), Some("ForwardBase"));
+    }
+
+    /// A player segment: sub-blob table, a parameter blob, then a program
+    /// blob holding SPIR-V behind a prefix. `m_BlobIndex` names the sub-blob.
+    #[test]
+    fn extraction_indexes_sub_blobs_inside_a_segment() {
+        let module = spirv_module();
+        let params = vec![0x11u8; 16];
+        let mut program = vec![0u8; 8];
+        program.extend_from_slice(&module);
+        let header = 4 + 2 * 12;
+        let mut segment = Vec::new();
+        segment.extend_from_slice(&2u32.to_le_bytes());
+        segment.extend_from_slice(&(header as u32).to_le_bytes());
+        segment.extend_from_slice(&(params.len() as u32).to_le_bytes());
+        segment.extend_from_slice(&0u32.to_le_bytes());
+        segment.extend_from_slice(&((header + params.len()) as u32).to_le_bytes());
+        segment.extend_from_slice(&(program.len() as u32).to_le_bytes());
+        segment.extend_from_slice(&0u32.to_le_bytes());
+        segment.extend_from_slice(&params);
+        segment.extend_from_slice(&program);
+        let packed = compression::compress(&segment, Compression::Lz4).expect("deflate");
+        let body = body("Hidden/Test", &segment, &packed);
+
+        let programs = Shader::extracted_programs_from_bytes(&body).expect("programs");
+        assert_eq!(programs.len(), 2, "{programs:?}");
+        assert_eq!(programs[0].blob_index, 0);
+        assert_eq!(programs[0].kind, BytecodeKind::Unknown);
+        assert_eq!(programs[1].blob_index, 1);
+        assert!(programs[1].is_spirv());
+        assert_eq!(programs[1].bytes, module);
+        assert_eq!(programs[1].offset_in_segment, header + params.len() + 8);
     }
 }
