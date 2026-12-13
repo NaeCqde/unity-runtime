@@ -56,17 +56,20 @@ mod tests {
 
     #[test]
     fn capture_settings_survive_in_the_residual() {
-        let v = crate::fields::obj(vec![(
-            "m_GameObject",
-            PPtr {
-                file_id: 0,
-                path_id: 7,
-            }
-            .to_val(),
-        )]);
+        let v = crate::fields::obj(vec![
+            (
+                "m_GameObject",
+                PPtr {
+                    file_id: 0,
+                    path_id: 7,
+                }
+                .to_val(),
+            ),
+            ("m_Enabled", Val::Bool(true)),
+        ]);
         let mut v = v;
         match &mut v {
-            Val::Obj(fields) => fields.push(("m_Intensity".to_string(), crate::fields::u(1))),
+            Val::Obj(fields) => fields.push(("m_Intensity".to_string(), crate::fields::i(1))),
             _ => panic!("expected an object val"),
         }
         let probe = ReflectionProbe::from_val(&v).expect("parse with extras");

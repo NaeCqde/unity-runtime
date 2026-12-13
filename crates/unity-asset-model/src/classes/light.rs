@@ -170,9 +170,9 @@ mod tests {
                 }
                 .to_val(),
             ),
-            ("m_Enabled", true.to_val()),
-            ("m_Type", light_type::DIRECTIONAL.to_val()),
-            ("m_Shape", 0i32.to_val()),
+            ("m_Enabled", Val::Bool(true)),
+            ("m_Type", i(light_type::DIRECTIONAL)),
+            ("m_Shape", i(0)),
             (
                 "m_Color",
                 Color {
@@ -183,11 +183,11 @@ mod tests {
                 }
                 .to_val(),
             ),
-            ("m_Intensity", 1.0f32.to_val()),
-            ("m_Range", 10.0f32.to_val()),
-            ("m_SpotAngle", 30.0f32.to_val()),
-            ("m_InnerSpotAngle", 21.80208f32.to_val()),
-            ("m_CookieSize", 10.0f32.to_val()),
+            ("m_Intensity", Val::F32(1.0f32)),
+            ("m_Range", Val::F32(10.0f32)),
+            ("m_SpotAngle", Val::F32(30.0f32)),
+            ("m_InnerSpotAngle", Val::F32(21.80208f32)),
+            ("m_CookieSize", Val::F32(10.0f32)),
             (
                 "m_Shadows",
                 LightShadows {
