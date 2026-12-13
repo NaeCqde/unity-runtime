@@ -23,7 +23,7 @@ gif = ["dep:gif"]
 # (see `real_shaders`). Off by default: a build without it links no naga of its own and
 # every material takes the reproduction path; a build with it still falls back per
 # material when a program has no SPIR-V or conversion fails.
-real-shaders = ["dep:naga"]
+real-shaders = ["dep:naga", "unity-render-core/real-shaders"]
 
 [dependencies]
 anyhow.workspace = true

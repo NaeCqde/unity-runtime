@@ -74,10 +74,11 @@ pub struct Options {
     /// A host that embeds the viewer — a game, a tool with its own input — sets this to `false` and
     /// drives [`Camera`] and the renderer itself; the window then only opens, resizes and draws.
     pub controls: bool,
-    /// Initial shading model (`ShaderMode::Pbr` or `ShaderMode::Lite`). This is an explicit
-    /// override: it wins over [`Self::quality`]’s default mode until the host clears it with
-    /// [`Renderer::clear_shader_override`].
-    pub shader: ShaderMode,
+    /// Initial shading model override (`ShaderMode::Pbr` or `ShaderMode::Lite`), or `None`
+    /// to let [`Self::quality`] decide. An explicit override wins over the tier's default
+    /// mode and keeps every material on the reproduction path (the real-shader path draws
+    /// only without one).
+    pub shader: Option<ShaderMode>,
     /// Initial reproduction-path quality tier: how many scene lights a frame may carry, how many
     /// shadow cascades are rendered and whether PBR shading is allowed at all. Defaults to
     /// [`QualityTier::Low`] because this path is the one meant for low-spec machines.
@@ -97,6 +98,9 @@ pub struct Options {
     /// Whether screen-space Unity uGUI canvases are rendered and interactive (`U` key toggles at
     /// runtime).
     pub ugui: bool,
+    /// Whether the real-shader path may draw converted Unity programs (needs the
+    /// `real-shaders` feature, a tier above Low, and no shader override).
+    pub real_shaders: bool,
 }
 
 impl Default for Options {
@@ -106,7 +110,7 @@ impl Default for Options {
             size: (1280, 720),
             speed: 1.0,
             controls: true,
-            shader: ShaderMode::Pbr,
+            shader: None,
             quality: QualityTier::Low,
             lod: LodSettings::default(),
             #[cfg(feature = "vr")]
@@ -114,6 +118,7 @@ impl Default for Options {
             #[cfg(feature = "vr")]
             foveation: FoveationConfig::disabled(),
             ugui: true,
+            real_shaders: true,
         }
     }
 }
@@ -247,7 +252,10 @@ where
         camera,
         options: options.clone(),
         mode: options.mode,
-        shader: options.shader,
+        shader: options
+            .shader
+            .unwrap_or_else(|| options.quality.default_shader_mode()),
+        shader_override: options.shader,
         quality: options.quality,
         lod: options.lod,
         #[cfg(feature = "vr")]
@@ -294,6 +302,7 @@ struct App<'a, H> {
     options: Options,
     mode: ScreenMode,
     shader: ShaderMode,
+    shader_override: Option<ShaderMode>,
     quality: QualityTier,
     lod: LodSettings,
     #[cfg(feature = "vr")]
@@ -357,7 +366,10 @@ impl<H: CustomUiHandler> App<'_, H> {
         let window = Arc::new(event_loop.create_window(attributes)?);
         let (renderer, surface, mut config) = Renderer::for_surface(window.clone())?;
         renderer.set_quality(self.quality);
-        renderer.set_shader_mode(self.shader);
+        if let Some(shader) = self.options.shader {
+            renderer.set_shader_mode(shader);
+        }
+        renderer.set_real_shaders_enabled(self.options.real_shaders);
         renderer.set_lod_settings(self.lod);
         #[cfg(feature = "vr")]
         if self.vr_device.is_some() {
@@ -601,7 +613,13 @@ impl<H: CustomUiHandler> App<'_, H> {
     fn sync_renderer_settings(&self) {
         if let Some(state) = self.state.as_ref() {
             state.renderer.set_quality(self.quality);
-            state.renderer.set_shader_mode(self.shader);
+            // Only an explicit override (Options or the P toggle) pins the
+            // reproduction shader; otherwise the tier decides and the
+            // real-shader path may draw.
+            match self.shader_override {
+                Some(shader) => state.renderer.set_shader_mode(shader),
+                None => state.renderer.clear_shader_override(),
+            }
             state.renderer.set_lod_settings(self.lod);
             #[cfg(feature = "vr")]
             if self.vr_device.is_some() {
@@ -744,6 +762,7 @@ impl<H: CustomUiHandler> ApplicationHandler for App<'_, H> {
                     // Shader toggle: PBR <-> Lite.
                     Key::Character(ref c) if c.eq_ignore_ascii_case("p") => {
                         self.shader = self.shader.toggled();
+                        self.shader_override = Some(self.shader);
                         self.sync_renderer_settings();
                         eprintln!("unity-render: shader = {}", self.shader.as_str());
                     }

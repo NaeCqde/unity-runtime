@@ -75,7 +75,7 @@ use crate::shaders::{self, QualityTier, ShaderMode};
 /// converts on write.
 pub const OFFSCREEN_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 /// The depth format.
-const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+pub(crate) const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 /// The most shadow cascades the shaders and the shadow texture array carry.
 pub const MAX_SHADOW_CASCADES: usize = 4;
 /// The Medium tier's per-cascade shadow resolution; kept as the named default size.
@@ -243,6 +243,10 @@ pub struct FrameStats {
     /// Mirror surface quads drawn into the frame (including fallback
     /// surfaces that show no reflection).
     pub mirror_quads: u32,
+    /// Draw calls issued through the real-shader path (converted Unity
+    /// programs); zero when the path is inactive or every material fell
+    /// back to reproduction. Included in `draw_calls`.
+    pub real_draw_calls: u32,
 }
 
 /// The per-frame constants: the view, the key light and its shadow cascades. The layout
@@ -299,13 +303,13 @@ struct ShadowSettings {
 /// directional when it has one, the viewer's fallback key light for a lightless scene
 /// (an avatar), or nothing when the scene's sun is fully baked.
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct KeyLight {
+pub(crate) struct KeyLight {
     /// Direction the light shines along.
-    dir: [f32; 3],
+    pub(crate) dir: [f32; 3],
     /// Colour times intensity.
-    color: [f32; 3],
+    pub(crate) color: [f32; 3],
     /// Whether the key light contributes direct light at all.
-    enabled: bool,
+    pub(crate) enabled: bool,
     shadow: ShadowSettings,
 }
 
@@ -444,7 +448,7 @@ const NO_SH: ShRecord = [[0.0; 4]; 7];
 /// scale, `zw` offset) mapping the instance's second UV set into its atlas page, the
 /// packed light-probe SH record, and the LOD cross-fade weight (`x`; 1 = fully shown,
 /// dithered/alpha-faded below that during an authored LODGroup transition).
-type InstanceRecord = [f32; 52];
+pub(crate) type InstanceRecord = [f32; 52];
 
 /// Build one [`InstanceRecord`] from a model matrix, a lightmap scale/offset, the
 /// object's packed light-probe SH and its LOD fade weight.
@@ -469,21 +473,21 @@ fn instance_record(
 /// the shading identical to what it was before world lighting existed.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable, Default)]
-struct WorldGlobals {
+pub(crate) struct WorldGlobals {
     /// `xyz` position, `w` kind flag (0 spot, 1 directional, 2 point, 3 rectangle).
-    lights_pos: [[f32; 4]; MAX_LIGHTS],
+    pub(crate) lights_pos: [[f32; 4]; MAX_LIGHTS],
     /// `rgb` colour times intensity, `w` range (0 = unlimited).
-    lights_color: [[f32; 4]; MAX_LIGHTS],
+    pub(crate) lights_color: [[f32; 4]; MAX_LIGHTS],
     /// `x` outer cone angle rad, `y` inner cone angle rad, `z` unused, `w` unused.
-    lights_cone: [[f32; 4]; MAX_LIGHTS],
+    pub(crate) lights_cone: [[f32; 4]; MAX_LIGHTS],
     /// `xyz` forward axis of each light in world space, `w` unused.
-    lights_forward: [[f32; 4]; MAX_LIGHTS],
+    pub(crate) lights_forward: [[f32; 4]; MAX_LIGHTS],
     /// `x` light count, `yzw` unused.
-    count_and_flags: [f32; 4],
+    pub(crate) count_and_flags: [f32; 4],
     /// `rgb` fog colour at full density, `w` enabled flag.
-    fog_color: [f32; 4],
+    pub(crate) fog_color: [f32; 4],
     /// `x` density, `y` linear start, `z` linear end, `w` mode as float (0 none .. 4 exp2).
-    fog_params: [f32; 4],
+    pub(crate) fog_params: [f32; 4],
 }
 
 impl WorldGlobals {
@@ -804,8 +808,8 @@ struct GpuUiTexture {
 
 /// The uploader and the pipelines: create one and reuse it for every scene.
 pub struct Renderer {
-    device: wgpu::Device,
-    queue: wgpu::Queue,
+    pub(crate) device: wgpu::Device,
+    pub(crate) queue: wgpu::Queue,
     draw_layout: wgpu::BindGroupLayout,
     bones_layout: wgpu::BindGroupLayout,
     shadow_layout: wgpu::BindGroupLayout,
@@ -833,18 +837,18 @@ pub struct Renderer {
     pipelines: RefCell<HashMap<(wgpu::TextureFormat, ShaderMode, bool), ColorPipelines>>,
     shadow_static: wgpu::RenderPipeline,
     shadow_skinned: wgpu::RenderPipeline,
-    sampler: wgpu::Sampler,
+    pub(crate) sampler: wgpu::Sampler,
     shadow_sampler: wgpu::Sampler,
     dummy_bones: wgpu::BindGroup,
     globals_buffer: wgpu::Buffer,
-    globals_group: wgpu::BindGroup,
+    pub(crate) globals_group: wgpu::BindGroup,
     shadow_globals_buffer: wgpu::Buffer,
     shadow_globals_group: wgpu::BindGroup,
     /// Dynamic GPU vertex buffer carrying per-instance `mat4x4<f32>` model matrices.
     instance_buffer: RefCell<wgpu::Buffer>,
     instance_capacity: Cell<usize>,
     /// CPU scratch space reused across frames.
-    instance_scratch: RefCell<Vec<InstanceRecord>>,
+    pub(crate) instance_scratch: RefCell<Vec<InstanceRecord>>,
     palette: RefCell<Vec<[f32; 16]>>,
     palette_flat: RefCell<Vec<f32>>,
     /// CPU/GPU evaluation switch for skinning (see [`SkinningMode`]).
@@ -856,10 +860,10 @@ pub struct Renderer {
     /// Runtime-switchable shading model (`Pbr` or `Lite`).
     shader_mode: Cell<ShaderMode>,
     /// The reproduction-path quality tier: light cap, shadow gating and the default shader mode.
-    quality: Cell<QualityTier>,
+    pub(crate) quality: Cell<QualityTier>,
     /// An explicit shader-mode override set through [`Renderer::set_shader_mode`]; `None` means the
     /// tier and the materials' families decide every pass.
-    shader_override: Cell<Option<ShaderMode>>,
+    pub(crate) shader_override: Cell<Option<ShaderMode>>,
     /// Runtime-switchable frustum culling and distance LOD settings.
     lod_settings: Cell<LodSettings>,
     /// Runtime-switchable foveated rendering config (applied to `RenderLayer::World` only).
@@ -869,6 +873,12 @@ pub struct Renderer {
     ugui_enabled: Cell<bool>,
     /// Stats recorded by the most recent draw call(s).
     last_stats: Cell<FrameStats>,
+    /// Runtime switch for the real-shader path (see `crate::real_draw`).
+    pub(crate) real_shaders_enabled: Cell<bool>,
+    /// The last frame time `prepare` was given, for `_Time` built-ins.
+    pub(crate) frame_time: Cell<f32>,
+    /// The last frame-time step, for `unity_DeltaTime`.
+    pub(crate) frame_delta: Cell<f32>,
     // --- Foveated composite resources (VR view only) ---
     clamp_sampler: wgpu::Sampler,
     #[cfg(feature = "vr")]
@@ -1149,6 +1159,50 @@ impl Renderer {
     /// Enable or disable ScreenSpace uGUI canvas rendering at runtime.
     pub fn set_ugui_enabled(&self, enabled: bool) {
         self.ugui_enabled.set(enabled);
+    }
+
+    /// Whether the real-shader path is switched on (default on). It still
+    /// needs the `real-shaders` feature, a tier above
+    /// [`QualityTier::Low`], and no explicit shader-mode override to draw;
+    /// see [`Renderer::material_route_labels`] for the per-material result.
+    pub fn real_shaders_enabled(&self) -> bool {
+        self.real_shaders_enabled.get()
+    }
+
+    /// Switch the real-shader path on or off at runtime. Off draws every
+    /// material through the reproduction path, exactly as a build without
+    /// the feature does.
+    pub fn set_real_shaders_enabled(&self, enabled: bool) {
+        self.real_shaders_enabled.set(enabled);
+    }
+
+    /// One debug label per uploaded material (plus the trailing default),
+    /// saying which path draws it under the current configuration and why:
+    /// `[real] Body (converted SPIR-V (lilToon / FORWARD))` or
+    /// `[repro:Toon] Body (no SPIR-V program in bundle)`.
+    pub fn material_route_labels(&self, scene: &GpuScene) -> Vec<String> {
+        let active = self.real_shaders_active();
+        scene
+            .materials
+            .iter()
+            .zip(&scene.material_names)
+            .map(|(material, name)| {
+                if !active && material.route.route == crate::real_shaders::ShaderRoute::Real {
+                    let reason = if !cfg!(feature = "real-shaders") {
+                        "real-shaders feature disabled in this build"
+                    } else if !self.real_shaders_enabled.get() {
+                        "real-shader path switched off"
+                    } else if self.quality.get() == QualityTier::Low {
+                        "quality tier Low uses the reproduction path"
+                    } else {
+                        "explicit shader-mode override uses the reproduction path"
+                    };
+                    format!("[repro:{:?}] {name} ({reason})", material.route.family)
+                } else {
+                    material.route.debug_label(name)
+                }
+            })
+            .collect()
     }
 
     /// Whether planar-mirror reflections render (default on; the quality
@@ -2270,6 +2324,9 @@ impl Renderer {
             foveation: Cell::new(FoveationConfig::disabled()),
             ugui_enabled: Cell::new(true),
             last_stats: Cell::new(FrameStats::default()),
+            real_shaders_enabled: Cell::new(true),
+            frame_time: Cell::new(0.0),
+            frame_delta: Cell::new(1.0 / 60.0),
             clamp_sampler,
             #[cfg(feature = "vr")]
             foveate_layout,
@@ -2408,6 +2465,8 @@ impl Renderer {
             .iter()
             .map(|t| self.upload_texture(t))
             .collect::<Vec<_>>();
+        let texture_sizes: Vec<(u32, u32)> =
+            scene.textures.iter().map(|t| (t.width, t.height)).collect();
         let white_srgb = self.flat_texture([255, 255, 255, 255], true);
         let white_linear = self.flat_texture([255, 255, 255, 255], false);
         let flat_normal = self.flat_texture([128, 128, 255, 255], false);
@@ -2415,24 +2474,29 @@ impl Renderer {
         // One GPU bind group per scene material, plus a trailing default fallback.
         let mut materials = Vec::with_capacity(scene.materials.len() + 1);
         let mut material_families = Vec::with_capacity(scene.materials.len() + 1);
+        let mut material_names = Vec::with_capacity(scene.materials.len() + 1);
         for mat in &scene.materials {
             materials.push(self.material_group(
                 mat,
                 &textures,
+                &texture_sizes,
                 &white_srgb,
                 &white_linear,
                 &flat_normal,
             ));
             material_families.push(mat.family);
+            material_names.push(mat.name.clone());
         }
         let default_mat_idx = materials.len();
         materials.push(self.material_group(
             &Material::default(),
             &textures,
+            &texture_sizes,
             &white_srgb,
             &white_linear,
             &flat_normal,
         ));
+        material_names.push("(default)".to_owned());
         // The fallback group shades an unlabelled material, so it counts as an unknown family and the
         // tiers keep it on the lite reproduction shader.
         material_families.push(ShaderFamily::Other);
@@ -3256,6 +3320,34 @@ impl Renderer {
             #[cfg(feature = "world")]
             world_fog,
             material_families,
+            material_names,
+            ambient: {
+                #[cfg(feature = "world")]
+                {
+                    let ambient = &scene.world.ambient;
+                    let scale = |c: [f32; 4]| {
+                        [
+                            c[0] * ambient.intensity,
+                            c[1] * ambient.intensity,
+                            c[2] * ambient.intensity,
+                            c[3],
+                        ]
+                    };
+                    [
+                        scale(ambient.sky_color),
+                        scale(ambient.equator_color),
+                        scale(ambient.ground_color),
+                    ]
+                }
+                #[cfg(not(feature = "world"))]
+                {
+                    [
+                        [0.2, 0.2, 0.25, 1.0],
+                        [0.2, 0.2, 0.2, 1.0],
+                        [0.15, 0.15, 0.15, 1.0],
+                    ]
+                }
+            },
             #[cfg(feature = "world")]
             material_textures,
             #[cfg(feature = "world")]
@@ -3452,6 +3544,11 @@ impl Renderer {
     /// shadow cascades are fitted to each view's frustum, so they are rendered inside the
     /// world draw pass that knows the view, not here.
     pub fn prepare(&self, scene: &GpuScene, time: f32) {
+        let previous = self.frame_time.replace(time);
+        let delta = time - previous;
+        if delta > 0.0 && delta < 1.0 {
+            self.frame_delta.set(delta);
+        }
         self.update_bones(scene, time);
         // The particle clock follows the frame time unless the caller
         // pinned it with `GpuScene::set_particle_time`.
@@ -3504,6 +3601,8 @@ impl Renderer {
                     depth,
                     true,
                     false,
+                    width,
+                    height,
                 )
             }
             #[cfg(not(feature = "vr"))]
@@ -3516,6 +3615,8 @@ impl Renderer {
                 depth,
                 true,
                 false,
+                width,
+                height,
             )
         };
         #[cfg(feature = "world")]
@@ -3585,6 +3686,8 @@ impl Renderer {
                 &t.outer_depth_view,
                 true,
                 false,
+                outer_w,
+                outer_h,
             )
         };
 
@@ -3607,6 +3710,8 @@ impl Renderer {
                     &t.inner_depth_view,
                     true,
                     false,
+                    inner_size.0,
+                    inner_size.1,
                 )
             };
             stats.draw_calls += inner_stats.draw_calls;
@@ -3700,6 +3805,8 @@ impl Renderer {
             depth,
             false,
             false,
+            width,
+            height,
         );
         let mut combined = self.last_stats.get();
         combined.total_instances += ui_stats.total_instances;
@@ -4042,6 +4149,7 @@ impl Renderer {
     /// Internal: render all meshes matching `layer` in one render pass.
     #[allow(clippy::too_many_arguments)]
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     fn draw_layer_pass(
         &self,
         scene: &GpuScene,
@@ -4052,6 +4160,8 @@ impl Renderer {
         depth: &wgpu::TextureView,
         clear: bool,
         mirrored: bool,
+        width: u32,
+        height: u32,
     ) -> FrameStats {
         let is_ui = layer == RenderLayer::Ui;
         let tier = self.quality.get();
@@ -4336,6 +4446,18 @@ impl Renderer {
         }
 
         let instance_buf = self.instance_buffer.borrow();
+        // Real-shader draws for this pass (empty when the path is inactive);
+        // materials it covers skip the instanced reproduction draw below.
+        let real_frame = self.prepare_real_draws(
+            scene,
+            view,
+            layer,
+            format,
+            mirrored,
+            width,
+            height,
+            &batch_plans,
+        );
         let shader_mode = self.pass_shader_mode(scene, &batch_plans, &skinned_plans, tier);
         // World-component geometry for this frame (lines, trails, sprites),
         // evaluated and uploaded into the dynamic ribbon buffers.
@@ -4467,6 +4589,9 @@ impl Renderer {
                         if sub.transparent != blend {
                             continue;
                         }
+                        if real_frame.covers(sub.material) {
+                            continue;
+                        }
                         pass.set_bind_group(1, &scene.materials[sub.material].group, &[]);
                         let lod_ranges = &geo.submesh_lods[sub.submesh_index];
                         for (lod, &(first_inst, count)) in plan.iter().enumerate() {
@@ -4529,6 +4654,18 @@ impl Renderer {
                         stats.triangles += sub.index_count / 3;
                     }
                 }
+
+                // 2b) Real-shader draws: converted Unity programs for the
+                // static instances whose material resolved one.
+                self.draw_real(
+                    &mut pass,
+                    scene,
+                    &real_frame,
+                    blend,
+                    format,
+                    mirrored,
+                    &mut stats,
+                );
 
                 // 3) Terrains: the heightmap surface in splat passes (first
                 // opaque, later ones additive over the same depth), then
@@ -5849,6 +5986,8 @@ impl Renderer {
                         &depth_view,
                         clear,
                         true,
+                        res_w,
+                        res_h,
                     );
                     frame.draw_calls += stats.draw_calls;
                     frame.triangles += stats.triangles;
@@ -5864,6 +6003,8 @@ impl Renderer {
                         &depth_view,
                         clear,
                         true,
+                        res_w,
+                        res_h,
                     );
                     frame.draw_calls += stats.draw_calls;
                     frame.triangles += stats.triangles;
@@ -7450,7 +7591,7 @@ impl Renderer {
     }
 
     /// A 1x1 fallback texture. Colour fallbacks use sRGB; normal and mask fallbacks use linear.
-    fn flat_texture(&self, rgba: [u8; 4], srgb: bool) -> wgpu::TextureView {
+    pub(crate) fn flat_texture(&self, rgba: [u8; 4], srgb: bool) -> wgpu::TextureView {
         let gpu = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("flat"),
             size: wgpu::Extent3d {
@@ -7496,6 +7637,7 @@ impl Renderer {
         &self,
         material: &Material,
         textures: &[wgpu::TextureView],
+        texture_sizes: &[(u32, u32)],
         white_srgb: &wgpu::TextureView,
         white_linear: &wgpu::TextureView,
         flat_normal: &wgpu::TextureView,
@@ -7565,7 +7707,20 @@ impl Renderer {
                 },
             ],
         });
-        GpuMaterial { group, transparent }
+        let (real, route) = self.build_real_material(
+            material,
+            textures,
+            texture_sizes,
+            white_srgb,
+            white_linear,
+            flat_normal,
+        );
+        GpuMaterial {
+            group,
+            transparent,
+            real,
+            route,
+        }
     }
 
     fn bone_group(&self, buffer: &wgpu::Buffer) -> wgpu::BindGroup {
@@ -8051,7 +8206,11 @@ fn make_lightmap_group(
 }
 
 /// A 1x1 cubemap view of one colour, for the disabled probe bind group.
-fn flat_cube_view(device: &wgpu::Device, queue: &wgpu::Queue, rgba: [u8; 4]) -> wgpu::TextureView {
+pub(crate) fn flat_cube_view(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    rgba: [u8; 4],
+) -> wgpu::TextureView {
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("flat cube"),
         size: wgpu::Extent3d {
@@ -8250,7 +8409,7 @@ pub(crate) fn pass_mode_for(
     }
 }
 
-fn world_globals_for(scene: &GpuScene, max_lights: usize) -> WorldGlobals {
+pub(crate) fn world_globals_for(scene: &GpuScene, max_lights: usize) -> WorldGlobals {
     #[cfg(feature = "world")]
     {
         world_block_from_packed(
@@ -8270,14 +8429,19 @@ fn world_globals_for(scene: &GpuScene, max_lights: usize) -> WorldGlobals {
 }
 
 pub struct GpuScene {
-    geometries: Vec<GpuGeometry>,
-    static_batches: Vec<GpuStaticBatch>,
+    pub(crate) geometries: Vec<GpuGeometry>,
+    pub(crate) static_batches: Vec<GpuStaticBatch>,
     skinned_meshes: Vec<GpuSkinnedMesh>,
-    materials: Vec<GpuMaterial>,
+    pub(crate) materials: Vec<GpuMaterial>,
     /// The [`ShaderFamily`] of every material above, in the same order plus one trailing entry for
     /// the default fallback group. The draw path reads this to decide per pass whether the heavy
     /// PBR reproduction shader is allowed at all (see `Renderer::pass_shader_mode`).
     material_families: Vec<ShaderFamily>,
+    /// Each material's name (plus the trailing default), for route labels.
+    pub(crate) material_names: Vec<String>,
+    /// Ambient sky/equator/ground colours times intensity, captured at
+    /// upload for the real-shader path's `unity_Ambient*` built-ins.
+    pub(crate) ambient: [[f32; 4]; 3],
     /// Each material's main-texture index (plus the trailing default's `None`),
     /// for line/trail ribbon draws.
     #[cfg(feature = "world")]
@@ -8344,13 +8508,13 @@ pub struct GpuScene {
     _shadow_view: wgpu::TextureView,
     /// One single-layer view per allocated cascade, for the shadow passes.
     shadow_layer_views: Vec<wgpu::TextureView>,
-    shadow_group: wgpu::BindGroup,
+    pub(crate) shadow_group: wgpu::BindGroup,
     /// Per-cascade shadow resolution in texels, allocated at upload.
     shadow_resolution: u32,
     /// Allocated shadow cascades (0 when the upload tier had no shadows).
     shadow_cascades: usize,
     /// The key directional light captured at upload.
-    key_light: KeyLight,
+    pub(crate) key_light: KeyLight,
     /// Scene bounds captured at upload, for fitting the shadow cascades.
     bounds: ([f32; 3], [f32; 3]),
     /// The scene lights and fog captured at upload time; empty when the `world` feature is off or the
@@ -8694,13 +8858,13 @@ impl GpuScene {
     }
 }
 
-struct GpuGeometry {
-    vertex: wgpu::Buffer,
+pub(crate) struct GpuGeometry {
+    pub(crate) vertex: wgpu::Buffer,
     /// The second UV set (lightmap UVs), or zeros for a mesh without one.
-    uv2: wgpu::Buffer,
-    index: wgpu::Buffer,
+    pub(crate) uv2: wgpu::Buffer,
+    pub(crate) index: wgpu::Buffer,
     /// Per submesh: LOD index ranges `[LOD0, optional LOD1, optional LOD2]`.
-    submesh_lods: Vec<Vec<Range<u32>>>,
+    pub(crate) submesh_lods: Vec<Vec<Range<u32>>>,
     max_lods: usize,
     local_bounds: BoundingSphere,
     /// The [`RenderMesh::content_geometry_id`] this geometry was uploaded under, so an application can address instances of it later.
@@ -8718,10 +8882,10 @@ struct StaticInstance {
     lod: Option<unity_render_core::LodAssignment>,
 }
 
-struct GpuStaticBatch {
-    geo_idx: usize,
-    layer: RenderLayer,
-    submeshes: Vec<GpuBatchSubmesh>,
+pub(crate) struct GpuStaticBatch {
+    pub(crate) geo_idx: usize,
+    pub(crate) layer: RenderLayer,
+    pub(crate) submeshes: Vec<GpuBatchSubmesh>,
     has_opaque: bool,
     has_transparent: bool,
     instances: Vec<StaticInstance>,
@@ -8731,15 +8895,20 @@ struct GpuStaticBatch {
     reflection_probe: Option<usize>,
 }
 
-struct GpuBatchSubmesh {
-    submesh_index: usize,
-    material: usize,
-    transparent: bool,
+pub(crate) struct GpuBatchSubmesh {
+    pub(crate) submesh_index: usize,
+    pub(crate) material: usize,
+    pub(crate) transparent: bool,
 }
 
-struct GpuMaterial {
-    group: wgpu::BindGroup,
-    transparent: bool,
+pub(crate) struct GpuMaterial {
+    pub(crate) group: wgpu::BindGroup,
+    pub(crate) transparent: bool,
+    /// The converted program, when the material resolved one and it
+    /// converted; `None` draws through the reproduction path.
+    pub(crate) real: Option<Box<crate::real_draw::RealMaterial>>,
+    /// The route decision from upload, for debug labels.
+    pub(crate) route: crate::real_shaders::RouteDecision,
 }
 
 struct GpuSkinnedMesh {

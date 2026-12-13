@@ -37,13 +37,16 @@
 //! flipped against WGSL), which naga's SPIR-V frontend handles by flipping
 //! `gl_Position.y` (`adjust_coordinate_space`); depth is `[0, 1]` on both sides.
 //!
-//! Not yet implemented (the remaining work): actually creating pipelines/bind groups
-//! for converted modules inside `Renderer`, filling the per-draw/per-material/global
-//! uniform buffers from the render scene, binding material textures by property name
-//! (with Unity's defaults for missing slots), vertex-input mapping from the pass's
-//! bind channels, and the render-state (blend/depth/cull) half of a pass. The PoC test
-//! in this module proves the conversion plus a wgpu pipeline and draw end to end with
-//! hand-filled bindings; wiring it into the scene renderer is the next step.
+//! The renderer wiring lives in `crate::real_draw`: it converts both stages,
+//! merges their bindings, builds pipelines and bind groups from this reflection,
+//! fills the uniform blocks by role (per-draw matrices, per-material properties,
+//! frame globals: camera, lights, fog, ambient, time), binds material textures by
+//! property name with Unity's defaults for missing slots, maps vertex inputs from
+//! the pass's bind channels (falling back to input names), and reflects the pass
+//! render state (blend/depth/cull/offset/alpha-to-coverage) into the pipeline.
+//! Anything unsupported — storage resources, depth/comparison sampling, vertex
+//! channels the render stream does not carry, a pipeline wgpu rejects — falls
+//! back to reproduction for that material, with the reason in its route label.
 
 use unity_render_core::model::ShaderFamily;
 
@@ -67,13 +70,81 @@ pub enum BindingKind {
     Other,
 }
 
-/// One member of a uniform/storage block, as reflected from the converted module.
+/// The scalar kind of a reflected member or vertex input.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScalarKind {
+    Float,
+    Int,
+    Uint,
+    Bool,
+}
+
+/// One leaf member of a uniform/storage block, as reflected from the converted
+/// module. Nested structs are flattened to their leaves (the leaf name is kept,
+/// offsets accumulate); an array member carries its length and stride, and a
+/// matrix its column count, so a filler can write every element.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MemberInfo {
     /// Member name (`_Color`, `unity_MatrixVP`, ...), when the module carries names.
     pub name: Option<String>,
-    /// Byte offset inside the block.
+    /// Byte offset of the first element inside the block.
     pub offset: u32,
+    /// Byte size of one element (for a matrix, of one column).
+    pub size: u32,
+    /// Scalar kind of the components.
+    pub scalar: ScalarKind,
+    /// Components per element (1 scalar, 2..=4 vector; a matrix column's rows).
+    pub components: u8,
+    /// Matrix columns (1 for non-matrices).
+    pub columns: u8,
+    /// Array length (1 for non-arrays).
+    pub array_len: u32,
+    /// Byte stride between array elements (0 for non-arrays).
+    pub array_stride: u32,
+}
+
+/// The shape of a sampled-texture binding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TextureInfo {
+    /// Dimension: `2d`, `cube`, `3d`, `1d`, ...
+    pub dimension: TextureDimension,
+    /// Whether the texels are float, depth, or integer.
+    pub sample: SampleKind,
+    /// Whether the texture is an array.
+    pub arrayed: bool,
+    /// Whether the texture is multisampled.
+    pub multisampled: bool,
+}
+
+/// A sampled texture's dimension.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextureDimension {
+    D1,
+    D2,
+    D3,
+    Cube,
+}
+
+/// A sampled texture's texel kind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SampleKind {
+    Float,
+    Depth,
+    Int,
+    Uint,
+}
+
+/// One vertex-shader input of a converted module.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VertexInputInfo {
+    /// Shader location (`Location` decoration).
+    pub location: u32,
+    /// Input name, when the module carries names (`in_POSITION0`, ...).
+    pub name: Option<String>,
+    /// Scalar kind of the components.
+    pub scalar: ScalarKind,
+    /// Components the shader reads (1..=4).
+    pub components: u8,
 }
 
 /// One resource binding of a converted module.
@@ -89,6 +160,14 @@ pub struct BindingInfo {
     pub kind: BindingKind,
     /// Block members for buffer bindings; empty otherwise.
     pub members: Vec<MemberInfo>,
+    /// Block byte size for buffer bindings; 0 otherwise.
+    pub size: u32,
+    /// Texture shape for sampled-texture bindings.
+    pub texture: Option<TextureInfo>,
+    /// Whether a sampler binding is a comparison (shadow) sampler.
+    pub sampler_comparison: bool,
+    /// Stage visibility bitmask: 1 vertex, 2 fragment.
+    pub visibility: u8,
 }
 
 /// A SPIR-V program transpiled to WGSL, with the reflection a renderer needs to bind it.
@@ -100,6 +179,8 @@ pub struct ConvertedShader {
     pub entry_points: Vec<EntryPointInfo>,
     /// Resource bindings, sorted by `(group, binding)`.
     pub bindings: Vec<BindingInfo>,
+    /// Vertex inputs, sorted by location (empty for a fragment-only module).
+    pub vertex_inputs: Vec<VertexInputInfo>,
 }
 
 impl ConvertedShader {
@@ -172,7 +253,7 @@ pub fn convert_spirv_to_wgsl(spirv: &[u8]) -> Result<ConvertedShader, RealShader
         naga::back::wgsl::write_string(&module, &info, naga::back::wgsl::WriterFlags::empty())
             .map_err(|e| RealShaderError::Write(e.to_string()))?;
 
-    let entry_points = module
+    let entry_points: Vec<EntryPointInfo> = module
         .entry_points
         .iter()
         .map(|ep| EntryPointInfo {
@@ -180,63 +261,257 @@ pub fn convert_spirv_to_wgsl(spirv: &[u8]) -> Result<ConvertedShader, RealShader
             stage: format!("{:?}", ep.stage).to_ascii_lowercase(),
         })
         .collect();
+    let visibility = entry_points.iter().fold(0u8, |acc, ep| {
+        acc | match ep.stage.as_str() {
+            "vertex" => 1,
+            "fragment" => 2,
+            _ => 0,
+        }
+    });
     let mut bindings: Vec<BindingInfo> = module
         .global_variables
         .iter()
         .filter_map(|(_, var)| {
             let binding = var.binding.as_ref()?;
             let ty = &module.types[var.ty];
-            let (kind, members) = match &ty.inner {
-                naga::TypeInner::Image { class, .. } => {
-                    let kind = match class {
-                        naga::ImageClass::Sampled { .. } | naga::ImageClass::Depth { .. } => {
-                            BindingKind::SampledTexture
-                        }
-                        naga::ImageClass::Storage { .. } => BindingKind::StorageTexture,
-                        _ => BindingKind::Other,
-                    };
-                    (kind, Vec::new())
-                }
-                naga::TypeInner::Sampler { .. } => (BindingKind::Sampler, Vec::new()),
-                naga::TypeInner::Struct { members, .. } => {
-                    let kind = match var.space {
-                        naga::AddressSpace::Uniform => BindingKind::UniformBuffer,
-                        naga::AddressSpace::Storage { .. } => BindingKind::StorageBuffer,
-                        _ => BindingKind::Other,
-                    };
-                    let members = members
-                        .iter()
-                        .map(|m| MemberInfo {
-                            name: m.name.clone(),
-                            offset: m.offset,
-                        })
-                        .collect();
-                    (kind, members)
-                }
-                _ => {
-                    let kind = match var.space {
-                        naga::AddressSpace::Uniform => BindingKind::UniformBuffer,
-                        naga::AddressSpace::Storage { .. } => BindingKind::StorageBuffer,
-                        _ => BindingKind::Other,
-                    };
-                    (kind, Vec::new())
-                }
-            };
-            Some(BindingInfo {
+            let mut info = BindingInfo {
                 group: binding.group,
                 binding: binding.binding,
                 name: var.name.clone(),
-                kind,
-                members,
-            })
+                kind: BindingKind::Other,
+                members: Vec::new(),
+                size: 0,
+                texture: None,
+                sampler_comparison: false,
+                visibility,
+            };
+            match &ty.inner {
+                naga::TypeInner::Image {
+                    dim,
+                    arrayed,
+                    class,
+                } => {
+                    let (kind, sample, multisampled) = match class {
+                        naga::ImageClass::Sampled { kind, multi } => (
+                            BindingKind::SampledTexture,
+                            match kind {
+                                naga::ScalarKind::Float => SampleKind::Float,
+                                naga::ScalarKind::Sint => SampleKind::Int,
+                                naga::ScalarKind::Uint => SampleKind::Uint,
+                                _ => SampleKind::Float,
+                            },
+                            *multi,
+                        ),
+                        naga::ImageClass::Depth { multi } => {
+                            (BindingKind::SampledTexture, SampleKind::Depth, *multi)
+                        }
+                        naga::ImageClass::Storage { .. } => {
+                            (BindingKind::StorageTexture, SampleKind::Float, false)
+                        }
+                        _ => (BindingKind::Other, SampleKind::Float, false),
+                    };
+                    info.kind = kind;
+                    info.texture = Some(TextureInfo {
+                        dimension: match dim {
+                            naga::ImageDimension::D1 => TextureDimension::D1,
+                            naga::ImageDimension::D2 => TextureDimension::D2,
+                            naga::ImageDimension::D3 => TextureDimension::D3,
+                            naga::ImageDimension::Cube => TextureDimension::Cube,
+                        },
+                        sample,
+                        arrayed: *arrayed,
+                        multisampled,
+                    });
+                }
+                naga::TypeInner::Sampler { comparison } => {
+                    info.kind = BindingKind::Sampler;
+                    info.sampler_comparison = *comparison;
+                }
+                _ => {
+                    info.kind = match var.space {
+                        naga::AddressSpace::Uniform => BindingKind::UniformBuffer,
+                        naga::AddressSpace::Storage { .. } => BindingKind::StorageBuffer,
+                        _ => BindingKind::Other,
+                    };
+                    let mut layouter = naga::proc::Layouter::default();
+                    if layouter.update(module.to_ctx()).is_ok() {
+                        info.size = layouter[var.ty].size;
+                    }
+                    flatten_members(&module, var.ty, 0, 1, 0, &mut info.members);
+                }
+            }
+            Some(info)
         })
         .collect();
     bindings.sort_by_key(|b| (b.group, b.binding));
+
+    let mut vertex_inputs = Vec::new();
+    for ep in &module.entry_points {
+        if ep.stage != naga::ShaderStage::Vertex {
+            continue;
+        }
+        for arg in &ep.function.arguments {
+            collect_vertex_inputs(
+                &module,
+                arg.ty,
+                arg.name.clone(),
+                arg.binding.as_ref(),
+                &mut vertex_inputs,
+            );
+        }
+    }
+    vertex_inputs.sort_by_key(|input| input.location);
     Ok(ConvertedShader {
         wgsl,
         entry_points,
         bindings,
+        vertex_inputs,
     })
+}
+
+/// Flatten a block type to leaf members. `array_len`/`array_stride` describe an
+/// enclosing array (1/0 at the top); a nested struct's leaves inherit them, an
+/// array of structs multiplies through.
+#[cfg(feature = "real-shaders")]
+fn flatten_members(
+    module: &naga::Module,
+    ty: naga::Handle<naga::Type>,
+    base_offset: u32,
+    array_len: u32,
+    array_stride: u32,
+    out: &mut Vec<MemberInfo>,
+) {
+    let scalar_of = |scalar: naga::Scalar| match scalar.kind {
+        naga::ScalarKind::Float => ScalarKind::Float,
+        naga::ScalarKind::Sint => ScalarKind::Int,
+        naga::ScalarKind::Uint => ScalarKind::Uint,
+        _ => ScalarKind::Bool,
+    };
+    match &module.types[ty].inner {
+        naga::TypeInner::Struct { members, .. } => {
+            for member in members {
+                let before = out.len();
+                flatten_members(
+                    module,
+                    member.ty,
+                    base_offset + member.offset,
+                    array_len,
+                    array_stride,
+                    out,
+                );
+                // A struct member's own name wins over an unnamed leaf; a named
+                // leaf inside a named struct keeps the leaf name (the uniform a
+                // filler looks up is the leaf).
+                if member.name.is_some() {
+                    for leaf in &mut out[before..] {
+                        if leaf.name.is_none() {
+                            leaf.name = member.name.clone();
+                        }
+                    }
+                }
+            }
+        }
+        naga::TypeInner::Array { base, size, stride } => {
+            let len = match size {
+                naga::ArraySize::Constant(n) => n.get(),
+                _ => 1,
+            };
+            flatten_members(
+                module,
+                *base,
+                base_offset,
+                array_len.saturating_mul(len),
+                if array_stride == 0 {
+                    *stride
+                } else {
+                    array_stride
+                },
+                out,
+            );
+        }
+        naga::TypeInner::Matrix {
+            columns,
+            rows,
+            scalar,
+        } => out.push(MemberInfo {
+            name: module.types[ty].name.clone(),
+            offset: base_offset,
+            size: u32::from(*rows) * 4,
+            scalar: scalar_of(*scalar),
+            components: u8::from(*rows),
+            columns: u8::from(*columns),
+            array_len,
+            array_stride,
+        }),
+        naga::TypeInner::Vector { size, scalar } => out.push(MemberInfo {
+            name: module.types[ty].name.clone(),
+            offset: base_offset,
+            size: u32::from(*size) * 4,
+            scalar: scalar_of(*scalar),
+            components: u8::from(*size),
+            columns: 1,
+            array_len,
+            array_stride,
+        }),
+        naga::TypeInner::Scalar(scalar) => out.push(MemberInfo {
+            name: module.types[ty].name.clone(),
+            offset: base_offset,
+            size: 4,
+            scalar: scalar_of(*scalar),
+            components: 1,
+            columns: 1,
+            array_len,
+            array_stride,
+        }),
+        _ => {}
+    }
+}
+
+/// Collect vertex inputs from an entry-point argument: a plain located input,
+/// or a struct of them (Unity's HLSL `appdata` shape after SPIR-V lowering).
+#[cfg(feature = "real-shaders")]
+fn collect_vertex_inputs(
+    module: &naga::Module,
+    ty: naga::Handle<naga::Type>,
+    name: Option<String>,
+    binding: Option<&naga::Binding>,
+    out: &mut Vec<VertexInputInfo>,
+) {
+    let shape = |ty: naga::Handle<naga::Type>| -> Option<(ScalarKind, u8)> {
+        let scalar_of = |scalar: naga::Scalar| match scalar.kind {
+            naga::ScalarKind::Float => ScalarKind::Float,
+            naga::ScalarKind::Sint => ScalarKind::Int,
+            naga::ScalarKind::Uint => ScalarKind::Uint,
+            _ => ScalarKind::Bool,
+        };
+        match &module.types[ty].inner {
+            naga::TypeInner::Scalar(scalar) => Some((scalar_of(*scalar), 1)),
+            naga::TypeInner::Vector { size, scalar } => Some((scalar_of(*scalar), u8::from(*size))),
+            _ => None,
+        }
+    };
+    if let Some(naga::Binding::Location { location, .. }) = binding {
+        if let Some((scalar, components)) = shape(ty) {
+            out.push(VertexInputInfo {
+                location: *location,
+                name,
+                scalar,
+                components,
+            });
+        }
+        return;
+    }
+    if let naga::TypeInner::Struct { members, .. } = &module.types[ty].inner {
+        for member in members {
+            collect_vertex_inputs(
+                module,
+                member.ty,
+                member.name.clone().or_else(|| name.clone()),
+                member.binding.as_ref(),
+                out,
+            );
+        }
+    }
 }
 
 /// Transpile one raw SPIR-V module to WGSL. Without the `real-shaders` feature this
@@ -316,6 +591,52 @@ pub fn decide_route(
             reason: "converted SPIR-V".to_owned(),
         },
     }
+}
+
+/// Merge the vertex and fragment conversions of one pass into one reflection:
+/// bindings union by `(group, binding)` with visibility unioned. A binding the
+/// two stages disagree on (kind or block size) is an error the caller falls
+/// back from. The merged `wgsl` is empty — each stage keeps its own module —
+/// but entry points and vertex inputs carry over, so [`decide_route`] and the
+/// binding classification work on the merge exactly as on one module.
+pub fn merge_stage_conversions(
+    vertex: &ConvertedShader,
+    fragment: &ConvertedShader,
+) -> Result<ConvertedShader, RealShaderError> {
+    let mut bindings: Vec<BindingInfo> = Vec::new();
+    for binding in vertex.bindings.iter().chain(&fragment.bindings) {
+        if let Some(existing) = bindings
+            .iter_mut()
+            .find(|b| b.group == binding.group && b.binding == binding.binding)
+        {
+            if existing.kind != binding.kind
+                || (existing.kind == BindingKind::UniformBuffer && existing.size != binding.size)
+            {
+                return Err(RealShaderError::Validate(format!(
+                    "stages disagree on binding {}.{}",
+                    binding.group, binding.binding
+                )));
+            }
+            existing.visibility |= binding.visibility;
+            if existing.members.is_empty() {
+                existing.members = binding.members.clone();
+            }
+            if existing.name.is_none() {
+                existing.name = binding.name.clone();
+            }
+        } else {
+            bindings.push(binding.clone());
+        }
+    }
+    bindings.sort_by_key(|b| (b.group, b.binding));
+    let mut entry_points = vertex.entry_points.clone();
+    entry_points.extend(fragment.entry_points.iter().cloned());
+    Ok(ConvertedShader {
+        wgsl: String::new(),
+        entry_points,
+        bindings,
+        vertex_inputs: vertex.vertex_inputs.clone(),
+    })
 }
 
 /// One keyword variant candidate, in the renderer's own terms (unity-asset's
@@ -546,6 +867,7 @@ mod tests {
                 }]
             },
             bindings: Vec::new(),
+            vertex_inputs: Vec::new(),
         }
     }
 
@@ -617,8 +939,18 @@ mod tests {
                 .map(|(i, m)| MemberInfo {
                     name: Some(m.to_string()),
                     offset: (i * 16) as u32,
+                    size: 16,
+                    scalar: ScalarKind::Float,
+                    components: 4,
+                    columns: 1,
+                    array_len: 1,
+                    array_stride: 0,
                 })
                 .collect(),
+            size: 0,
+            texture: None,
+            sampler_comparison: false,
+            visibility: 3,
         };
         assert_eq!(
             classify_binding(&binding("UnityPerDraw", BindingKind::UniformBuffer, &[])),

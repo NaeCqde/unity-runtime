@@ -16,14 +16,17 @@
 //! - [`shaders`] — the WGSL vertex and fragment shaders, embedded at compile time.
 //! - [`real_shaders`] — the real-shader path: a Unity program's SPIR-V transpiled to WGSL
 //!   (the `real-shaders` feature), the per-material route decision and its fallback.
+//! - `real_draw` — the renderer wiring of that path: pipelines, bind groups and
+//!   uniform filling for converted programs, inside [`Renderer`].
 
+pub(crate) mod real_draw;
 pub mod real_shaders;
 pub mod renderer;
 pub mod shaders;
 
 pub use real_shaders::{
-    convert_spirv_to_wgsl, decide_route, ConvertedShader, RealShaderError, RouteDecision,
-    ShaderRoute,
+    convert_spirv_to_wgsl, decide_route, merge_stage_conversions, ConvertedShader, RealShaderError,
+    RouteDecision, ShaderRoute,
 };
 #[cfg(feature = "vr")]
 pub use renderer::FoveationConfig;

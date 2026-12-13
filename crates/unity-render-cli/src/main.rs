@@ -115,6 +115,13 @@ struct Cli {
     #[arg(long)]
     no_ugui: bool,
 
+    /// Disable the real-shader path (converted Unity SPIR-V programs; needs a build with the
+    /// `real-shaders` feature and `--quality medium` or `high`, and no explicit `--shader`).
+    /// Every material then draws through the reproduction path, as in a build without the
+    /// feature. With `--stats`, the per-material route labels say which path drew what.
+    #[arg(long)]
+    no_real_shaders: bool,
+
     /// Print scene batching, instancing, culling and LOD statistics to stderr.
     #[arg(long)]
     stats: bool,
@@ -144,11 +151,15 @@ fn main() -> anyhow::Result<()> {
             cli.quality
         )
     })?;
-    // An explicit --shader overrides the tier's default mode; without one the tier decides.
+    // An explicit --shader overrides the tier's default mode (and keeps every
+    // material on the reproduction path); without one the tier decides and
+    // the real-shader path may draw.
     let shader = match &cli.shader {
-        Some(name) => ShaderMode::from_name(name)
-            .ok_or_else(|| anyhow::anyhow!("unknown --shader {name:?}: use pbr or lite"))?,
-        None => quality.default_shader_mode(),
+        Some(name) => Some(
+            ShaderMode::from_name(name)
+                .ok_or_else(|| anyhow::anyhow!("unknown --shader {name:?}: use pbr or lite"))?,
+        ),
+        None => None,
     };
     #[cfg(feature = "vr")]
     let foveation = {
@@ -201,7 +212,10 @@ fn main() -> anyhow::Result<()> {
     if cli.png.is_some() || cli.gif.is_some() {
         let renderer = Renderer::new()?;
         renderer.set_quality(quality);
-        renderer.set_shader_mode(shader);
+        if let Some(shader) = shader {
+            renderer.set_shader_mode(shader);
+        }
+        renderer.set_real_shaders_enabled(!cli.no_real_shaders);
         renderer.set_lod_settings(lod);
         #[cfg(feature = "vr")]
         if cli.vr.is_some() {
@@ -240,8 +254,10 @@ fn main() -> anyhow::Result<()> {
         if cli.stats {
             let st = renderer.last_stats();
             eprintln!(
-                "unity-render: shader={} static_batches={} static_instances={} drawn={}/{} frustum_culled={} distance_culled={} draw_calls={} tris={} lod={:?} ugui_canvases={}",
-                shader.as_str(),
+                "unity-render: shader={} static_batches={} static_instances={} drawn={}/{} frustum_culled={} distance_culled={} draw_calls={} real_draw_calls={} tris={} lod={:?} ugui_canvases={}",
+                shader
+                    .map(|mode| mode.as_str())
+                    .unwrap_or_else(|| quality.default_shader_mode().as_str()),
                 gpu.static_batch_count(),
                 gpu.static_instance_count(),
                 st.drawn_instances,
@@ -249,10 +265,14 @@ fn main() -> anyhow::Result<()> {
                 st.frustum_culled,
                 st.distance_culled,
                 st.draw_calls,
+                st.real_draw_calls,
                 st.triangles,
                 st.lod_counts,
                 gpu.ugui_canvas_count(),
             );
+            for label in renderer.material_route_labels(&gpu) {
+                eprintln!("unity-render: {label}");
+            }
         }
         return Ok(());
     }
@@ -274,6 +294,7 @@ fn main() -> anyhow::Result<()> {
             shader,
             quality,
             lod,
+            real_shaders: !cli.no_real_shaders,
             #[cfg(feature = "vr")]
             vr_device: cli.vr.clone(),
             #[cfg(feature = "vr")]
@@ -295,6 +316,7 @@ fn main() -> anyhow::Result<()> {
             quality,
             lod,
             cli.no_ugui,
+            cli.no_real_shaders,
         );
         bail!(
             "this build has no window support (enable the `window` feature, or pass --png / --gif)"
