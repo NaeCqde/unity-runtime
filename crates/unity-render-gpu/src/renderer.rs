@@ -1392,68 +1392,14 @@ impl Renderer {
 
         // Scene lighting snapshot for the shader's extra-light loop and fog mix.
         #[cfg(feature = "world")]
+        #[cfg(feature = "world")]
         let (
             world_lights_pos,
             world_lights_color,
             world_lights_cone,
             world_lights_forward,
             world_fog,
-        ) = {
-            let mut pos = Vec::new();
-            let mut color = Vec::new();
-            let mut cone = Vec::new();
-            let mut forward = Vec::new();
-            for light in &scene.world.lights {
-                if pos.len() >= MAX_LIGHTS {
-                    eprintln!("unity-render-gpu: dropping lights beyond {MAX_LIGHTS}");
-                    break;
-                }
-                let kind_flag = match light.kind {
-                    unity_render_core::world::LightKind::Spot => 0.0,
-                    unity_render_core::world::LightKind::Directional => 1.0,
-                    unity_render_core::world::LightKind::Point => 2.0,
-                    unity_render_core::world::LightKind::Rectangle => 3.0,
-                };
-                pos.push([
-                    light.position[0],
-                    light.position[1],
-                    light.position[2],
-                    kind_flag,
-                ]);
-                color.push([
-                    light.color[0] * light.intensity,
-                    light.color[1] * light.intensity,
-                    light.color[2] * light.intensity,
-                    light.range,
-                ]);
-                cone.push([
-                    light.spot_angle_deg.to_radians(),
-                    light.inner_spot_angle_deg.to_radians(),
-                    0.0,
-                    0.0,
-                ]);
-                let f = quat_rotate(light.rotation, [0.0, 0.0, 1.0]);
-                forward.push([f[0], f[1], f[2], 0.0]);
-            }
-            let fog = &scene.world.fog;
-            let mode = match fog.mode {
-                unity_render_core::world::FogMode::None => 0.0,
-                unity_render_core::world::FogMode::Linear => 1.0,
-                unity_render_core::world::FogMode::Exponential => 2.0,
-                unity_render_core::world::FogMode::Exponential2 => 3.0,
-            };
-            let world_fog = [
-                fog.color[0],
-                fog.color[1],
-                fog.color[2],
-                if fog.enabled { 1.0 } else { 0.0 },
-                fog.density,
-                fog.linear_start,
-                fog.linear_end,
-                mode,
-            ];
-            (pos, color, cone, forward, world_fog)
-        };
+        ) = pack_world_snapshot(&scene);
         #[cfg(not(feature = "world"))]
         let (
             world_lights_pos,
@@ -1461,15 +1407,7 @@ impl Renderer {
             world_lights_cone,
             world_lights_forward,
             world_fog,
-        ) = {
-            (
-                Vec::<[f32; 4]>::new(),
-                Vec::<[f32; 4]>::new(),
-                Vec::<[f32; 4]>::new(),
-                Vec::<[f32; 4]>::new(),
-                [0.0f32; 8],
-            )
-        };
+        ) = pack_world_snapshot(&scene);
 
         Ok(GpuScene {
             geometries,
@@ -3586,19 +3524,113 @@ fn quat_rotate(q: [f32; 4], v: [f32; 3]) -> [f32; 3] {
 
 /// Pack the uploaded scene snapshot into the per-frame [`WorldGlobals`] block.
 #[cfg(feature = "world")]
-fn world_globals_for(scene: &GpuScene) -> WorldGlobals {
+/// Pack a scene's lights and fog into the four per-light arrays and the eight-float fog record the
+/// shader block carries. Pure on purpose: the upload path and the tests share this one function so
+/// the packing rules are verified without a GPU adapter.
+#[cfg(feature = "world")]
+fn pack_world_snapshot(
+    scene: &unity_render_core::model::RenderScene,
+) -> (
+    Vec<[f32; 4]>,
+    Vec<[f32; 4]>,
+    Vec<[f32; 4]>,
+    Vec<[f32; 4]>,
+    [f32; 8],
+) {
+    let mut pos = Vec::new();
+    let mut color = Vec::new();
+    let mut cone = Vec::new();
+    let mut forward = Vec::new();
+    for light in &scene.world.lights {
+        if pos.len() >= MAX_LIGHTS {
+            eprintln!("unity-render-gpu: dropping lights beyond {MAX_LIGHTS}");
+            break;
+        }
+        let kind_flag = match light.kind {
+            unity_render_core::world::LightKind::Spot => 0.0,
+            unity_render_core::world::LightKind::Directional => 1.0,
+            unity_render_core::world::LightKind::Point => 2.0,
+            unity_render_core::world::LightKind::Rectangle => 3.0,
+        };
+        pos.push([
+            light.position[0],
+            light.position[1],
+            light.position[2],
+            kind_flag,
+        ]);
+        color.push([
+            light.color[0] * light.intensity,
+            light.color[1] * light.intensity,
+            light.color[2] * light.intensity,
+            light.range,
+        ]);
+        cone.push([
+            light.spot_angle_deg.to_radians(),
+            light.inner_spot_angle_deg.to_radians(),
+            0.0,
+            0.0,
+        ]);
+        let f = quat_rotate(light.rotation, [0.0, 0.0, 1.0]);
+        forward.push([f[0], f[1], f[2], 0.0]);
+    }
+    let fog = &scene.world.fog;
+    let mode = match fog.mode {
+        unity_render_core::world::FogMode::None => 0.0,
+        unity_render_core::world::FogMode::Linear => 1.0,
+        unity_render_core::world::FogMode::Exponential => 2.0,
+        unity_render_core::world::FogMode::Exponential2 => 3.0,
+    };
+    let world_fog = [
+        fog.color[0],
+        fog.color[1],
+        fog.color[2],
+        if fog.enabled { 1.0 } else { 0.0 },
+        fog.density,
+        fog.linear_start,
+        fog.linear_end,
+        mode,
+    ];
+    (pos, color, cone, forward, world_fog)
+}
+
+/// Builds the shader block from already-packed arrays; shared by upload and the tests.
+fn world_block_from_packed(
+    pos: &[[f32; 4]],
+    color: &[[f32; 4]],
+    cone: &[[f32; 4]],
+    forward: &[[f32; 4]],
+    fog: &[f32; 8],
+) -> WorldGlobals {
     let mut world = WorldGlobals::zeroed();
-    let count = scene.world_lights_pos.len().min(MAX_LIGHTS);
+    let count = pos.len().min(MAX_LIGHTS);
     for i in 0..count {
-        world.lights_pos[i] = scene.world_lights_pos[i];
-        world.lights_color[i] = scene.world_lights_color[i];
-        world.lights_cone[i] = scene.world_lights_cone[i];
-        world.lights_forward[i] = scene.world_lights_forward[i];
+        world.lights_pos[i] = pos[i];
+        world.lights_color[i] = color[i];
+        world.lights_cone[i] = cone[i];
+        world.lights_forward[i] = forward[i];
     }
     world.count_and_flags[0] = count as f32;
-    world.fog_color[..4].copy_from_slice(&scene.world_fog[..4]);
-    world.fog_params.copy_from_slice(&scene.world_fog[4..8]);
+    world.fog_color[..4].copy_from_slice(&fog[..4]);
+    world.fog_params.copy_from_slice(&fog[4..8]);
     world
+}
+
+fn world_globals_for(scene: &GpuScene) -> WorldGlobals {
+    #[cfg(feature = "world")]
+    {
+        world_block_from_packed(
+            &scene.world_lights_pos,
+            &scene.world_lights_color,
+            &scene.world_lights_cone,
+            &scene.world_lights_forward,
+            &scene.world_fog,
+        )
+    }
+    #[cfg(not(feature = "world"))]
+    {
+        let _ = scene;
+        WorldGlobals::zeroed()
+    }
 }
 
 /// An empty world block for builds without the `world` feature or scenes without lights.
@@ -3963,19 +3995,14 @@ mod tests {
         scene.world.fog.linear_start = 4.0;
         scene.world.fog.linear_end = 40.0;
 
-        let renderer = Renderer::new().expect("device");
-        let gpu = renderer.upload(&scene).expect("upload");
-        assert_eq!(gpu.world_lights_pos.len(), 1);
-        assert_eq!(
-            gpu.world_lights_pos[0][3], 2.0,
-            "point lights carry kind flag 2"
-        );
-        assert_eq!(
-            gpu.world_lights_color[0][3], 12.0,
-            "range travels in colour.w"
-        );
+        // Packing and block-building are pure functions shared with the upload path, so this runs on
+        // CI runners that have no GPU adapter at all.
+        let (pos, color, cone, forward, fog) = pack_world_snapshot(&scene);
+        assert_eq!(pos.len(), 1);
+        assert_eq!(pos[0][3], 2.0, "point lights carry kind flag 2");
+        assert_eq!(color[0][3], 12.0, "range travels in colour.w");
 
-        let block = world_globals_for(&gpu);
+        let block = world_block_from_packed(&pos, &color, &cone, &forward, &fog);
         assert_eq!(block.count_and_flags[0], 1.0);
         assert_eq!(
             block.fog_color[3], 1.0,
@@ -3988,8 +4015,8 @@ mod tests {
         // A scene without lights or fog packs an all-zero block, which is what keeps avatar renders
         // byte-identical to the pre-world-lighting shader path.
         let bare = primitive_grid_scene(1, Primitive::Cube);
-        let bare_gpu = renderer.upload(&bare).expect("upload bare");
-        let bare_block = world_globals_for(&bare_gpu);
+        let (bpos, bcolor, bcone, bforward, bfog) = pack_world_snapshot(&bare);
+        let bare_block = world_block_from_packed(&bpos, &bcolor, &bcone, &bforward, &bfog);
         assert_eq!(bare_block.count_and_flags[0], 0.0);
         // The default fog colour still travels, but its enabled flag is off so the shader ignores it.
         assert_eq!(bare_block.fog_color[3], 0.0);
