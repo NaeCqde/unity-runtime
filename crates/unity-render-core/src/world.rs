@@ -604,6 +604,9 @@ pub struct WorldLights {
     pub terrains: Vec<Terrain>,
     /// `ParticleSystem`s (settings; the simulation is evaluated per frame).
     pub particles: Vec<ParticleSystem>,
+    /// The authored post-processing (bloom / tonemapping / vignette) of the
+    /// winning global volume, when the world carried one.
+    pub post_process: Option<PostProcess>,
 }
 
 impl WorldLights {
@@ -678,6 +681,12 @@ impl WorldLights {
     /// Whether the scene carries baked light probes for dynamic objects.
     pub fn has_light_probes(&self) -> bool {
         self.light_probes.is_usable()
+    }
+
+    /// Whether the world authored post-processing that would change any
+    /// pixel (see [`PostProcess::is_effective`]).
+    pub fn has_post_process(&self) -> bool {
+        self.post_process.is_some_and(|post| post.is_effective())
     }
 }
 
@@ -2138,6 +2147,171 @@ impl Default for ParticleSystem {
     }
 }
 
+/// The tonemapping operator a world's post-processing applies after bloom
+/// (PPv2 `ColorGrading.tonemapper`, URP `Tonemapping.mode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Tonemapper {
+    /// No tonemapping; HDR colours clamp to the display range.
+    #[default]
+    None,
+    /// Khronos PBR Neutral (Unity's "Neutral").
+    Neutral,
+    /// ACES filmic approximation.
+    Aces,
+}
+
+/// Bloom settings extracted from a world's post-processing profile.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BloomSettings {
+    /// Strength of the bloom added back (`intensity`).
+    pub intensity: f32,
+    /// Luminance above which a pixel blooms (`threshold`).
+    pub threshold: f32,
+    /// Softness of the threshold transition, `0..=1` (`softKnee`; `0` for
+    /// URP, which has no knee).
+    pub soft_knee: f32,
+    /// Ceiling on one pixel's bloom contribution (`clamp`).
+    pub clamp: f32,
+    /// Blur spread as a downsample-level count (`diffusion` in PPv2;
+    /// derived from URP `scatter`). The renderer caps it by quality tier.
+    pub diffusion: f32,
+    /// Bloom tint (`color` / `tint`), linear RGBA.
+    pub color: [f32; 4],
+    /// The cheaper half-resolution path was authored (`fastMode`).
+    pub fast_mode: bool,
+}
+
+impl Default for BloomSettings {
+    fn default() -> Self {
+        Self {
+            intensity: 0.0,
+            threshold: 1.0,
+            soft_knee: 0.5,
+            clamp: 65472.0,
+            diffusion: 7.0,
+            color: [1.0, 1.0, 1.0, 1.0],
+            fast_mode: false,
+        }
+    }
+}
+
+impl BloomSettings {
+    /// Whether this bloom would change the image at all.
+    pub fn is_effective(&self) -> bool {
+        self.intensity > 0.0
+    }
+}
+
+/// Vignette settings extracted from a world's post-processing profile.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VignetteSettings {
+    /// Vignette colour (usually black), linear RGBA.
+    pub color: [f32; 4],
+    /// Centre in viewport UV (`center`).
+    pub center: [f32; 2],
+    /// How far the darkening reaches in (`intensity`).
+    pub intensity: f32,
+    /// Softness of the falloff edge (`smoothness`).
+    pub smoothness: f32,
+    /// `0` follows the frame rectangle, `1` is circular (`roundness`).
+    pub roundness: f32,
+    /// Force a circular vignette regardless of aspect (`rounded`).
+    pub rounded: bool,
+}
+
+impl Default for VignetteSettings {
+    fn default() -> Self {
+        Self {
+            color: [0.0, 0.0, 0.0, 1.0],
+            center: [0.5, 0.5],
+            intensity: 0.0,
+            smoothness: 0.2,
+            roundness: 1.0,
+            rounded: false,
+        }
+    }
+}
+
+impl VignetteSettings {
+    /// Whether this vignette would change the image at all.
+    pub fn is_effective(&self) -> bool {
+        self.intensity > 0.0
+    }
+}
+
+/// The post-processing a world authored: bloom, tonemapping with exposure
+/// and colour adjustments, and vignette, merged from the winning volume's
+/// profile (PPv2 `PostProcessVolume` or URP `Volume`).
+///
+/// `None` on [`WorldLights::post_process`] means the world authored no
+/// (enabled, global) volume at all, and the renderer draws the traditional
+/// direct-to-target path byte-identically. A present-but-ineffective value
+/// (every effect off or at zero) is likewise treated as no post-processing
+/// by [`PostProcess::is_effective`], so an empty profile costs nothing.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PostProcess {
+    /// Bloom, when the profile carried an active `Bloom` effect.
+    pub bloom: Option<BloomSettings>,
+    /// The tonemapping operator (`None` = clamp).
+    pub tonemapper: Tonemapper,
+    /// Exposure adjustment in stops (`postExposure`), applied before
+    /// tonemapping.
+    pub exposure: f32,
+    /// Colour temperature shift (`temperature`, `-100..=100`).
+    pub temperature: f32,
+    /// Green/magenta tint shift (`tint`, `-100..=100`).
+    pub tint: f32,
+    /// Hue rotation in degrees (`hueShift`, `-180..=180`).
+    pub hue_shift: f32,
+    /// Saturation adjustment (`saturation`, `-100..=100`).
+    pub saturation: f32,
+    /// Contrast adjustment (`contrast`, `-100..=100`).
+    pub contrast: f32,
+    /// Multiplicative colour filter (`colorFilter`), linear RGBA.
+    pub color_filter: [f32; 4],
+    /// Vignette, when the profile carried an active `Vignette` effect.
+    pub vignette: Option<VignetteSettings>,
+    /// The winning volume's blend weight (`weight`, `0..=1`): effect
+    /// strengths are scaled by it at extraction time, so this is kept only
+    /// for inspection.
+    pub weight: f32,
+}
+
+impl PostProcess {
+    /// Whether applying this would change any pixel: an effective bloom or
+    /// vignette, a tonemapper, or a non-neutral exposure / adjustment.
+    pub fn is_effective(&self) -> bool {
+        self.bloom.is_some_and(|b| b.is_effective())
+            || self.vignette.is_some_and(|v| v.is_effective())
+            || self.tonemapper != Tonemapper::None
+            || self.exposure != 0.0
+            || self.temperature != 0.0
+            || self.tint != 0.0
+            || self.hue_shift != 0.0
+            || self.saturation != 0.0
+            || self.contrast != 0.0
+            || self.color_filter != [1.0, 1.0, 1.0, 1.0]
+    }
+}
+
+impl Default for PostProcess {
+    fn default() -> Self {
+        Self {
+            bloom: None,
+            tonemapper: Tonemapper::None,
+            exposure: 0.0,
+            temperature: 0.0,
+            tint: 0.0,
+            hue_shift: 0.0,
+            saturation: 0.0,
+            contrast: 0.0,
+            color_filter: [1.0, 1.0, 1.0, 1.0],
+            vignette: None,
+            weight: 1.0,
+        }
+    }
+}
+
 #[cfg(test)]
 mod terrain_tests {
     use super::{Terrain, TerrainHeightmap, TerrainLayer};
@@ -2371,5 +2545,63 @@ mod probe_tests {
         };
         assert!(world.has_light_probes());
         assert_eq!(world.light_probes.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod post_process_tests {
+    use super::*;
+
+    #[test]
+    fn an_empty_profile_is_not_effective() {
+        let post = PostProcess::default();
+        assert!(!post.is_effective());
+        assert_eq!(post.color_filter, [1.0, 1.0, 1.0, 1.0]);
+        assert_eq!(post.weight, 1.0);
+        let mut world = WorldLights::default();
+        assert!(!world.has_post_process());
+        world.post_process = Some(post);
+        assert!(
+            !world.has_post_process(),
+            "present but empty still costs nothing"
+        );
+    }
+
+    #[test]
+    fn each_effect_makes_the_profile_effective() {
+        let bloom = PostProcess {
+            bloom: Some(BloomSettings {
+                intensity: 0.5,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(bloom.is_effective());
+        let zero_bloom = PostProcess {
+            bloom: Some(BloomSettings::default()),
+            ..Default::default()
+        };
+        assert!(
+            !zero_bloom.is_effective(),
+            "zero-intensity bloom is a no-op"
+        );
+        let vignette = PostProcess {
+            vignette: Some(VignetteSettings {
+                intensity: 0.4,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(vignette.is_effective());
+        let tonemapped = PostProcess {
+            tonemapper: Tonemapper::Aces,
+            ..Default::default()
+        };
+        assert!(tonemapped.is_effective());
+        let exposed = PostProcess {
+            exposure: 0.5,
+            ..Default::default()
+        };
+        assert!(exposed.is_effective());
     }
 }

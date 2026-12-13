@@ -297,6 +297,12 @@ impl RenderScene {
                 }
             }
             self.world.terrains.append(&mut other.world.terrains);
+            // Post-processing is scene-wide: the first scene that authored
+            // an effective profile keeps it (a world plus avatars keeps the
+            // world's grading); an appended scene only fills the gap.
+            if !self.world.has_post_process() && other.world.post_process.is_some() {
+                self.world.post_process = other.world.post_process;
+            }
         }
         for mesh in &mut other.meshes {
             for submesh in &mut mesh.submeshes {

@@ -2223,10 +2223,181 @@ fn add_particles(resolver: &Resolver<'_>, out: &mut RenderScene, cache: &mut Loa
     }
 }
 
+/// Extract the world's post-processing (Phase 4-1): the winning global
+/// volume's profile, merged into [`crate::world::PostProcess`].
+///
+/// Both stacks store this as `MonoBehaviour`s — PPv2 `PostProcessVolume` /
+/// `PostProcessProfile` / effect settings, URP `Volume` / `VolumeProfile` /
+/// effect settings — recognized by
+/// `unity_asset_model::classes::post_process`. Only enabled *global*
+/// volumes compete (a local volume needs a camera position inside its
+/// collider, which a static scene load does not have); among them the
+/// highest `priority` wins, matching Unity's volume ordering, and its
+/// `weight` scales the effect strengths. A world with no such volume keeps
+/// `post_process: None` and renders exactly as before.
+#[cfg(feature = "world")]
+fn add_post_process(resolver: &Resolver<'_>, out: &mut RenderScene) {
+    use unity_asset_model::classes::mono_behaviour::MonoBehaviour;
+    use unity_asset_model::classes::mono_script::MonoScript;
+    use unity_asset_model::classes::post_process::{
+        parse_post_process_component, PostProcessComponent, PostProcessStack,
+    };
+
+    let parse = |obj: &unity_asset_model::object::Object<'_>| {
+        let mb = obj.typed::<MonoBehaviour>().ok()?;
+        let script = resolver
+            .resolve_opt(obj.file_index, mb.script)
+            .and_then(|s| s.typed::<MonoScript>().ok());
+        parse_post_process_component(&mb, script.as_ref())
+            .map(|component| (obj.file_index, component))
+    };
+
+    // The winning volume: enabled, global, weighted, highest priority.
+    let mut winner: Option<(
+        usize,
+        unity_asset_model::classes::post_process::PostProcessVolume,
+    )> = None;
+    for obj in resolver.of_class(ids::MONO_BEHAVIOUR) {
+        let Some((file, PostProcessComponent::Volume(volume))) = parse(&obj) else {
+            continue;
+        };
+        if !volume.enabled || !volume.is_global || volume.weight <= 0.0 || volume.profile.is_null()
+        {
+            continue;
+        }
+        let better = winner
+            .as_ref()
+            .is_none_or(|(_, current)| volume.priority > current.priority);
+        if better {
+            winner = Some((file, volume));
+        }
+    }
+    let Some((volume_file, volume)) = winner else {
+        return;
+    };
+    let Some(profile_obj) = resolver.resolve_opt(volume_file, volume.profile) else {
+        return;
+    };
+    let Some((profile_file, PostProcessComponent::Profile(profile))) = parse(&profile_obj) else {
+        return;
+    };
+
+    let weight = volume.weight.clamp(0.0, 1.0);
+    let mut post = crate::world::PostProcess {
+        weight,
+        ..Default::default()
+    };
+    let mut any = false;
+    for setting in &profile.settings {
+        if setting.is_null() {
+            continue;
+        }
+        let Some(effect_obj) = resolver.resolve_opt(profile_file, *setting) else {
+            continue;
+        };
+        let Some((_, component)) = parse(&effect_obj) else {
+            continue;
+        };
+        match component {
+            PostProcessComponent::Bloom(bloom) if bloom.active && bloom.enabled => {
+                any = true;
+                // URP spells the spread as `scatter` (0..=1); map it onto
+                // the PPv2-style diffusion level count the renderer uses.
+                let diffusion = if bloom.stack == PostProcessStack::UniversalRp {
+                    1.0 + bloom.scatter.clamp(0.0, 1.0) * 6.0
+                } else {
+                    bloom.diffusion
+                };
+                post.bloom = Some(crate::world::BloomSettings {
+                    intensity: bloom.intensity * weight,
+                    threshold: bloom.threshold,
+                    soft_knee: bloom.soft_knee.clamp(0.0, 1.0),
+                    clamp: bloom.clamp,
+                    diffusion,
+                    color: [bloom.color.r, bloom.color.g, bloom.color.b, bloom.color.a],
+                    fast_mode: bloom.fast_mode,
+                });
+            }
+            PostProcessComponent::ColorGrading(grading) if grading.active && grading.enabled => {
+                any = true;
+                post.tonemapper = tonemapper_of(grading.tonemapper);
+                post.exposure = grading.post_exposure * weight;
+                post.temperature = grading.temperature * weight;
+                post.tint = grading.tint * weight;
+                post.hue_shift = grading.hue_shift * weight;
+                post.saturation = grading.saturation * weight;
+                post.contrast = grading.contrast * weight;
+                post.color_filter = lerp_color_filter(grading.color_filter, weight);
+            }
+            PostProcessComponent::Tonemapping(tonemapping)
+                if tonemapping.active && tonemapping.enabled =>
+            {
+                any = true;
+                post.tonemapper = tonemapper_of(tonemapping.mode);
+            }
+            PostProcessComponent::ColorAdjustments(adjustments)
+                if adjustments.active && adjustments.enabled =>
+            {
+                any = true;
+                post.exposure = adjustments.post_exposure * weight;
+                post.contrast = adjustments.contrast * weight;
+                post.hue_shift = adjustments.hue_shift * weight;
+                post.saturation = adjustments.saturation * weight;
+                post.color_filter = lerp_color_filter(adjustments.color_filter, weight);
+            }
+            PostProcessComponent::Vignette(vignette) if vignette.active && vignette.enabled => {
+                any = true;
+                post.vignette = Some(crate::world::VignetteSettings {
+                    color: [
+                        vignette.color.r,
+                        vignette.color.g,
+                        vignette.color.b,
+                        vignette.color.a,
+                    ],
+                    center: [vignette.center.x, vignette.center.y],
+                    intensity: vignette.intensity * weight,
+                    smoothness: vignette.smoothness,
+                    roundness: vignette.roundness,
+                    rounded: vignette.rounded,
+                });
+            }
+            _ => {}
+        }
+    }
+    if any {
+        out.world.post_process = Some(post);
+    }
+}
+
+/// Map the asset layer's tonemapper onto the render-scene one.
+#[cfg(feature = "world")]
+fn tonemapper_of(
+    tonemapper: unity_asset_model::classes::post_process::Tonemapper,
+) -> crate::world::Tonemapper {
+    use unity_asset_model::classes::post_process::Tonemapper as Asset;
+    match tonemapper {
+        Asset::None => crate::world::Tonemapper::None,
+        Asset::Neutral => crate::world::Tonemapper::Neutral,
+        Asset::Aces => crate::world::Tonemapper::Aces,
+    }
+}
+
+/// Blend a colour filter toward white by the volume weight, so a
+/// half-weight volume half-applies its filter.
+#[cfg(feature = "world")]
+fn lerp_color_filter(color: unity_asset_model::types::Color, weight: f32) -> [f32; 4] {
+    let lerp = |c: f32| 1.0 + (c - 1.0) * weight;
+    [lerp(color.r), lerp(color.g), lerp(color.b), color.a]
+}
+
 #[cfg(feature = "world")]
 fn add_world(resolver: &Resolver<'_>, out: &mut RenderScene, cache: &mut LoadCache) {
     use unity_asset_model::classes::light::Light;
     use unity_asset_model::classes::render_settings::RenderSettings;
+
+    // Post-processing first: it must be extracted even when the bundle has
+    // no RenderSettings (the atmosphere early-return below).
+    add_post_process(resolver, out);
 
     // Lights: every enabled Light component, positioned through its GameObject's transform chain so a
     // light parented under a moving rig still ends up where the rig puts it.
