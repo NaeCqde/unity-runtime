@@ -600,6 +600,8 @@ pub struct WorldLights {
     pub trails: Vec<Trail>,
     /// `SpriteRenderer`s.
     pub sprites: Vec<Sprite>,
+    /// `Terrain`s (heightmap surface, splat layers, trees).
+    pub terrains: Vec<Terrain>,
 }
 
 impl WorldLights {
@@ -639,9 +641,17 @@ impl WorldLights {
             .or_else(|| contributing.clone().next())
     }
 
-    /// Whether the scene carries any line/trail/sprite component to draw.
+    /// Whether the scene carries any line/trail/sprite/terrain component to draw.
     pub fn has_components(&self) -> bool {
-        !self.lines.is_empty() || !self.trails.is_empty() || !self.sprites.is_empty()
+        !self.lines.is_empty()
+            || !self.trails.is_empty()
+            || !self.sprites.is_empty()
+            || !self.terrains.is_empty()
+    }
+
+    /// Whether any terrain surface can draw.
+    pub fn has_terrains(&self) -> bool {
+        self.terrains.iter().any(Terrain::is_usable)
     }
 
     /// Whether any lightmap page can shade a mesh.
@@ -1104,6 +1114,375 @@ impl Default for Sprite {
             border: [0.0; 4],
             material: 0,
         }
+    }
+}
+
+/// One splat layer of a [`Terrain`]: the textures and surface parameters one
+/// alpha-map channel blends in. Texture indices are into
+/// [`crate::RenderScene::textures`]; a missing texture is the renderer's
+/// flat fallback (white diffuse, flat normal, white mask).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TerrainLayer {
+    /// Diffuse (base colour) texture.
+    pub diffuse: Option<usize>,
+    /// Normal map.
+    pub normal: Option<usize>,
+    /// Mask map (R metallic, G occlusion, B height, A smoothness).
+    pub mask: Option<usize>,
+    /// World units one texture repeat covers (`m_TileSize`).
+    pub tile_size: [f32; 2],
+    /// Texture offset in repeats (`m_TileOffset`).
+    pub tile_offset: [f32; 2],
+    /// Specular colour (`m_Specular`), the dielectric F0 of the layer.
+    pub specular: [f32; 4],
+    /// Smoothness factor.
+    pub smoothness: f32,
+    /// Metallic factor.
+    pub metallic: f32,
+    /// Normal-map strength.
+    pub normal_scale: f32,
+}
+
+impl Default for TerrainLayer {
+    fn default() -> TerrainLayer {
+        TerrainLayer {
+            diffuse: None,
+            normal: None,
+            mask: None,
+            tile_size: [15.0, 15.0],
+            tile_offset: [0.0, 0.0],
+            specular: [0.04, 0.04, 0.04, 1.0],
+            smoothness: 0.0,
+            metallic: 0.0,
+            normal_scale: 1.0,
+        }
+    }
+}
+
+/// The height samples of a [`Terrain`]: a square grid, normalised to
+/// `0..=1`, row-major with `x` varying fastest (row 0 is the `z = 0` edge).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct TerrainHeightmap {
+    /// Samples per side.
+    pub resolution: u32,
+    /// `x`/`z`: world size of one sample step; `y`: the whole height range.
+    pub scale: [f32; 3],
+    /// `resolution * resolution` normalised samples.
+    pub heights: Vec<f32>,
+}
+
+impl TerrainHeightmap {
+    /// Whether the grid can build a mesh (at least 2x2, fully populated).
+    pub fn is_usable(&self) -> bool {
+        self.resolution >= 2
+            && self.heights.len() == (self.resolution as usize) * (self.resolution as usize)
+    }
+
+    /// The terrain's world size `(width, height range, length)`.
+    pub fn size(&self) -> [f32; 3] {
+        let steps = self.resolution.saturating_sub(1) as f32;
+        [self.scale[0] * steps, self.scale[1], self.scale[2] * steps]
+    }
+
+    /// The normalised height at grid sample `(x, z)`, clamped to the grid.
+    pub fn sample(&self, x: i32, z: i32) -> f32 {
+        if self.resolution == 0 {
+            return 0.0;
+        }
+        let res = self.resolution as i32;
+        let x = x.clamp(0, res - 1) as usize;
+        let z = z.clamp(0, res - 1) as usize;
+        self.heights
+            .get(z * self.resolution as usize + x)
+            .copied()
+            .unwrap_or(0.0)
+    }
+
+    /// The normalised height at normalised terrain coordinates `(u, v)`,
+    /// bilinearly interpolated and clamped to the terrain.
+    pub fn sample_uv(&self, u: f32, v: f32) -> f32 {
+        if self.resolution < 2 {
+            return self.sample(0, 0);
+        }
+        let steps = (self.resolution - 1) as f32;
+        let x = (u.clamp(0.0, 1.0) * steps).min(steps);
+        let z = (v.clamp(0.0, 1.0) * steps).min(steps);
+        let (x0, z0) = (x.floor() as i32, z.floor() as i32);
+        let (fx, fz) = (x - x0 as f32, z - z0 as f32);
+        let a = self.sample(x0, z0);
+        let b = self.sample(x0 + 1, z0);
+        let c = self.sample(x0, z0 + 1);
+        let d = self.sample(x0 + 1, z0 + 1);
+        (a * (1.0 - fx) + b * fx) * (1.0 - fz) + (c * (1.0 - fx) + d * fx) * fz
+    }
+}
+
+/// One drawable part of a tree prototype: a mesh of the prototype prefab,
+/// in the prefab root's local space. The vertex stream is the render
+/// scene's usual interleaved `position, normal, tangent, uv` (11 floats).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TerrainTreePart {
+    /// Interleaved vertex stream (11 floats per vertex).
+    pub vertex_data: Vec<f32>,
+    /// Vertex count.
+    pub vertex_count: u32,
+    /// Index buffer.
+    pub indices: Vec<u32>,
+    /// Material slots (indices into [`crate::RenderScene::materials`]).
+    pub submeshes: Vec<crate::model::SubMesh>,
+    /// The part's transform inside the prototype prefab.
+    pub transform: crate::math::Mat4,
+    /// Second UV set, empty when the mesh has none.
+    pub uv2: Vec<[f32; 2]>,
+}
+
+/// One tree prototype: the prefab parts every instance of this kind draws.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct TerrainTreePrototype {
+    /// The prefab's drawable parts (highest LOD level only, when the prefab
+    /// carries an `LODGroup`).
+    pub parts: Vec<TerrainTreePart>,
+    /// Wind bend amount (`m_BendFactor`; not evaluated yet).
+    pub bend_factor: f32,
+}
+
+impl TerrainTreePrototype {
+    /// Whether any part can draw.
+    pub fn is_usable(&self) -> bool {
+        self.parts
+            .iter()
+            .any(|p| p.vertex_count > 0 && !p.indices.is_empty())
+    }
+}
+
+/// One placed tree.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TerrainTreeInstance {
+    /// Normalised terrain coordinates (`x`/`z` across the terrain, `y` the
+    /// normalised height there).
+    pub position: [f32; 3],
+    /// Yaw in radians.
+    pub rotation: f32,
+    /// Width (x/z) scale.
+    pub width_scale: f32,
+    /// Height (y) scale.
+    pub height_scale: f32,
+    /// Instance colour.
+    pub color: [f32; 4],
+    /// Index into [`Terrain::tree_prototypes`].
+    pub prototype: usize,
+}
+
+impl Default for TerrainTreeInstance {
+    fn default() -> TerrainTreeInstance {
+        TerrainTreeInstance {
+            position: [0.0; 3],
+            rotation: 0.0,
+            width_scale: 1.0,
+            height_scale: 1.0,
+            color: [1.0; 4],
+            prototype: 0,
+        }
+    }
+}
+
+/// One detail (grass) prototype, parsed but not yet evaluated: the painted
+/// patch data stays in the asset layer until grass rendering lands, so this
+/// is the definition a future evaluator will consume.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TerrainDetailPrototype {
+    /// Grass texture index into [`crate::RenderScene::textures`].
+    pub texture: Option<usize>,
+    /// Whether the prototype is a mesh prefab instead of a texture.
+    pub use_prototype_mesh: bool,
+    /// Size ranges (`m_MinWidth` etc.).
+    pub min_width: f32,
+    /// See `min_width`.
+    pub max_width: f32,
+    /// See `min_width`.
+    pub min_height: f32,
+    /// See `min_width`.
+    pub max_height: f32,
+    /// Healthy / dry colours.
+    pub healthy_color: [f32; 4],
+    /// See `healthy_color`.
+    pub dry_color: [f32; 4],
+    /// Unity `DetailRenderMode` (0 billboard, 1 grass, 2 vertex-lit mesh).
+    pub render_mode: i32,
+}
+
+impl Default for TerrainDetailPrototype {
+    fn default() -> TerrainDetailPrototype {
+        TerrainDetailPrototype {
+            texture: None,
+            use_prototype_mesh: false,
+            min_width: 1.0,
+            max_width: 2.0,
+            min_height: 1.0,
+            max_height: 2.0,
+            healthy_color: [1.0; 4],
+            dry_color: [1.0; 4],
+            render_mode: 0,
+        }
+    }
+}
+
+/// A `Terrain`: a heightmap surface with splat-blended layers, instanced
+/// trees and (parsed-only) detail prototypes. Evaluation (mesh generation,
+/// tree placement) lives in `unity-scene`; this is only the data.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Terrain {
+    /// Local-to-world matrix of the terrain's transform. The heightmap
+    /// surface spans local `(0, 0, 0)` to [`TerrainHeightmap::size`].
+    pub transform: crate::math::Mat4,
+    /// The height grid.
+    pub heightmap: TerrainHeightmap,
+    /// Splat layers, in alpha-channel order.
+    pub layers: Vec<TerrainLayer>,
+    /// Alpha (splat) map texture indices, one RGBA texture per four layers.
+    pub alpha_maps: Vec<usize>,
+    /// Alpha-map resolution in texels (0 when unknown).
+    pub alphamap_resolution: u32,
+    /// Tree prototypes instances reference.
+    pub tree_prototypes: Vec<TerrainTreePrototype>,
+    /// Placed trees.
+    pub trees: Vec<TerrainTreeInstance>,
+    /// Detail prototypes (parsed only; grass is not drawn yet).
+    pub detail_prototypes: Vec<TerrainDetailPrototype>,
+    /// `m_DrawHeightmap`.
+    pub draw_heightmap: bool,
+    /// `m_DrawTreesAndFoliage`.
+    pub draw_trees: bool,
+    /// Whether the terrain casts into the shadow map.
+    pub casts_shadow: bool,
+    /// Trees draw within this distance (`m_TreeDistance`; 0 = unlimited).
+    pub tree_distance: f32,
+    /// Past this distance Unity swaps trees for billboards
+    /// (`m_TreeBillboardDistance`); billboards are not drawn yet, the mesh
+    /// keeps drawing until `tree_distance`.
+    pub tree_billboard_distance: f32,
+    /// Detail draw distance (`m_DetailObjectDistance`).
+    pub detail_distance: f32,
+    /// Basemap distance (`m_SplatMapDistance`); the basemap itself is
+    /// generated by Unity at runtime and is not in the bundle, so the splat
+    /// blend draws at every distance.
+    pub basemap_distance: f32,
+    /// The baked-lightmap page this terrain samples, when lightmapped.
+    pub lightmap: Option<crate::model::LightmapAssignment>,
+    /// The custom material template's index, when the terrain named one
+    /// (kept for information; the splat shader draws the surface).
+    pub material: Option<usize>,
+}
+
+impl Default for Terrain {
+    fn default() -> Terrain {
+        Terrain {
+            transform: crate::math::Mat4::identity(),
+            heightmap: TerrainHeightmap::default(),
+            layers: Vec::new(),
+            alpha_maps: Vec::new(),
+            alphamap_resolution: 0,
+            tree_prototypes: Vec::new(),
+            trees: Vec::new(),
+            detail_prototypes: Vec::new(),
+            draw_heightmap: true,
+            draw_trees: true,
+            casts_shadow: true,
+            tree_distance: 0.0,
+            tree_billboard_distance: 0.0,
+            detail_distance: 0.0,
+            basemap_distance: 0.0,
+            lightmap: None,
+            material: None,
+        }
+    }
+}
+
+impl Terrain {
+    /// Whether the heightmap surface can draw.
+    pub fn is_usable(&self) -> bool {
+        self.draw_heightmap && self.heightmap.is_usable()
+    }
+
+    /// How many splat passes the surface needs (four layers per pass, at
+    /// least one so an unlayered terrain still draws its shape).
+    pub fn splat_passes(&self) -> usize {
+        self.layers.len().div_ceil(4).max(1)
+    }
+
+    /// The world-space axis-aligned bounds of the heightmap surface.
+    pub fn world_bounds(&self) -> ([f32; 3], [f32; 3]) {
+        let size = self.heightmap.size();
+        let mut min = [f32::MAX; 3];
+        let mut max = [f32::MIN; 3];
+        for corner in 0..8 {
+            let local = [
+                if corner & 1 == 0 { 0.0 } else { size[0] },
+                if corner & 2 == 0 { 0.0 } else { size[1] },
+                if corner & 4 == 0 { 0.0 } else { size[2] },
+            ];
+            let world = self.transform.transform_point(local);
+            for k in 0..3 {
+                min[k] = min[k].min(world[k]);
+                max[k] = max[k].max(world[k]);
+            }
+        }
+        (min, max)
+    }
+
+    /// The local-space position of normalised terrain coordinates
+    /// `(u, v)` on the surface.
+    pub fn local_position(&self, u: f32, v: f32) -> [f32; 3] {
+        let size = self.heightmap.size();
+        [
+            u.clamp(0.0, 1.0) * size[0],
+            self.heightmap.sample_uv(u, v) * size[1],
+            v.clamp(0.0, 1.0) * size[2],
+        ]
+    }
+}
+
+#[cfg(test)]
+mod terrain_tests {
+    use super::{Terrain, TerrainHeightmap, TerrainLayer};
+
+    fn heightmap() -> TerrainHeightmap {
+        TerrainHeightmap {
+            resolution: 3,
+            scale: [2.0, 10.0, 3.0],
+            heights: vec![0.0, 0.5, 1.0, 0.5, 1.0, 0.5, 1.0, 0.5, 0.0],
+        }
+    }
+
+    #[test]
+    fn heightmap_size_sampling_and_usability() {
+        let map = heightmap();
+        assert!(map.is_usable());
+        assert_eq!(map.size(), [4.0, 10.0, 6.0]);
+        assert_eq!(map.sample(1, 1), 1.0);
+        assert_eq!(map.sample(-9, 99), 1.0, "clamped to the corner");
+        assert_eq!(map.sample_uv(0.5, 0.5), 1.0);
+        assert_eq!(map.sample_uv(0.25, 0.0), 0.25, "bilinear between samples");
+        assert!(!TerrainHeightmap::default().is_usable());
+        let mut truncated = heightmap();
+        truncated.heights.pop();
+        assert!(!truncated.is_usable());
+    }
+
+    #[test]
+    fn terrain_passes_bounds_and_surface_position() {
+        let mut terrain = Terrain {
+            heightmap: heightmap(),
+            ..Default::default()
+        };
+        assert!(terrain.is_usable());
+        assert_eq!(terrain.splat_passes(), 1, "no layers still draws once");
+        terrain.layers = vec![TerrainLayer::default(); 9];
+        assert_eq!(terrain.splat_passes(), 3, "four layers per pass");
+        assert_eq!(terrain.world_bounds(), ([0.0, 0.0, 0.0], [4.0, 10.0, 6.0]));
+        assert_eq!(terrain.local_position(0.5, 0.5), [2.0, 10.0, 3.0]);
+        terrain.draw_heightmap = false;
+        assert!(!terrain.is_usable());
     }
 }
 

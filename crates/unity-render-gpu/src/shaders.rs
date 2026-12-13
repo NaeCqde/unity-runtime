@@ -76,6 +76,24 @@ pub const UI_2D: &str = include_str!("ui_2d.wgsl");
 #[cfg(feature = "world")]
 pub const RIBBON: &str = include_str!("ribbon.wgsl");
 
+/// The terrain splat-blend PBR shader (`terrain.wgsl`): heightfield chunks
+/// shaded from up to four layers per pass. Only compiled with the `world`
+/// feature.
+#[cfg(feature = "world")]
+pub const TERRAIN: &str = include_str!("terrain.wgsl");
+
+/// The terrain splat-blend lite shader (`terrain_lite.wgsl`).
+#[cfg(feature = "world")]
+pub const TERRAIN_LITE: &str = include_str!("terrain_lite.wgsl");
+
+/// The terrain vertex entry point (shared by both terrain shaders).
+#[cfg(feature = "world")]
+pub const TERRAIN_VERTEX: &str = "vs_terrain";
+
+/// The terrain fragment entry point (shared by both terrain shaders).
+#[cfg(feature = "world")]
+pub const TERRAIN_FRAGMENT: &str = "fs_terrain";
+
 /// Legacy alias for the PBR shader source.
 pub const SAMPLE: &str = PBR;
 
@@ -206,6 +224,20 @@ impl QualityTier {
         false
     }
 
+    /// The heightmap resolution ceiling a terrain mesh is sampled at on
+    /// upload: the heightfield is rebuilt from the height samples at the
+    /// largest power-of-two step fitting this cap, so a 1025-sample world
+    /// costs a low-spec machine a 129-sample mesh. Like the shadow
+    /// cascades, the mesh is built for the tier in effect at upload;
+    /// raising the tier afterwards needs a re-upload to gain resolution.
+    pub fn terrain_max_resolution(self) -> u32 {
+        match self {
+            QualityTier::Low => 129,
+            QualityTier::Medium => 257,
+            QualityTier::High => 1025,
+        }
+    }
+
     /// The fragment shader this tier reproduces with by default: lite at Low and Medium, PBR at High.
     pub fn default_shader_mode(self) -> ShaderMode {
         match self {
@@ -257,6 +289,9 @@ mod quality_tier_tests {
         assert_eq!(QualityTier::Low.default_shader_mode(), ShaderMode::Lite);
         assert_eq!(QualityTier::Medium.default_shader_mode(), ShaderMode::Lite);
         assert_eq!(QualityTier::High.default_shader_mode(), ShaderMode::Pbr);
+        assert_eq!(QualityTier::Low.terrain_max_resolution(), 129);
+        assert_eq!(QualityTier::Medium.terrain_max_resolution(), 257);
+        assert_eq!(QualityTier::High.terrain_max_resolution(), 1025);
     }
 
     #[test]

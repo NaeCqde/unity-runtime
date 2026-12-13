@@ -8,7 +8,8 @@
 //!
 //! Probe evaluation ([`probes`], behind the `world` feature) also lives here: which reflection
 //! probe an object samples and what light-probe SH a dynamic object carries are per-object
-//! CPU answers the renderer uploads, not shader work.
+//! CPU answers the renderer uploads, not shader work. Terrain evaluation ([`terrain`], also
+//! `world`) turns a heightmap into chunked LOD meshes and places tree instances on it.
 //!
 //! Nothing here touches a GPU and nothing here parses a Unity file: parsing lives in the external
 //! `unity-asset` crates next to the typed classes they describe, and the loaded scene lives in
@@ -21,6 +22,8 @@ pub mod framing;
 #[cfg(feature = "world")]
 pub mod probes;
 pub mod skin;
+#[cfg(feature = "world")]
+pub mod terrain;
 pub mod ugui;
 
 pub use anim::{sample, sample_bones, sample_track, BonePose};

@@ -50,6 +50,20 @@ impl RenderScene {
                 any = true;
             }
         }
+        // Terrain surfaces contribute their world bounds, so a terrain-only
+        // scene still frames and fits shadow cascades.
+        #[cfg(feature = "world")]
+        for terrain in &self.world.terrains {
+            if !terrain.heightmap.is_usable() {
+                continue;
+            }
+            let (tmin, tmax) = terrain.world_bounds();
+            for k in 0..3 {
+                min[k] = min[k].min(tmin[k]);
+                max[k] = max[k].max(tmax[k]);
+            }
+            any = true;
+        }
         if !any {
             return ([0.0; 3], [0.0; 3]);
         }
@@ -66,7 +80,7 @@ impl RenderScene {
     /// world meshes contribute to framing so world-space UI panels do not pull the camera off-centre.
     pub fn framing_bounds(&self) -> ([f32; 3], [f32; 3]) {
         let has_world = self.meshes.iter().any(|m| m.layer == RenderLayer::World);
-        trimmed_bounds(
+        let mesh_points =
             self.meshes
                 .iter()
                 .filter(|m| !has_world || m.layer == RenderLayer::World)
@@ -74,8 +88,20 @@ impl RenderScene {
                     m.vertex_data.as_chunks::<11>().0.iter().map(move |chunk| {
                         m.transform.transform_point([chunk[0], chunk[1], chunk[2]])
                     })
-                }),
-        )
+                });
+        #[cfg(feature = "world")]
+        let terrain_points = self.world.terrains.iter().flat_map(|terrain| {
+            let (min, max) = terrain.world_bounds();
+            [min, max, [min[0], max[1], min[2]], [max[0], min[1], max[2]]].into_iter()
+        });
+        #[cfg(feature = "world")]
+        {
+            trimmed_bounds(mesh_points.chain(terrain_points))
+        }
+        #[cfg(not(feature = "world"))]
+        {
+            trimmed_bounds(mesh_points)
+        }
     }
 
     /// Whether the scene has no drawable meshes, no uGUI canvases and (under the
@@ -221,6 +247,48 @@ impl RenderScene {
                 sprite.transform = placement.mul(&sprite.transform);
             }
             self.world.sprites.append(&mut other.world.sprites);
+            // Terrains merge like the other components: layer/alpha/detail
+            // texture indices and tree-part material indices renumber, the
+            // lightmap page shifts, and the placement folds into the
+            // terrain transform (tree instances are terrain-local, so they
+            // move with it).
+            for terrain in &mut other.world.terrains {
+                terrain.transform = placement.mul(&terrain.transform);
+                for layer in &mut terrain.layers {
+                    for index in [&mut layer.diffuse, &mut layer.normal, &mut layer.mask]
+                        .into_iter()
+                        .flatten()
+                    {
+                        *index += texture_offset;
+                    }
+                }
+                for index in &mut terrain.alpha_maps {
+                    // `usize::MAX` marks a missing alpha map; it stays
+                    // missing after the merge.
+                    if *index != usize::MAX {
+                        *index += texture_offset;
+                    }
+                }
+                for detail in &mut terrain.detail_prototypes {
+                    if let Some(index) = &mut detail.texture {
+                        *index += texture_offset;
+                    }
+                }
+                for prototype in &mut terrain.tree_prototypes {
+                    for part in &mut prototype.parts {
+                        for submesh in &mut part.submeshes {
+                            submesh.material += material_offset;
+                        }
+                    }
+                }
+                if let Some(assignment) = &mut terrain.lightmap {
+                    assignment.index += lightmap_offset;
+                }
+                if let Some(material) = &mut terrain.material {
+                    *material += material_offset;
+                }
+            }
+            self.world.terrains.append(&mut other.world.terrains);
         }
         for mesh in &mut other.meshes {
             for submesh in &mut mesh.submeshes {
@@ -453,7 +521,7 @@ impl Default for RenderMesh {
 }
 
 /// One material slot of a mesh: a range of indices plus the material that draws them.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct SubMesh {
     /// The index into the mesh's index buffer where this submesh starts.
     pub index_start: u32,

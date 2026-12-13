@@ -218,7 +218,16 @@ fn load_bundle(name: &str, bytes: &[u8]) -> Result<RenderScene> {
     // Renderer object -> the mesh it produced, so LODGroup membership (which
     // references renderers) can tag meshes after loading.
     let mut renderer_meshes: HashMap<(usize, i64), usize> = HashMap::new();
+    // Terrain tree/detail prototype prefabs are instancing assets, not scene
+    // objects; their renderers are extracted as prototype parts instead.
+    #[cfg(feature = "world")]
+    let prototype_renderers = terrain_prototype_renderers(&resolver);
+    #[cfg(not(feature = "world"))]
+    let prototype_renderers: HashSet<(usize, i64)> = HashSet::new();
     for obj in &renderer_objects {
+        if prototype_renderers.contains(&(obj.file_index, obj.path_id())) {
+            continue;
+        }
         let renderer = obj
             .typed::<Renderer>()
             .with_context(|| format!("reading renderer {}", obj.path_id()))?;
@@ -1854,6 +1863,9 @@ fn add_components(
             material,
         });
     }
+
+    // Terrains: heightmap surface, splat layers, trees and detail prototypes.
+    add_terrains(resolver, out, cache);
 }
 
 #[cfg(feature = "world")]
@@ -2238,6 +2250,500 @@ fn add_cubemap(
     _ptr: &unity_asset_model::types::PPtr,
 ) -> Result<usize> {
     bail!("texture decoders are disabled in this build")
+}
+
+/// The renderer objects that belong to a terrain's tree/detail prototype
+/// prefabs. Those prefabs are assets the terrain instances from, not scene
+/// objects: the main renderer walk skips them (the terrain extraction below
+/// reads their geometry as prototype parts instead), so a tree prototype
+/// does not also draw once at the prefab's own transform.
+#[cfg(feature = "world")]
+fn terrain_prototype_renderers(resolver: &Resolver<'_>) -> HashSet<(usize, i64)> {
+    use unity_asset_model::classes::terrain::{Terrain, TerrainData};
+
+    let mut renderers = HashSet::new();
+    for obj in resolver.of_class(ids::TERRAIN) {
+        let Ok(terrain) = obj.typed::<Terrain>() else {
+            continue;
+        };
+        let Some(data_ptr) = terrain.terrain_data.filter(|p| !p.is_null()) else {
+            continue;
+        };
+        let Some(data_obj) = resolver.resolve_opt(obj.file_index, data_ptr) else {
+            continue;
+        };
+        let Ok(data) = data_obj.typed::<TerrainData>() else {
+            continue;
+        };
+        let prefabs = data.tree_prototypes.iter().filter_map(|p| p.prefab).chain(
+            data.detail_database
+                .detail_prototypes
+                .iter()
+                .filter_map(|p| p.prototype),
+        );
+        for prefab in prefabs {
+            if prefab.is_null() {
+                continue;
+            }
+            let walk = walk_prefab(resolver, prefab, data_obj.file_index);
+            for (file, path_id, _, _) in walk.renderers {
+                renderers.insert((file, path_id));
+            }
+        }
+    }
+    renderers
+}
+
+/// One prefab subtree walk: its renderers with their world matrices, and
+/// the renderers an `LODGroup` in the subtree assigns to a level other
+/// than the highest (a tree prototype draws its highest level; the other
+/// levels are the same tree at lower detail, not extra geometry).
+#[cfg(feature = "world")]
+struct PrefabWalk {
+    /// `(file index, path id, renderer, world matrix)` per renderer found.
+    renderers: Vec<(usize, i64, Renderer, Mat4)>,
+    /// Renderer `(file, path id)`s excluded as non-highest LOD levels.
+    lod_excluded: HashSet<(usize, i64)>,
+    /// The prefab root's world matrix.
+    root_world: Mat4,
+}
+
+/// Walk a prefab root `GameObject`'s subtree collecting renderers.
+#[cfg(feature = "world")]
+fn walk_prefab(
+    resolver: &Resolver<'_>,
+    root: unity_asset_model::types::PPtr,
+    from_file: usize,
+) -> PrefabWalk {
+    use unity_asset_model::classes::game_object::GameObject;
+    use unity_asset_model::classes::lod_group::LodGroup as UnityLodGroup;
+    use unity_asset_model::classes::transform::Transform;
+
+    let root_world = world_matrix(resolver, root, from_file).unwrap_or_else(|_| Mat4::identity());
+    let mut walk = PrefabWalk {
+        renderers: Vec::new(),
+        lod_excluded: HashSet::new(),
+        root_world,
+    };
+    // Depth-first over GameObjects, bounded so a cyclic hierarchy in a
+    // corrupt bundle cannot hang the load.
+    let mut stack: Vec<(unity_asset_model::types::PPtr, usize, usize)> = vec![(root, from_file, 0)];
+    let mut visited: HashSet<(usize, i64)> = HashSet::new();
+    while let Some((go_ptr, go_file, depth)) = stack.pop() {
+        if depth > 64 || go_ptr.is_null() {
+            continue;
+        }
+        let Some(go_obj) = resolver.resolve_opt(go_file, go_ptr) else {
+            continue;
+        };
+        if !visited.insert((go_obj.file_index, go_obj.path_id())) {
+            continue;
+        }
+        let Ok(game_object) = go_obj.typed::<GameObject>() else {
+            continue;
+        };
+        for component in &game_object.components {
+            if component.is_null() {
+                continue;
+            }
+            let Some(comp_obj) = resolver.resolve_opt(go_obj.file_index, *component) else {
+                continue;
+            };
+            match comp_obj.class_id() {
+                ids::TRANSFORM | ids::RECT_TRANSFORM => {
+                    if let Ok(transform) = comp_obj.typed::<Transform>() {
+                        for child in &transform.children {
+                            if let Some(child_obj) =
+                                resolver.resolve_opt(comp_obj.file_index, *child)
+                            {
+                                if let Ok(child_transform) = child_obj.typed::<Transform>() {
+                                    stack.push((
+                                        child_transform.game_object,
+                                        child_obj.file_index,
+                                        depth + 1,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+                ids::MESH_RENDERER | ids::SKINNED_MESH_RENDERER => {
+                    if let Ok(renderer) = comp_obj.typed::<Renderer>() {
+                        let matrix =
+                            world_matrix(resolver, renderer.game_object, comp_obj.file_index)
+                                .unwrap_or_else(|_| Mat4::identity());
+                        walk.renderers.push((
+                            comp_obj.file_index,
+                            comp_obj.path_id(),
+                            renderer,
+                            matrix,
+                        ));
+                    }
+                }
+                ids::LOD_GROUP => {
+                    if let Ok(group) = comp_obj.typed::<UnityLodGroup>() {
+                        for lod in group.lods.iter().skip(1) {
+                            for renderer_ptr in &lod.renderers {
+                                if let Some(target) =
+                                    resolver.resolve_opt(comp_obj.file_index, *renderer_ptr)
+                                {
+                                    walk.lod_excluded
+                                        .insert((target.file_index, target.path_id()));
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    walk
+}
+
+/// Extract one tree-prototype part from a prefab renderer: its geometry
+/// (shared through the load cache) and materials, placed by `transform`
+/// inside the prototype. `None` when the renderer has no drawable mesh.
+#[cfg(feature = "world")]
+fn tree_part(
+    resolver: &Resolver<'_>,
+    out: &mut RenderScene,
+    cache: &mut LoadCache,
+    renderer: &Renderer,
+    from_file: usize,
+    transform: Mat4,
+) -> Option<crate::world::TerrainTreePart> {
+    let mesh_ptr = match renderer.mesh {
+        Some(p) if !p.is_null() => Some(p),
+        _ => mesh_filter_mesh(resolver, renderer.game_object, from_file)
+            .ok()
+            .flatten(),
+    }?;
+    let material_of = |resolver: &Resolver<'_>,
+                       out: &mut RenderScene,
+                       cache: &mut LoadCache,
+                       sub_idx: usize|
+     -> usize {
+        let mat_ptr = renderer
+            .materials
+            .get(sub_idx)
+            .or_else(|| renderer.materials.last());
+        match mat_ptr {
+            Some(p) if !p.is_null() => {
+                add_material(resolver, out, cache, p, from_file).unwrap_or(out.materials.len())
+            }
+            _ => out.materials.len(),
+        }
+    };
+    if let Some(primitive) = builtin_primitive(resolver, from_file, mesh_ptr) {
+        let prim = crate::primitives::build(primitive);
+        let material = material_of(resolver, out, cache, 0);
+        return Some(crate::world::TerrainTreePart {
+            vertex_count: prim.vertex_count,
+            vertex_data: prim.vertex_data,
+            submeshes: vec![RenderSubMesh {
+                index_start: 0,
+                index_count: prim.indices.len() as u32,
+                material,
+            }],
+            indices: prim.indices,
+            transform,
+            uv2: Vec::new(),
+        });
+    }
+    let cache_key = (from_file, mesh_ptr.file_id, mesh_ptr.path_id);
+    let cached = if let Some(hit) = cache.meshes.get(&cache_key) {
+        hit.clone()
+    } else {
+        let mesh = resolver.typed::<Mesh>(from_file, mesh_ptr).ok()?;
+        let vertex_data = mesh.vertex_stream().ok()?;
+        let vertex_count = mesh.vertex_data.vertex_count;
+        let indices = mesh.indices().ok()?;
+        let submesh_counts: Vec<u32> = mesh.sub_meshes.iter().map(|s| s.index_count).collect();
+        let uv2 = mesh.uv2_stream().ok().flatten().unwrap_or_default();
+        let tmp = RenderMesh {
+            vertex_data,
+            vertex_count,
+            indices,
+            uv2: uv2.clone(),
+            ..Default::default()
+        };
+        let entry = CachedMesh {
+            geometry_id: tmp.content_geometry_id(),
+            vertex_data: tmp.vertex_data,
+            vertex_count: tmp.vertex_count,
+            indices: tmp.indices,
+            submesh_counts,
+            uv2,
+        };
+        cache.meshes.insert(cache_key, entry.clone());
+        entry
+    };
+    if cached.vertex_count == 0 || cached.indices.is_empty() {
+        return None;
+    }
+    let mut submeshes = Vec::new();
+    let mut index_start = 0u32;
+    for (sub_idx, &count) in cached.submesh_counts.iter().enumerate() {
+        if count > 0 {
+            submeshes.push(RenderSubMesh {
+                index_start,
+                index_count: count,
+                material: material_of(resolver, out, cache, sub_idx),
+            });
+        }
+        index_start += count;
+    }
+    if submeshes.is_empty() {
+        submeshes.push(RenderSubMesh {
+            index_start: 0,
+            index_count: cached.indices.len() as u32,
+            material: material_of(resolver, out, cache, 0),
+        });
+    }
+    Some(crate::world::TerrainTreePart {
+        vertex_data: cached.vertex_data,
+        vertex_count: cached.vertex_count,
+        indices: cached.indices,
+        submeshes,
+        transform,
+        uv2: cached.uv2,
+    })
+}
+
+/// Extract every `Terrain` in the bundle: heightmap, splat layers and alpha
+/// maps, tree prototypes (prefab geometry) and instances, and detail
+/// prototypes (parsed only — grass evaluation is future work, the painted
+/// patch data stays in the asset layer).
+#[cfg(feature = "world")]
+fn add_terrains(resolver: &Resolver<'_>, out: &mut RenderScene, cache: &mut LoadCache) {
+    use unity_asset_model::classes::terrain::{
+        Terrain as UnityTerrain, TerrainData, TerrainLayer as UnityTerrainLayer,
+    };
+
+    // A texture reference decoded into the scene, or `None` when it is null,
+    // undecodable, or this build has no texture decoders (`add_texture`
+    // then reports the would-be index without pushing anything).
+    fn texture(
+        resolver: &Resolver<'_>,
+        out: &mut RenderScene,
+        cache: &mut LoadCache,
+        ptr: Option<unity_asset_model::types::PPtr>,
+        from_file: usize,
+        srgb: bool,
+    ) -> Option<usize> {
+        let ptr = ptr.filter(|p| !p.is_null())?;
+        match add_texture(resolver, out, cache, &ptr, from_file, srgb) {
+            Ok(index) if index < out.textures.len() => Some(index),
+            _ => None,
+        }
+    }
+
+    for obj in resolver.of_class(ids::TERRAIN) {
+        let terrain = match obj.typed::<UnityTerrain>() {
+            Ok(t) if t.enabled => t,
+            Ok(_) => continue,
+            Err(e) => {
+                eprintln!("unity-render: skipping terrain {}: {e:#}", obj.path_id());
+                continue;
+            }
+        };
+        let Some(data_ptr) = terrain.terrain_data.filter(|p| !p.is_null()) else {
+            continue;
+        };
+        let Some(data_obj) = resolver.resolve_opt(obj.file_index, data_ptr) else {
+            continue;
+        };
+        let data = match data_obj.typed::<TerrainData>() {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("unity-render: skipping terrain data: {e:#}");
+                continue;
+            }
+        };
+        let data_file = data_obj.file_index;
+
+        // Layers: TerrainLayer assets (2018.3+) or inline splat prototypes.
+        let mut layers = Vec::new();
+        if !data.splat_database.terrain_layers.is_empty() {
+            for layer_ptr in &data.splat_database.terrain_layers {
+                let layer = resolver.resolve_opt(data_file, *layer_ptr).and_then(|o| {
+                    let file = o.file_index;
+                    o.typed::<UnityTerrainLayer>().ok().map(|l| (l, file))
+                });
+                match layer {
+                    Some((layer, layer_file)) => layers.push(crate::world::TerrainLayer {
+                        diffuse: texture(
+                            resolver,
+                            out,
+                            cache,
+                            layer.diffuse_texture,
+                            layer_file,
+                            true,
+                        ),
+                        normal: texture(
+                            resolver,
+                            out,
+                            cache,
+                            layer.normal_map_texture,
+                            layer_file,
+                            false,
+                        ),
+                        mask: texture(
+                            resolver,
+                            out,
+                            cache,
+                            layer.mask_map_texture,
+                            layer_file,
+                            false,
+                        ),
+                        tile_size: [layer.tile_size.x, layer.tile_size.y],
+                        tile_offset: [layer.tile_offset.x, layer.tile_offset.y],
+                        specular: layer
+                            .specular
+                            .map(|c| [c.r, c.g, c.b, c.a])
+                            .unwrap_or([0.04, 0.04, 0.04, 1.0]),
+                        smoothness: layer.smoothness,
+                        metallic: layer.metallic,
+                        normal_scale: layer.normal_scale.unwrap_or(1.0),
+                    }),
+                    // A missing layer still occupies its alpha channel.
+                    None => layers.push(crate::world::TerrainLayer::default()),
+                }
+            }
+        } else {
+            for splat in &data.splat_database.splats {
+                layers.push(crate::world::TerrainLayer {
+                    diffuse: texture(resolver, out, cache, splat.texture, data_file, true),
+                    normal: texture(resolver, out, cache, splat.normal_map, data_file, false),
+                    mask: None,
+                    tile_size: [splat.tile_size.x, splat.tile_size.y],
+                    tile_offset: [splat.tile_offset.x, splat.tile_offset.y],
+                    specular: splat
+                        .specular
+                        .map(|c| [c.r, c.g, c.b, c.a])
+                        .unwrap_or([0.04, 0.04, 0.04, 1.0]),
+                    smoothness: splat.smoothness,
+                    metallic: splat.metallic,
+                    normal_scale: 1.0,
+                });
+            }
+        }
+        // Alpha maps keep their slot even when one fails to decode (the
+        // renderer binds its flat fallback for a missing index), so layer
+        // channels never shift.
+        let alpha_maps: Vec<usize> = data
+            .splat_database
+            .alpha_textures
+            .iter()
+            .map(|ptr| {
+                texture(resolver, out, cache, Some(*ptr), data_file, false).unwrap_or(usize::MAX)
+            })
+            .collect();
+
+        // Tree prototypes: the prefab's highest-LOD renderers as parts.
+        let mut tree_prototypes = Vec::new();
+        for prototype in &data.tree_prototypes {
+            let mut parts = Vec::new();
+            if let Some(prefab) = prototype.prefab.filter(|p| !p.is_null()) {
+                let walk = walk_prefab(resolver, prefab, data_file);
+                let root_inverse = walk.root_world.inverse();
+                for (file, path_id, renderer, matrix) in &walk.renderers {
+                    if !renderer.enabled || walk.lod_excluded.contains(&(*file, *path_id)) {
+                        continue;
+                    }
+                    let transform = root_inverse.mul(matrix);
+                    if let Some(part) = tree_part(resolver, out, cache, renderer, *file, transform)
+                    {
+                        parts.push(part);
+                    }
+                }
+            }
+            tree_prototypes.push(crate::world::TerrainTreePrototype {
+                parts,
+                bend_factor: prototype.bend_factor,
+            });
+        }
+        let trees = data
+            .tree_instances
+            .iter()
+            .filter(|t| t.prototype_index >= 0)
+            .map(|t| crate::world::TerrainTreeInstance {
+                position: [t.position.x, t.position.y, t.position.z],
+                rotation: t.rotation,
+                width_scale: t.width_scale,
+                height_scale: t.height_scale,
+                color: t.color.to_rgba_f32(),
+                prototype: t.prototype_index as usize,
+            })
+            .collect();
+
+        let detail_prototypes = data
+            .detail_database
+            .detail_prototypes
+            .iter()
+            .map(|d| crate::world::TerrainDetailPrototype {
+                texture: texture(resolver, out, cache, d.prototype_texture, data_file, true),
+                use_prototype_mesh: d.use_prototype_mesh,
+                min_width: d.min_width,
+                max_width: d.max_width,
+                min_height: d.min_height,
+                max_height: d.max_height,
+                healthy_color: d
+                    .healthy_color
+                    .map(|c| [c.r, c.g, c.b, c.a])
+                    .unwrap_or([1.0; 4]),
+                dry_color: d
+                    .dry_color
+                    .map(|c| [c.r, c.g, c.b, c.a])
+                    .unwrap_or([1.0; 4]),
+                render_mode: d.render_mode,
+            })
+            .collect();
+
+        let material = terrain
+            .material_template
+            .filter(|p| !p.is_null())
+            .and_then(|p| add_material(resolver, out, cache, &p, obj.file_index).ok())
+            .filter(|&index| index < out.materials.len());
+
+        out.world.terrains.push(crate::world::Terrain {
+            transform: world_matrix(resolver, terrain.game_object, obj.file_index)
+                .unwrap_or_else(|_| Mat4::identity()),
+            heightmap: crate::world::TerrainHeightmap {
+                resolution: data.heightmap.effective_resolution(),
+                scale: [
+                    data.heightmap.scale.x,
+                    data.heightmap.scale.y,
+                    data.heightmap.scale.z,
+                ],
+                heights: data.heightmap.heights.to_normalized(),
+            },
+            layers,
+            alpha_maps,
+            alphamap_resolution: data.splat_database.alphamap_resolution.max(0) as u32,
+            tree_prototypes,
+            trees,
+            detail_prototypes,
+            draw_heightmap: terrain.draw_heightmap,
+            draw_trees: terrain.draw_trees_and_foliage,
+            casts_shadow: terrain.casts_shadow(),
+            tree_distance: terrain.tree_distance.unwrap_or(0.0),
+            tree_billboard_distance: terrain.tree_billboard_distance.unwrap_or(0.0),
+            detail_distance: terrain.detail_object_distance.unwrap_or(0.0),
+            basemap_distance: terrain.splat_map_distance.unwrap_or(0.0),
+            lightmap: terrain
+                .lightmap_index()
+                .map(|index| crate::model::LightmapAssignment {
+                    index,
+                    scale_offset: terrain
+                        .lightmap_scale_offset
+                        .map(|st| [st.x, st.y, st.z, st.w])
+                        .unwrap_or([1.0, 1.0, 0.0, 0.0]),
+                }),
+            material,
+        });
+    }
 }
 
 #[cfg(test)]

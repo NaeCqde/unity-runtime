@@ -207,6 +207,10 @@ pub struct FrameStats {
     pub ui_2d_draw_calls: u32,
     /// Number of world-component draws (line/trail ribbons, sprite quads) issued.
     pub ribbon_draws: u32,
+    /// Terrain surface draws this frame (chunks × splat passes).
+    pub terrain_draws: u32,
+    /// Tree instances drawn this frame.
+    pub tree_instances: u32,
 }
 
 /// The per-frame constants: the view, the key light and its shadow cascades. The layout
@@ -507,6 +511,83 @@ struct RibbonDraw {
     transparent: bool,
 }
 
+/// Per-splat-pass uniform constants: four layers' tiling and surface
+/// parameters. The layout mirrors `TerrainUniform` in both terrain shaders.
+#[cfg(feature = "world")]
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct TerrainUniform {
+    /// Per layer: `xy` texture repeats across the terrain, `zw` offset.
+    tile: [[f32; 4]; 4],
+    /// Per layer: metallic, smoothness, normal scale, has-normal flag.
+    surface: [[f32; 4]; 4],
+    /// Per layer: specular RGB, has-mask flag.
+    specular: [[f32; 4]; 4],
+    /// `x` layers in this pass, `y` first-pass flag, `zw` unused.
+    params: [f32; 4],
+}
+
+/// One uploaded terrain chunk: geometry plus its LOD index ranges.
+#[cfg(feature = "world")]
+struct GpuTerrainChunk {
+    vertex: wgpu::Buffer,
+    uv2: wgpu::Buffer,
+    index: wgpu::Buffer,
+    /// Index ranges by density: `[full, half, quarter]`.
+    lod_ranges: Vec<Range<u32>>,
+    center: [f32; 3],
+    radius: f32,
+}
+
+/// One uploaded tree-prototype part.
+#[cfg(feature = "world")]
+struct GpuTerrainTreePart {
+    vertex: wgpu::Buffer,
+    uv2: wgpu::Buffer,
+    index: wgpu::Buffer,
+    submeshes: Vec<GpuSkinnedSubmesh>,
+    transform: Mat4,
+}
+
+/// One uploaded terrain: surface chunks with their splat-pass bind groups,
+/// and tree prototypes with their instances.
+#[cfg(feature = "world")]
+struct GpuTerrain {
+    transform: Mat4,
+    chunks: Vec<GpuTerrainChunk>,
+    /// One bind group per splat pass (four layers each, additive after the
+    /// first).
+    passes: Vec<wgpu::BindGroup>,
+    lightmap: Option<usize>,
+    lightmap_st: [f32; 4],
+    reflection_probe: Option<usize>,
+    sh: ShRecord,
+    casts_shadow: bool,
+    draw_heightmap: bool,
+    draw_trees: bool,
+    tree_distance: f32,
+    /// Tree prototypes, each a list of parts.
+    tree_prototypes: Vec<Vec<GpuTerrainTreePart>>,
+    trees: Vec<unity_render_core::world::TerrainTreeInstance>,
+    /// Per-instance terrain-local matrix, precomputed at upload.
+    tree_local: Vec<Mat4>,
+    /// Per-instance world bounding sphere `(centre, radius)` for culling.
+    tree_bounds: Vec<([f32; 3], f32)>,
+    detail_prototype_count: usize,
+}
+
+/// One frame's terrain draw plan: which chunks (at which LOD) and which
+/// tree instances (grouped by prototype part) draw, as ranges into the
+/// shared instance buffer.
+#[cfg(feature = "world")]
+#[derive(Default)]
+struct TerrainPlan {
+    /// `(chunk index, lod, first instance)`.
+    chunks: Vec<(usize, usize, u32)>,
+    /// `(prototype index, part index, first instance, count)`.
+    trees: Vec<(usize, usize, u32, u32)>,
+}
+
 /// Cached offscreen intermediate targets used by foveated rendering of [`RenderLayer::World`].
 #[cfg(feature = "vr")]
 struct FoveateTargets {
@@ -645,6 +726,21 @@ pub struct Renderer {
     ribbon_pipeline_layout: wgpu::PipelineLayout,
     #[cfg(feature = "world")]
     ribbon_pipelines: RefCell<HashMap<(wgpu::TextureFormat, bool), wgpu::RenderPipeline>>,
+    /// Terrain splat-pass bind-group layout (group 1 of the terrain
+    /// shaders) and pipeline layout (globals, splat, shadows, lightmap,
+    /// probe), with the PBR/lite modules and per-format pipelines keyed by
+    /// `(format, mode, additive pass)`.
+    #[cfg(feature = "world")]
+    terrain_layout: wgpu::BindGroupLayout,
+    #[cfg(feature = "world")]
+    terrain_pipeline_layout: wgpu::PipelineLayout,
+    #[cfg(feature = "world")]
+    terrain_pbr_module: wgpu::ShaderModule,
+    #[cfg(feature = "world")]
+    terrain_lite_module: wgpu::ShaderModule,
+    #[cfg(feature = "world")]
+    terrain_pipelines:
+        RefCell<HashMap<(wgpu::TextureFormat, ShaderMode, bool), wgpu::RenderPipeline>>,
     #[cfg(feature = "world")]
     ribbon_uniform_buffer: wgpu::Buffer,
     #[cfg(feature = "world")]
@@ -1642,6 +1738,47 @@ impl Renderer {
             )
         };
 
+        // Terrain splat layout: uniform, sampler, the alpha map, then four
+        // layers each of diffuse/normal/mask. The pipeline layout drops the
+        // mesh shaders' bones group, shifting shadows/lightmap/probe down
+        // one group.
+        #[cfg(feature = "world")]
+        let terrain_layout = {
+            let mut entries = vec![
+                uniform_entry(0, wgpu::ShaderStages::FRAGMENT),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ];
+            for binding in 2..15 {
+                entries.push(texture_entry(binding));
+            }
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("terrain splat"),
+                entries: &entries,
+            })
+        };
+        #[cfg(feature = "world")]
+        let terrain_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("terrain"),
+                bind_group_layouts: &[
+                    Some(&globals_layout),
+                    Some(&terrain_layout),
+                    Some(&shadow_layout),
+                    Some(&lightmap_layout),
+                    Some(&probe_layout),
+                ],
+                immediate_size: 0,
+            });
+        #[cfg(feature = "world")]
+        let terrain_pbr_module = compile_shader("terrain", shaders::TERRAIN)?;
+        #[cfg(feature = "world")]
+        let terrain_lite_module = compile_shader("terrain lite", shaders::TERRAIN_LITE)?;
+
         Ok(Self {
             device,
             queue,
@@ -1720,6 +1857,16 @@ impl Renderer {
             ribbon_pipeline_layout,
             #[cfg(feature = "world")]
             ribbon_pipelines: RefCell::new(HashMap::new()),
+            #[cfg(feature = "world")]
+            terrain_layout,
+            #[cfg(feature = "world")]
+            terrain_pipeline_layout,
+            #[cfg(feature = "world")]
+            terrain_pbr_module,
+            #[cfg(feature = "world")]
+            terrain_lite_module,
+            #[cfg(feature = "world")]
+            terrain_pipelines: RefCell::new(HashMap::new()),
             #[cfg(feature = "world")]
             ribbon_uniform_buffer,
             #[cfg(feature = "world")]
@@ -2220,6 +2367,329 @@ impl Renderer {
             scene.materials.iter().map(|m| m.main_texture).collect();
         material_textures.push(None);
 
+        // Terrains: heightmap chunks (sampled at the upload tier's
+        // resolution cap, like the shadow cascades), splat-pass bind
+        // groups, and tree prototypes with their instances. Without the
+        // `world` feature the scene carries none.
+        #[cfg(feature = "world")]
+        let terrains: Vec<GpuTerrain> = {
+            let red_linear = self.flat_texture([255, 0, 0, 0], false);
+            let mut uploaded = Vec::new();
+            for terrain in &scene.world.terrains {
+                let mesh = unity_scene::terrain::build_terrain(
+                    terrain,
+                    self.quality.get().terrain_max_resolution(),
+                );
+                let mut chunks = Vec::with_capacity(mesh.chunks.len());
+                for chunk in &mesh.chunks {
+                    let vertex =
+                        self.device
+                            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                                label: Some("terrain vertices"),
+                                contents: bytemuck::cast_slice(&chunk.vertex_data),
+                                usage: wgpu::BufferUsages::VERTEX,
+                            });
+                    let uv2 = self
+                        .device
+                        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                            label: Some("terrain uv2"),
+                            contents: bytemuck::cast_slice(&chunk.uv2),
+                            usage: wgpu::BufferUsages::VERTEX,
+                        });
+                    let mut combined: Vec<u32> = Vec::new();
+                    let mut lod_ranges = Vec::with_capacity(chunk.index_lods.len());
+                    for lod in &chunk.index_lods {
+                        let start = combined.len() as u32;
+                        combined.extend_from_slice(lod);
+                        lod_ranges.push(start..combined.len() as u32);
+                    }
+                    let index = self
+                        .device
+                        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                            label: Some("terrain indices"),
+                            contents: bytemuck::cast_slice(&combined),
+                            usage: wgpu::BufferUsages::INDEX,
+                        });
+                    chunks.push(GpuTerrainChunk {
+                        vertex,
+                        uv2,
+                        index,
+                        lod_ranges,
+                        center: chunk.center,
+                        radius: chunk.radius,
+                    });
+                }
+
+                // One splat pass per four layers. The tile repeat is the
+                // terrain size over the layer's tile size, the offset in
+                // repeats, matching Unity's terrain shader transform.
+                let size = terrain.heightmap.size();
+                let mut passes = Vec::new();
+                for pass in 0..terrain.splat_passes() {
+                    let mut uniform = TerrainUniform {
+                        tile: [[1.0, 1.0, 0.0, 0.0]; 4],
+                        surface: [[0.0, 0.0, 1.0, 0.0]; 4],
+                        specular: [[0.04, 0.04, 0.04, 0.0]; 4],
+                        params: [0.0, if pass == 0 { 1.0 } else { 0.0 }, 0.0, 0.0],
+                    };
+                    let mut diffuse: Vec<wgpu::TextureView> = Vec::new();
+                    let mut normal: Vec<wgpu::TextureView> = Vec::new();
+                    let mut mask: Vec<wgpu::TextureView> = Vec::new();
+                    for slot in 0..4 {
+                        let layer = terrain.layers.get(pass * 4 + slot);
+                        if let Some(layer) = layer {
+                            uniform.params[0] += 1.0;
+                            let tile_x = layer.tile_size[0].abs().max(1e-4);
+                            let tile_z = layer.tile_size[1].abs().max(1e-4);
+                            uniform.tile[slot] = [
+                                size[0] / tile_x,
+                                size[2] / tile_z,
+                                layer.tile_offset[0] / tile_x,
+                                layer.tile_offset[1] / tile_z,
+                            ];
+                            uniform.surface[slot] = [
+                                layer.metallic.clamp(0.0, 1.0),
+                                layer.smoothness.clamp(0.0, 1.0),
+                                layer.normal_scale,
+                                if layer.normal.is_some() { 1.0 } else { 0.0 },
+                            ];
+                            uniform.specular[slot] = [
+                                layer.specular[0],
+                                layer.specular[1],
+                                layer.specular[2],
+                                if layer.mask.is_some() { 1.0 } else { 0.0 },
+                            ];
+                        }
+                        let pick = |index: Option<usize>,
+                                    fallback: &wgpu::TextureView|
+                         -> wgpu::TextureView {
+                            index
+                                .and_then(|i| textures.get(i))
+                                .cloned()
+                                .unwrap_or_else(|| fallback.clone())
+                        };
+                        diffuse.push(pick(layer.and_then(|l| l.diffuse), &white_srgb));
+                        normal.push(pick(layer.and_then(|l| l.normal), &flat_normal));
+                        mask.push(pick(layer.and_then(|l| l.mask), &white_linear));
+                    }
+                    // The alpha map of this pass; a missing one falls back
+                    // to full weight on the pass's first layer.
+                    let splat = terrain
+                        .alpha_maps
+                        .get(pass)
+                        .and_then(|&i| textures.get(i))
+                        .cloned()
+                        .unwrap_or_else(|| red_linear.clone());
+                    let buffer =
+                        self.device
+                            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                                label: Some("terrain splat"),
+                                contents: bytemuck::bytes_of(&uniform),
+                                usage: wgpu::BufferUsages::UNIFORM,
+                            });
+                    let mut entries: Vec<wgpu::BindGroupEntry> = vec![
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: buffer.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::Sampler(&self.sampler),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::TextureView(&splat),
+                        },
+                    ];
+                    for (slot, view) in diffuse.iter().enumerate() {
+                        entries.push(wgpu::BindGroupEntry {
+                            binding: 3 + slot as u32,
+                            resource: wgpu::BindingResource::TextureView(view),
+                        });
+                    }
+                    for (slot, view) in normal.iter().enumerate() {
+                        entries.push(wgpu::BindGroupEntry {
+                            binding: 7 + slot as u32,
+                            resource: wgpu::BindingResource::TextureView(view),
+                        });
+                    }
+                    for (slot, view) in mask.iter().enumerate() {
+                        entries.push(wgpu::BindGroupEntry {
+                            binding: 11 + slot as u32,
+                            resource: wgpu::BindingResource::TextureView(view),
+                        });
+                    }
+                    passes.push(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("terrain splat"),
+                        layout: &self.terrain_layout,
+                        entries: &entries,
+                    }));
+                }
+
+                // Tree prototypes: geometry per part, plus per-instance
+                // local matrices and world bounds for culling.
+                let mut tree_prototypes: Vec<Vec<GpuTerrainTreePart>> = Vec::new();
+                let mut prototype_bounds: Vec<([f32; 3], f32)> = Vec::new();
+                for prototype in &terrain.tree_prototypes {
+                    let mut parts = Vec::new();
+                    let mut bounds_min = [f32::MAX; 3];
+                    let mut bounds_max = [f32::MIN; 3];
+                    for part in &prototype.parts {
+                        if part.vertex_count == 0 || part.indices.is_empty() {
+                            continue;
+                        }
+                        for vertex in part.vertex_data.as_chunks::<11>().0 {
+                            let p = part
+                                .transform
+                                .transform_point([vertex[0], vertex[1], vertex[2]]);
+                            for k in 0..3 {
+                                bounds_min[k] = bounds_min[k].min(p[k]);
+                                bounds_max[k] = bounds_max[k].max(p[k]);
+                            }
+                        }
+                        let vertex =
+                            self.device
+                                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                                    label: Some("tree vertices"),
+                                    contents: bytemuck::cast_slice(&part.vertex_data),
+                                    usage: wgpu::BufferUsages::VERTEX,
+                                });
+                        let uv2_data: Vec<[f32; 2]> =
+                            if part.uv2.len() == part.vertex_count as usize {
+                                part.uv2.clone()
+                            } else {
+                                vec![[0.0; 2]; part.vertex_count.max(1) as usize]
+                            };
+                        let uv2 =
+                            self.device
+                                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                                    label: Some("tree uv2"),
+                                    contents: bytemuck::cast_slice(&uv2_data),
+                                    usage: wgpu::BufferUsages::VERTEX,
+                                });
+                        let index =
+                            self.device
+                                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                                    label: Some("tree indices"),
+                                    contents: bytemuck::cast_slice(&part.indices),
+                                    usage: wgpu::BufferUsages::INDEX,
+                                });
+                        let submeshes = part
+                            .submeshes
+                            .iter()
+                            .filter(|s| s.index_count > 0)
+                            .map(|s| {
+                                let material = if s.material < materials.len() {
+                                    s.material
+                                } else {
+                                    default_mat_idx
+                                };
+                                GpuSkinnedSubmesh {
+                                    index_start: s.index_start,
+                                    index_count: s.index_count,
+                                    material,
+                                    transparent: materials[material].transparent,
+                                }
+                            })
+                            .collect();
+                        parts.push(GpuTerrainTreePart {
+                            vertex,
+                            uv2,
+                            index,
+                            submeshes,
+                            transform: part.transform,
+                        });
+                    }
+                    let (center, radius) = if bounds_min[0] <= bounds_max[0] {
+                        let center = [
+                            (bounds_min[0] + bounds_max[0]) * 0.5,
+                            (bounds_min[1] + bounds_max[1]) * 0.5,
+                            (bounds_min[2] + bounds_max[2]) * 0.5,
+                        ];
+                        let radius = math::length([
+                            (bounds_max[0] - bounds_min[0]) * 0.5,
+                            (bounds_max[1] - bounds_min[1]) * 0.5,
+                            (bounds_max[2] - bounds_min[2]) * 0.5,
+                        ]);
+                        (center, radius)
+                    } else {
+                        ([0.0; 3], 0.0)
+                    };
+                    prototype_bounds.push((center, radius));
+                    tree_prototypes.push(parts);
+                }
+                let terrain_axis_scale = [
+                    math::length([
+                        terrain.transform.0[0],
+                        terrain.transform.0[1],
+                        terrain.transform.0[2],
+                    ]),
+                    math::length([
+                        terrain.transform.0[4],
+                        terrain.transform.0[5],
+                        terrain.transform.0[6],
+                    ]),
+                    math::length([
+                        terrain.transform.0[8],
+                        terrain.transform.0[9],
+                        terrain.transform.0[10],
+                    ]),
+                ]
+                .into_iter()
+                .fold(1e-6f32, f32::max);
+                let mut tree_local = Vec::with_capacity(terrain.trees.len());
+                let mut tree_bounds = Vec::with_capacity(terrain.trees.len());
+                for tree in &terrain.trees {
+                    let local = unity_scene::terrain::tree_instance_matrix(terrain, tree);
+                    let (proto_center, proto_radius) = prototype_bounds
+                        .get(tree.prototype)
+                        .copied()
+                        .unwrap_or(([0.0; 3], 0.0));
+                    let center = terrain
+                        .transform
+                        .transform_point(local.transform_point(proto_center));
+                    let scale = tree
+                        .width_scale
+                        .abs()
+                        .max(tree.height_scale.abs())
+                        .max(1e-6);
+                    tree_bounds.push((center, proto_radius * scale * terrain_axis_scale));
+                    tree_local.push(local);
+                }
+
+                let (tmin, tmax) = terrain.world_bounds();
+                let center = [
+                    (tmin[0] + tmax[0]) * 0.5,
+                    (tmin[1] + tmax[1]) * 0.5,
+                    (tmin[2] + tmax[2]) * 0.5,
+                ];
+                let (reflection_probe, sh) =
+                    probe_for_mesh(scene, center, terrain.lightmap.is_some());
+                uploaded.push(GpuTerrain {
+                    transform: terrain.transform,
+                    chunks,
+                    passes,
+                    lightmap: terrain.lightmap.map(|a| a.index),
+                    lightmap_st: terrain
+                        .lightmap
+                        .map(|a| a.scale_offset)
+                        .unwrap_or([1.0, 1.0, 0.0, 0.0]),
+                    reflection_probe,
+                    sh,
+                    casts_shadow: terrain.casts_shadow,
+                    draw_heightmap: terrain.draw_heightmap,
+                    draw_trees: terrain.draw_trees,
+                    tree_distance: terrain.tree_distance,
+                    tree_prototypes,
+                    trees: terrain.trees.clone(),
+                    tree_local,
+                    tree_bounds,
+                    detail_prototype_count: terrain.detail_prototypes.len(),
+                });
+            }
+            uploaded
+        };
+
         Ok(GpuScene {
             geometries,
             static_batches,
@@ -2254,6 +2724,8 @@ impl Renderer {
             material_textures,
             #[cfg(feature = "world")]
             lod_groups: scene.world.lod_groups.clone(),
+            #[cfg(feature = "world")]
+            terrains,
             #[cfg(feature = "world")]
             lines: scene.world.lines.clone(),
             #[cfg(feature = "world")]
@@ -3041,6 +3513,8 @@ impl Renderer {
         let mut stats = FrameStats::default();
         let mut batch_plans: Vec<[(u32, u32); 3]> = Vec::with_capacity(scene.static_batches.len());
         let mut skinned_plans: Vec<(usize, u32)> = Vec::with_capacity(scene.skinned_meshes.len());
+        #[cfg(feature = "world")]
+        let terrain_plans: Vec<TerrainPlan>;
 
         {
             let mut scratch = self.instance_scratch.borrow_mut();
@@ -3149,6 +3623,117 @@ impl Renderer {
                 stats.drawn_instances += 1;
             }
 
+            // Terrain plan: visible chunks at their distance LOD, and tree
+            // instances grouped by prototype part. Trees draw as full meshes
+            // until the tree distance (billboard trees are not reproduced).
+            #[cfg(feature = "world")]
+            {
+                terrain_plans = if is_ui {
+                    scene
+                        .terrains
+                        .iter()
+                        .map(|_| TerrainPlan::default())
+                        .collect()
+                } else {
+                    let tier = self.quality.get();
+                    scene
+                        .terrains
+                        .iter()
+                        .map(|terrain| {
+                            let mut plan = TerrainPlan::default();
+                            if terrain.draw_heightmap {
+                                let sh = if terrain.lightmap.is_some() && tier.lightmaps() {
+                                    NO_SH
+                                } else {
+                                    terrain.sh
+                                };
+                                for (chunk_index, chunk) in terrain.chunks.iter().enumerate() {
+                                    let sphere = BoundingSphere {
+                                        center: chunk.center,
+                                        radius: chunk.radius,
+                                    };
+                                    if !frustum.intersects_sphere(sphere) {
+                                        continue;
+                                    }
+                                    let lod = unity_scene::terrain::chunk_lod(
+                                        chunk.center,
+                                        chunk.radius,
+                                        chunk.lod_ranges.len(),
+                                        view.eye,
+                                        proj_y,
+                                    );
+                                    let first = scratch.len() as u32;
+                                    scratch.push(instance_record(
+                                        terrain.transform.0,
+                                        terrain.lightmap_st,
+                                        sh,
+                                        1.0,
+                                    ));
+                                    stats.drawn_instances += 1;
+                                    plan.chunks.push((chunk_index, lod, first));
+                                }
+                            }
+                            if terrain.draw_trees && !terrain.trees.is_empty() {
+                                for (proto_index, parts) in
+                                    terrain.tree_prototypes.iter().enumerate()
+                                {
+                                    if parts.is_empty() {
+                                        continue;
+                                    }
+                                    let visible: Vec<usize> = terrain
+                                        .trees
+                                        .iter()
+                                        .enumerate()
+                                        .filter(|(_, tree)| tree.prototype == proto_index)
+                                        .filter(|(index, _)| {
+                                            let (center, radius) = terrain.tree_bounds[*index];
+                                            let within = terrain.tree_distance <= 0.0
+                                                || math::length([
+                                                    center[0] - view.eye[0],
+                                                    center[1] - view.eye[1],
+                                                    center[2] - view.eye[2],
+                                                ]) <= terrain.tree_distance + radius;
+                                            within
+                                                && frustum.intersects_sphere(BoundingSphere {
+                                                    center,
+                                                    radius,
+                                                })
+                                        })
+                                        .map(|(index, _)| index)
+                                        .collect();
+                                    if visible.is_empty() {
+                                        continue;
+                                    }
+                                    stats.tree_instances += visible.len() as u32;
+                                    for (part_index, part) in parts.iter().enumerate() {
+                                        let first = scratch.len() as u32;
+                                        for &index in &visible {
+                                            let model = terrain
+                                                .transform
+                                                .mul(&terrain.tree_local[index])
+                                                .mul(&part.transform);
+                                            scratch.push(instance_record(
+                                                model.0,
+                                                [1.0, 1.0, 0.0, 0.0],
+                                                terrain.sh,
+                                                1.0,
+                                            ));
+                                        }
+                                        stats.drawn_instances += visible.len() as u32;
+                                        plan.trees.push((
+                                            proto_index,
+                                            part_index,
+                                            first,
+                                            visible.len() as u32,
+                                        ));
+                                    }
+                                }
+                            }
+                            plan
+                        })
+                        .collect()
+                };
+            }
             self.upload_instances(&scratch);
         }
 
@@ -3220,6 +3805,10 @@ impl Renderer {
             let ribbon_opaque = self.ribbon_pipeline(format, false);
             #[cfg(feature = "world")]
             let ribbon_blend = self.ribbon_pipeline(format, true);
+            #[cfg(feature = "world")]
+            let terrain_first = self.terrain_pipeline(format, shader_mode, false);
+            #[cfg(feature = "world")]
+            let terrain_additive = self.terrain_pipeline(format, shader_mode, true);
             for blend in [false, true] {
                 // 1) Static instanced batches
                 let static_pipe = if blend {
@@ -3327,7 +3916,111 @@ impl Renderer {
                     }
                 }
 
-                // 3) World components (line/trail ribbons, sprite quads):
+                // 3) Terrains: the heightmap surface in splat passes (first
+                // opaque, later ones additive over the same depth), then
+                // tree instances through the static instancing path. The
+                // surface binds its own group layout (globals, splat,
+                // shadows, lightmap, probe), so the mesh shadow group is
+                // restored afterwards for the tree draws.
+                #[cfg(feature = "world")]
+                if !is_ui {
+                    if !blend {
+                        let mut surface_bound = false;
+                        for (terrain, plan) in scene.terrains.iter().zip(&terrain_plans) {
+                            if plan.chunks.is_empty() || terrain.passes.is_empty() {
+                                continue;
+                            }
+                            if !surface_bound {
+                                pass.set_vertex_buffer(2, instance_buf.slice(..));
+                                surface_bound = true;
+                            }
+                            pass.set_bind_group(2, &scene.shadow_group, &[]);
+                            pass.set_bind_group(
+                                3,
+                                self.lightmap_group(scene, terrain.lightmap, is_ui, tier),
+                                &[],
+                            );
+                            pass.set_bind_group(
+                                4,
+                                self.probe_group(scene, terrain.reflection_probe, is_ui, tier),
+                                &[],
+                            );
+                            for (pass_index, group) in terrain.passes.iter().enumerate() {
+                                pass.set_pipeline(if pass_index == 0 {
+                                    &terrain_first
+                                } else {
+                                    &terrain_additive
+                                });
+                                pass.set_bind_group(1, group, &[]);
+                                for &(chunk_index, lod, first_inst) in &plan.chunks {
+                                    let chunk = &terrain.chunks[chunk_index];
+                                    pass.set_vertex_buffer(0, chunk.vertex.slice(..));
+                                    pass.set_vertex_buffer(1, chunk.uv2.slice(..));
+                                    pass.set_index_buffer(
+                                        chunk.index.slice(..),
+                                        wgpu::IndexFormat::Uint32,
+                                    );
+                                    let range = chunk.lod_ranges
+                                        [lod.min(chunk.lod_ranges.len() - 1)]
+                                    .clone();
+                                    pass.draw_indexed(range.clone(), 0, first_inst..first_inst + 1);
+                                    stats.draw_calls += 1;
+                                    stats.terrain_draws += 1;
+                                    stats.triangles += (range.end - range.start) / 3;
+                                }
+                            }
+                        }
+                        if surface_bound {
+                            // Back to the mesh layout's shadow group.
+                            pass.set_bind_group(3, &scene.shadow_group, &[]);
+                        }
+                    }
+                    // Trees, opaque submeshes with the opaque phase and
+                    // transparent ones (foliage cards) with the blend phase.
+                    let mut trees_bound = false;
+                    for (terrain, plan) in scene.terrains.iter().zip(&terrain_plans) {
+                        for &(proto_index, part_index, first_inst, count) in &plan.trees {
+                            let part = &terrain.tree_prototypes[proto_index][part_index];
+                            if !part.submeshes.iter().any(|s| s.transparent == blend) {
+                                continue;
+                            }
+                            if !trees_bound {
+                                pass.set_pipeline(static_pipe);
+                                pass.set_vertex_buffer(2, instance_buf.slice(..));
+                                pass.set_bind_group(2, &self.dummy_bones, &[]);
+                                trees_bound = true;
+                            }
+                            pass.set_vertex_buffer(0, part.vertex.slice(..));
+                            pass.set_vertex_buffer(1, part.uv2.slice(..));
+                            pass.set_index_buffer(part.index.slice(..), wgpu::IndexFormat::Uint32);
+                            pass.set_bind_group(
+                                4,
+                                self.lightmap_group(scene, None, is_ui, tier),
+                                &[],
+                            );
+                            pass.set_bind_group(
+                                5,
+                                self.probe_group(scene, terrain.reflection_probe, is_ui, tier),
+                                &[],
+                            );
+                            for sub in &part.submeshes {
+                                if sub.transparent != blend {
+                                    continue;
+                                }
+                                pass.set_bind_group(1, &scene.materials[sub.material].group, &[]);
+                                pass.draw_indexed(
+                                    sub.index_start..sub.index_start + sub.index_count,
+                                    0,
+                                    first_inst..first_inst + count,
+                                );
+                                stats.draw_calls += 1;
+                                stats.triangles += (sub.index_count / 3).saturating_mul(count);
+                            }
+                        }
+                    }
+                }
+
+                // 4) World components (line/trail ribbons, sprite quads):
                 // unlit vertex-coloured geometry, opaque ones with the opaque
                 // phase and transparent ones (the usual case) with the blend
                 // phase, in sorting order.
@@ -3399,6 +4092,11 @@ impl Renderer {
                     .iter()
                     .filter_map(|sub| scene.material_families.get(sub.material).copied())
             }));
+        #[cfg(feature = "world")]
+        let has_geometry = !scene.static_batches.is_empty()
+            || !skinned_plans.is_empty()
+            || !scene.terrains.is_empty();
+        #[cfg(not(feature = "world"))]
         let has_geometry = !scene.static_batches.is_empty() || !skinned_plans.is_empty();
         pass_mode_for(tier, self.shader_override.get(), families, has_geometry)
     }
@@ -4371,6 +5069,95 @@ impl Renderer {
         self.ribbon_pipelines.borrow()[&key].clone()
     }
 
+    /// The terrain surface pipeline for a format, shader mode and splat
+    /// pass kind, compiled on first use. The first pass is opaque with
+    /// depth writes; later passes add their splat contribution over the
+    /// same depth (`LessEqual`, no depth write, additive blending), so the
+    /// passes sum to the full blend. Both cull back faces: the heightfield
+    /// winding faces up.
+    #[cfg(feature = "world")]
+    fn terrain_pipeline(
+        &self,
+        format: wgpu::TextureFormat,
+        mode: ShaderMode,
+        additive: bool,
+    ) -> wgpu::RenderPipeline {
+        if let Some(pipeline) = self
+            .terrain_pipelines
+            .borrow()
+            .get(&(format, mode, additive))
+        {
+            return pipeline.clone();
+        }
+        let module = match mode {
+            ShaderMode::Pbr => &self.terrain_pbr_module,
+            ShaderMode::Lite => &self.terrain_lite_module,
+        };
+        let buffers: Vec<Option<wgpu::VertexBufferLayout>> =
+            self.static_buffers.iter().cloned().map(Some).collect();
+        let pipeline = self
+            .device
+            .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("terrain"),
+                layout: Some(&self.terrain_pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module,
+                    entry_point: Some(shaders::TERRAIN_VERTEX),
+                    buffers: &buffers,
+                    compilation_options: Default::default(),
+                },
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    front_face: wgpu::FrontFace::Ccw,
+                    cull_mode: Some(wgpu::Face::Back),
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: Some(!additive),
+                    depth_compare: Some(if additive {
+                        wgpu::CompareFunction::LessEqual
+                    } else {
+                        wgpu::CompareFunction::Less
+                    }),
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState::default(),
+                }),
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module,
+                    entry_point: Some(shaders::TERRAIN_FRAGMENT),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend: Some(if additive {
+                            wgpu::BlendState {
+                                color: wgpu::BlendComponent {
+                                    src_factor: wgpu::BlendFactor::One,
+                                    dst_factor: wgpu::BlendFactor::One,
+                                    operation: wgpu::BlendOperation::Add,
+                                },
+                                alpha: wgpu::BlendComponent {
+                                    src_factor: wgpu::BlendFactor::Zero,
+                                    dst_factor: wgpu::BlendFactor::One,
+                                    operation: wgpu::BlendOperation::Add,
+                                },
+                            }
+                        } else {
+                            wgpu::BlendState::REPLACE
+                        }),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: Default::default(),
+                }),
+                multiview_mask: None,
+                cache: None,
+            });
+        self.terrain_pipelines
+            .borrow_mut()
+            .insert((format, mode, additive), pipeline.clone());
+        pipeline
+    }
+
     fn ui_texture_group(&self, view: &wgpu::TextureView) -> wgpu::BindGroup {
         self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("ui 2d texture"),
@@ -4478,6 +5265,8 @@ impl Renderer {
     /// layer, using GPU instancing for static batches. The instance records are uploaded
     /// once and shared by all cascades; only the light view-projection changes per pass.
     fn draw_shadows(&self, scene: &GpuScene, cascades: &CascadeSet, view: &View) {
+        #[cfg(feature = "world")]
+        let mut terrain_shadow_plans: Vec<TerrainPlan> = Vec::new();
         let mut batch_ranges: Vec<(u32, u32)> = Vec::with_capacity(scene.static_batches.len());
         let mut skinned_starts: Vec<u32> = Vec::with_capacity(scene.skinned_meshes.len());
         {
@@ -4521,6 +5310,69 @@ impl Renderer {
                 let first = scratch.len() as u32;
                 scratch.push(instance_record(mesh.model, mesh.lightmap_st, NO_SH, 1.0));
                 skinned_starts.push(first);
+            }
+
+            // Terrain chunks and tree instances cast through the static
+            // shadow pipeline (same vertex and instance layout).
+            #[cfg(feature = "world")]
+            for terrain in &scene.terrains {
+                let mut plan = TerrainPlan::default();
+                if terrain.draw_heightmap && terrain.casts_shadow {
+                    for chunk_index in 0..terrain.chunks.len() {
+                        let first = scratch.len() as u32;
+                        scratch.push(instance_record(
+                            terrain.transform.0,
+                            terrain.lightmap_st,
+                            NO_SH,
+                            1.0,
+                        ));
+                        plan.chunks.push((chunk_index, 0, first));
+                    }
+                }
+                if terrain.draw_trees && !terrain.trees.is_empty() {
+                    for (proto_index, parts) in terrain.tree_prototypes.iter().enumerate() {
+                        if parts.is_empty() {
+                            continue;
+                        }
+                        let visible: Vec<usize> = terrain
+                            .trees
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, tree)| tree.prototype == proto_index)
+                            .filter(|(index, _)| {
+                                let (center, radius) = terrain.tree_bounds[*index];
+                                terrain.tree_distance <= 0.0
+                                    || math::length([
+                                        center[0] - view.eye[0],
+                                        center[1] - view.eye[1],
+                                        center[2] - view.eye[2],
+                                    ]) <= terrain.tree_distance + radius
+                            })
+                            .map(|(index, _)| index)
+                            .collect();
+                        if visible.is_empty() {
+                            continue;
+                        }
+                        for (part_index, part) in parts.iter().enumerate() {
+                            let first = scratch.len() as u32;
+                            for &index in &visible {
+                                let model = terrain
+                                    .transform
+                                    .mul(&terrain.tree_local[index])
+                                    .mul(&part.transform);
+                                scratch.push(instance_record(
+                                    model.0,
+                                    [1.0, 1.0, 0.0, 0.0],
+                                    NO_SH,
+                                    1.0,
+                                ));
+                            }
+                            plan.trees
+                                .push((proto_index, part_index, first, visible.len() as u32));
+                        }
+                    }
+                }
+                terrain_shadow_plans.push(plan);
             }
             self.upload_instances(&scratch);
         }
@@ -4627,6 +5479,58 @@ impl Renderer {
                             0,
                             first..first + 1,
                         );
+                    }
+                }
+
+                // Terrain surface chunks (full density) and tree instances.
+                #[cfg(feature = "world")]
+                {
+                    let mut terrain_bound = false;
+                    for (terrain, plan) in scene.terrains.iter().zip(&terrain_shadow_plans) {
+                        for &(chunk_index, _, first) in &plan.chunks {
+                            if !terrain_bound {
+                                pass.set_pipeline(&self.shadow_static);
+                                pass.set_vertex_buffer(2, instance_buf.slice(..));
+                                pass.set_bind_group(2, &self.dummy_bones, &[]);
+                                terrain_bound = true;
+                            }
+                            let chunk = &terrain.chunks[chunk_index];
+                            pass.set_vertex_buffer(0, chunk.vertex.slice(..));
+                            pass.set_vertex_buffer(1, chunk.uv2.slice(..));
+                            pass.set_index_buffer(chunk.index.slice(..), wgpu::IndexFormat::Uint32);
+                            pass.set_bind_group(
+                                1,
+                                &scene.materials[scene.materials.len() - 1].group,
+                                &[],
+                            );
+                            pass.draw_indexed(chunk.lod_ranges[0].clone(), 0, first..first + 1);
+                        }
+                        for &(proto_index, part_index, first, count) in &plan.trees {
+                            let part = &terrain.tree_prototypes[proto_index][part_index];
+                            if !part.submeshes.iter().any(|s| !s.transparent) {
+                                continue;
+                            }
+                            if !terrain_bound {
+                                pass.set_pipeline(&self.shadow_static);
+                                pass.set_vertex_buffer(2, instance_buf.slice(..));
+                                pass.set_bind_group(2, &self.dummy_bones, &[]);
+                                terrain_bound = true;
+                            }
+                            pass.set_vertex_buffer(0, part.vertex.slice(..));
+                            pass.set_vertex_buffer(1, part.uv2.slice(..));
+                            pass.set_index_buffer(part.index.slice(..), wgpu::IndexFormat::Uint32);
+                            for sub in &part.submeshes {
+                                if sub.transparent {
+                                    continue;
+                                }
+                                pass.set_bind_group(1, &scene.materials[sub.material].group, &[]);
+                                pass.draw_indexed(
+                                    sub.index_start..sub.index_start + sub.index_count,
+                                    0,
+                                    first..first + count,
+                                );
+                            }
+                        }
                     }
                 }
             }
@@ -5620,6 +6524,9 @@ pub struct GpuScene {
     /// Authored LODGroups captured at upload (`world` feature).
     #[cfg(feature = "world")]
     lod_groups: Vec<unity_render_core::world::LodGroup>,
+    /// Uploaded terrains (heightmap chunks, splat passes, trees).
+    #[cfg(feature = "world")]
+    terrains: Vec<GpuTerrain>,
     /// LineRenderers captured at upload.
     #[cfg(feature = "world")]
     lines: Vec<unity_render_core::world::Line>,
@@ -5700,6 +6607,43 @@ impl GpuScene {
     #[cfg(feature = "world")]
     pub fn sprite_count(&self) -> usize {
         self.sprites.len()
+    }
+
+    /// Number of uploaded terrains.
+    pub fn terrain_count(&self) -> usize {
+        #[cfg(feature = "world")]
+        {
+            self.terrains.len()
+        }
+        #[cfg(not(feature = "world"))]
+        {
+            0
+        }
+    }
+
+    /// Number of uploaded tree instances across all terrains.
+    pub fn tree_instance_count(&self) -> usize {
+        #[cfg(feature = "world")]
+        {
+            self.terrains.iter().map(|t| t.trees.len()).sum()
+        }
+        #[cfg(not(feature = "world"))]
+        {
+            0
+        }
+    }
+
+    /// Number of parsed detail (grass) prototypes across all terrains;
+    /// detail evaluation is not reproduced yet.
+    pub fn detail_prototype_count(&self) -> usize {
+        #[cfg(feature = "world")]
+        {
+            self.terrains.iter().map(|t| t.detail_prototype_count).sum()
+        }
+        #[cfg(not(feature = "world"))]
+        {
+            0
+        }
     }
 
     /// Supply the position history of trail `index` for subsequent frames:
@@ -7610,5 +8554,148 @@ mod tests {
         assert!(custom_ui.hit_test(110.0, 60.0));
         ugui_state.clear_hover();
         assert_eq!(ugui_state.hovered_node(), None);
+    }
+
+    /// Terrain surface + trees: a five-layer splat (two passes, the second
+    /// additive) tints the left half red-dominant and the right half
+    /// green-dominant, and tree instances draw through instancing. Runs at
+    /// Low (lite) and High (PBR) so both terrain shaders cover pixels.
+    #[cfg(feature = "world")]
+    #[test]
+    fn terrain_splat_passes_and_trees_draw_pixels() {
+        use unity_render_core::model::{SubMesh, Texture};
+        use unity_render_core::world::{
+            Terrain, TerrainHeightmap, TerrainLayer, TerrainTreeInstance, TerrainTreePart,
+            TerrainTreePrototype,
+        };
+        let Ok(renderer) = Renderer::new() else {
+            return; // skip if no GPU adapter on CI
+        };
+        let solid = |rgba: [u8; 4], srgb: bool| Texture {
+            width: 4,
+            height: 4,
+            data: rgba.repeat(16),
+            name: String::new(),
+            srgb,
+        };
+        // Alpha maps: pass 1 splits left/right at half weight, pass 2 adds
+        // half weight of the fifth layer everywhere.
+        let mut alpha1 = Vec::new();
+        for _y in 0..16 {
+            for x in 0..16 {
+                if x < 8 {
+                    alpha1.extend_from_slice(&[128, 0, 0, 0]);
+                } else {
+                    alpha1.extend_from_slice(&[0, 128, 0, 0]);
+                }
+            }
+        }
+        let mut scene = RenderScene {
+            name: "terrain".into(),
+            materials: vec![Material {
+                color: [0.1, 0.6, 0.1, 1.0],
+                ..Default::default()
+            }],
+            textures: vec![
+                solid([255, 0, 0, 255], true),     // 0 red layer
+                solid([0, 255, 0, 255], true),     // 1 green layer
+                solid([0, 0, 255, 255], true),     // 2 blue (unused weight)
+                solid([255, 255, 255, 255], true), // 3 white (unused)
+                solid([255, 255, 0, 255], true),   // 4 yellow fifth layer
+                Texture {
+                    width: 16,
+                    height: 16,
+                    data: alpha1,
+                    name: String::new(),
+                    srgb: false,
+                }, // 5 alpha pass 1
+                solid([128, 0, 0, 0], false),      // 6 alpha pass 2
+            ],
+            ..Default::default()
+        };
+        let layer = |diffuse: usize| TerrainLayer {
+            diffuse: Some(diffuse),
+            tile_size: [32.0, 32.0],
+            ..Default::default()
+        };
+        // A cube as the tree prototype part.
+        let cube = primitives::make_mesh(Primitive::Cube, 0, Mat4::identity());
+        let tree_part = TerrainTreePart {
+            vertex_data: cube.vertex_data.clone(),
+            vertex_count: cube.vertex_count,
+            indices: cube.indices.clone(),
+            submeshes: vec![SubMesh {
+                index_start: 0,
+                index_count: cube.indices.len() as u32,
+                material: 0,
+            }],
+            transform: Mat4::from_trs([0.0, 2.0, 0.0], [0.0, 0.0, 0.0, 1.0], [1.0, 4.0, 1.0]),
+            uv2: cube.uv2.clone(),
+        };
+        let resolution = 33u32;
+        let mut heights = vec![0.2f32; (resolution * resolution) as usize];
+        heights[(16 * resolution + 16) as usize] = 0.6;
+        scene.world.terrains.push(Terrain {
+            heightmap: TerrainHeightmap {
+                resolution,
+                scale: [1.0, 2.0, 1.0],
+                heights,
+            },
+            layers: vec![layer(0), layer(1), layer(2), layer(3), layer(4)],
+            alpha_maps: vec![5, 6],
+            alphamap_resolution: 16,
+            tree_prototypes: vec![TerrainTreePrototype {
+                parts: vec![tree_part],
+                bend_factor: 0.0,
+            }],
+            trees: (0..6)
+                .map(|i| TerrainTreeInstance {
+                    position: [0.15 + 0.14 * i as f32, 0.0, 0.5],
+                    rotation: 0.3 * i as f32,
+                    width_scale: 1.0,
+                    height_scale: 1.0,
+                    color: [1.0; 4],
+                    prototype: 0,
+                })
+                .collect(),
+            ..Default::default()
+        });
+        let gpu = renderer.upload(&scene).unwrap();
+        assert_eq!(gpu.terrain_count(), 1);
+        assert_eq!(gpu.tree_instance_count(), 6);
+
+        let camera = Camera {
+            target: [16.0, 0.0, 16.0],
+            yaw: 0.0,
+            pitch: 0.9,
+            distance: 42.0,
+            fov: std::f32::consts::FRAC_PI_4,
+            near: 0.1,
+            far: 500.0,
+            ..Default::default()
+        };
+        let px = |pixels: &[u8], x: usize, y: usize| -> [u8; 3] {
+            let i = (y * 128 + x) * 4;
+            [pixels[i], pixels[i + 1], pixels[i + 2]]
+        };
+        for tier in [QualityTier::Low, QualityTier::High] {
+            renderer.set_quality(tier);
+            let pixels = renderer.render(&gpu, &camera, 0.0, 128, 128).unwrap();
+            let stats = renderer.last_stats();
+            assert!(stats.terrain_draws >= 2, "{tier}: two splat passes draw");
+            assert_eq!(stats.tree_instances, 6, "{tier}: trees draw");
+            // Left of centre is red+yellow (r > g), right is green+yellow
+            // (g > r); both are well above the clear colour.
+            let left = px(&pixels, 32, 84);
+            let right = px(&pixels, 96, 84);
+            assert!(
+                left[0] > 60 && left[0] > left[1],
+                "{tier}: left splat should be red-dominant, got {left:?}"
+            );
+            assert!(
+                right[1] > 60 && right[1] > right[0],
+                "{tier}: right splat should be green-dominant, got {right:?}"
+            );
+        }
     }
 }
