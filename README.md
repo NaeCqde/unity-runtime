@@ -30,6 +30,12 @@ Three crates, so the GPU-free parts stay testable without a GPU:
   also runs with the integrated graphics disabled or on a headless machine.
 - **`unity-render-cli`** — the `unity-render` binary: load an input, open a window, or write one
   frame to a PNG with `--png`.
+- **`unity-render-game`** — the `orb-runner` binary: a third-person arena game on top of the
+  renderer. A procedural arena of static decor plus uniquely-identified dynamic meshes (orbs,
+  chasers, player) that the match moves every frame through `GpuScene::set_static_instance_model`
+  and `set_skinned_model`; WASD/drag/wheel/jump input, a seven-segment HUD drawn through the custom
+  UI layer, and an offscreen `--render-png` mode. Pass `--avatar path.vrca` to replace the capsule
+  body with an animated avatar at skinned ordinal 0.
 
 ## Using it
 
@@ -39,6 +45,12 @@ cargo run --release -- path/to/avatar.vrca
 
 # Draw one frame to a PNG, headless, no GPU needed.
 cargo run --release -- --png out.png --size 1920x1080 path/to/avatar.vrca
+
+# Play the arena game; same seed builds the same arena.
+cargo run --release -p unity-render-game -- --seed 7
+
+# One posed frame of the game to a PNG, headless.
+cargo run --release -p unity-render-game -- --render-png out.png --time 2.0
 ```
 
 ## Relationship to the other repos

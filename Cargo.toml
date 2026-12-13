@@ -4,6 +4,7 @@ members = [
     "crates/unity-render-core",
     "crates/unity-render-gpu",
     "crates/unity-render-cli",
+    "crates/unity-render-game",
 ]
 
 [workspace.package]

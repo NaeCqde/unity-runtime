@@ -1295,6 +1295,7 @@ impl Renderer {
                     animations: mesh.animations.clone(),
                     model: mesh.transform.0,
                     world_bounds,
+                    local_bounds,
                     time: Cell::new(-1.0),
                 });
             }
@@ -1452,6 +1453,7 @@ impl Renderer {
             submesh_lods,
             max_lods,
             local_bounds,
+            geometry_id: mesh.content_geometry_id(),
         }
     }
 
@@ -3545,6 +3547,39 @@ impl GpuScene {
             .map(|a| a.length)
             .fold(0.0f32, f32::max)
     }
+
+    /// Move one static instance this frame by setting its model matrix and recomputing its world bounds.
+    ///
+    /// `geometry_id` is the [`RenderMesh::content_geometry_id`] the instance was uploaded under; a game gives each dynamic object its own id so it forms a single-instance batch this can find.
+    /// `instance` is the index within that batch (0 for a dedicated object). Out-of-range handles are ignored so a stale index cannot panic the frame loop.
+    pub fn set_static_instance_model(&mut self, geometry_id: u64, instance: usize, model: Mat4) {
+        let Some(geo_idx) = self
+            .geometries
+            .iter()
+            .position(|g| g.geometry_id == geometry_id)
+        else {
+            return;
+        };
+        for batch in &mut self.static_batches {
+            if batch.geo_idx != geo_idx {
+                continue;
+            }
+            if let Some(inst) = batch.instances.get_mut(instance) {
+                inst.model = model.0;
+                inst.world_bounds = self.geometries[geo_idx].local_bounds.transformed(&model);
+            }
+            break;
+        }
+    }
+
+    /// Move one skinned mesh root this frame by its ordinal among uploaded skinned meshes, recomputing its world bounds.
+    /// The ordinal is the position in upload order; a game with a single animated avatar uses 0. Out-of-range ordinals are ignored.
+    pub fn set_skinned_model(&mut self, ordinal: usize, model: Mat4) {
+        if let Some(mesh) = self.skinned_meshes.get_mut(ordinal) {
+            mesh.model = model.0;
+            mesh.world_bounds = mesh.local_bounds.transformed(&model).expanded(2.0);
+        }
+    }
 }
 
 struct GpuGeometry {
@@ -3554,6 +3589,8 @@ struct GpuGeometry {
     submesh_lods: Vec<Vec<Range<u32>>>,
     max_lods: usize,
     local_bounds: BoundingSphere,
+    /// The [`RenderMesh::content_geometry_id`] this geometry was uploaded under, so an application can address instances of it later.
+    geometry_id: u64,
 }
 
 struct StaticInstance {
@@ -3593,6 +3630,8 @@ struct GpuSkinnedMesh {
     animations: Vec<unity_render_core::Animation>,
     model: [f32; 16],
     world_bounds: BoundingSphere,
+    /// Untransformed bounding sphere, kept so a moved root can recompute its world bounds.
+    local_bounds: BoundingSphere,
     time: Cell<f32>,
 }
 

@@ -2346,6 +2346,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "unity-render-game"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "env_logger",
+ "pollster",
+ "unity-render-core",
+ "unity-render-gpu",
+ "winit",
+]
+
+[[package]]
 name = "unity-render-gpu"
 version = "0.1.0"
 dependencies = [
