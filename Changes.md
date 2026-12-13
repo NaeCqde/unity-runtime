@@ -2,6 +2,8 @@
 
 ## 次の版
 
+- Shader のコンパイル済みプログラム抽出を足した: `unity-asset-codec` に `spirv`(生 SPIR-V モジュールの特定と正確な切り出し)、`unity-asset-model` の `Shader::extracted_programs_from_bytes` / `spirv_programs_from_bytes`(プラットフォーム行・セグメント単位で SPIR-V / DXBC / ソーステキスト / 未分類に分類。SMOL-V 符号化された Vulkan プログラムは未分類として残る)と、サブシェーダ/パス/キーワードバリアントの型付き読み取り(`SubShader::passes`、`PassInfo`、`SubProgramInfo`。未モデル化フィールドは raw に保持)+マテリアルの有効キーワードに対応するバリアント選択(`select_variant`)
+
 - `unity-asset-model` に `LODGroup`(205)/`LineRenderer`(120)/`TrailRenderer`(96)/`SpriteRenderer`(212) の型付きクラスと、共有の `AnimationCurve`/`Gradient`(`classes::curves`、評価付き)と line/trail 共通の `m_Parameters`(`classes::ribbon`)を足した。欠けた任意フィールドは既定値で読み、未モデル化フィールドは residual に残る
 
 - VRChat 専用だった `crates/unity-asset-vrc` を `vrchat-toolkit` の `crates/vrchat-toolkit-vrc` に移した(`unity-asset` に VRChat 専用コードを入れない方針)。ワークスペースの `members` から外し、README のクレート一覧からも消した。中身は変えていない

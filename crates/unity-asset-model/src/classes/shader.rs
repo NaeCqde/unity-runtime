@@ -1,7 +1,13 @@
-//! `Shader` (class 48): parsed form name, properties, sub-shaders and pass names.
+//! `Shader` (class 48): parsed form, sub-shader/pass/program-variant structure and the
+//! compiled program blob.
 //!
-//! The compiled program blob stays opaque in [`Shader::rest`]; only the editor-facing
-//! `m_ParsedForm` is typed.
+//! The editor-facing `m_ParsedForm` is typed ([`ParsedForm`], [`SubShader::passes`]);
+//! fields this module does not model stay in the raw values / [`Shader::rest`] residual,
+//! so a round trip never loses them. The compiled programs are extracted from a raw
+//! object body by [`Shader::extracted_programs_from_bytes`] (per platform row and blob
+//! segment, classified by bytecode kind) and [`Shader::programs_from_bytes`] (the DXBC
+//! programs decoded). Which keyword variant of a pass a material uses is decided by
+//! [`select_variant`].
 
 use super::ids;
 use crate::fields::{
@@ -11,6 +17,7 @@ use crate::fields::{
 use crate::object::Class;
 use anyhow::{anyhow, Result};
 use unity_asset_codec::dxbc::{find_containers, Program};
+use unity_asset_codec::spirv;
 use unity_asset_io::compression::{self, Compression};
 use unity_asset_io::Val;
 
@@ -90,6 +97,244 @@ impl SubShader {
             })
             .collect()
     }
+}
+
+/// A shader stage a `SerializedProgram` holds variants for (`progVertex`, ...).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ShaderStage {
+    Vertex,
+    Fragment,
+    Geometry,
+    Hull,
+    Domain,
+    RayTracing,
+}
+
+impl ShaderStage {
+    /// Every stage, in the order Unity serializes them in a pass.
+    pub const ALL: [ShaderStage; 6] = [
+        ShaderStage::Vertex,
+        ShaderStage::Fragment,
+        ShaderStage::Geometry,
+        ShaderStage::Hull,
+        ShaderStage::Domain,
+        ShaderStage::RayTracing,
+    ];
+
+    /// The `SerializedPass` field holding this stage's program.
+    pub fn field_name(self) -> &'static str {
+        match self {
+            ShaderStage::Vertex => "progVertex",
+            ShaderStage::Fragment => "progFragment",
+            ShaderStage::Geometry => "progGeometry",
+            ShaderStage::Hull => "progHull",
+            ShaderStage::Domain => "progDomain",
+            ShaderStage::RayTracing => "progRayTracing",
+        }
+    }
+
+    /// Short stage name for logs and debug display.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ShaderStage::Vertex => "vertex",
+            ShaderStage::Fragment => "fragment",
+            ShaderStage::Geometry => "geometry",
+            ShaderStage::Hull => "hull",
+            ShaderStage::Domain => "domain",
+            ShaderStage::RayTracing => "ray-tracing",
+        }
+    }
+}
+
+/// One keyword variant of one stage of a pass (`SerializedSubProgram`), read tolerantly:
+/// a field a given Unity version does not write comes back as its default, and the whole
+/// raw value is kept in [`Self::raw`] so nothing (parameter tables, player sub-programs,
+/// source maps) is lost by reading it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SubProgramInfo {
+    /// Which stage this variant belongs to.
+    pub stage: ShaderStage,
+    /// `m_BlobIndex`: the index of this variant's program inside the decompressed blob
+    /// segments of its platform row, or -1 when the variant has no compiled program.
+    pub blob_index: i64,
+    /// Keyword indices into [`ParsedForm::keyword_names`]. Unity 2022+ writes one
+    /// `m_KeywordIndices` list; 2019 split it into `m_GlobalKeywordIndices` and
+    /// `m_LocalKeywordIndices`, which are merged here in that order.
+    pub keyword_indices: Vec<i64>,
+    /// `m_GpuProgramType`, raw: Unity's GPU program type enum value (which API and
+    /// shader model this variant was compiled for). Kept raw because the enum grows
+    /// between Unity versions; the bytecode itself is classified by
+    /// [`Shader::extracted_programs_from_bytes`].
+    pub gpu_program_type: i64,
+    /// `m_ShaderHardwareTier`, raw.
+    pub hardware_tier: i64,
+    /// `m_Channels.m_Channels`: `(source, target)` vertex bind channels.
+    pub channels: Vec<(i64, i64)>,
+    /// `m_Parameters` (constant buffers, texture/sampler/buffer bindings), unmodelled.
+    /// Player builds may move this into the blob instead (`m_PlayerSubPrograms` in
+    /// [`Self::raw`]); either way it is preserved, not interpreted, at this layer.
+    pub parameters: Option<Val>,
+    /// The whole `SerializedSubProgram` value, for anything not modelled above.
+    pub raw: Val,
+}
+
+impl SubProgramInfo {
+    fn from_val(stage: ShaderStage, v: &Val) -> SubProgramInfo {
+        let ints = |name: &str| -> Vec<i64> {
+            v.get(name)
+                .and_then(Val::as_arr)
+                .unwrap_or(&[])
+                .iter()
+                .filter_map(Val::as_i64)
+                .collect()
+        };
+        let mut keyword_indices = ints("m_KeywordIndices");
+        if keyword_indices.is_empty() {
+            keyword_indices = ints("m_GlobalKeywordIndices");
+            keyword_indices.extend(ints("m_LocalKeywordIndices"));
+        }
+        let channels = v
+            .dig(&["m_Channels", "m_Channels"])
+            .and_then(Val::as_arr)
+            .unwrap_or(&[])
+            .iter()
+            .map(|c| {
+                (
+                    c.get("source").and_then(Val::as_i64).unwrap_or(0),
+                    c.get("target").and_then(Val::as_i64).unwrap_or(0),
+                )
+            })
+            .collect();
+        SubProgramInfo {
+            stage,
+            blob_index: v.get("m_BlobIndex").and_then(Val::as_i64).unwrap_or(-1),
+            keyword_indices,
+            gpu_program_type: v.get("m_GpuProgramType").and_then(Val::as_i64).unwrap_or(0),
+            hardware_tier: v
+                .get("m_ShaderHardwareTier")
+                .and_then(Val::as_i64)
+                .unwrap_or(0),
+            channels,
+            parameters: v.get("m_Parameters").cloned(),
+            raw: v.clone(),
+        }
+    }
+
+    /// This variant's keywords, resolved against the shader's keyword name table.
+    /// An index outside the table (a corrupt or newer file) is reported as `#<index>`
+    /// rather than dropped, so variant selection can still tell variants apart.
+    pub fn keywords(&self, keyword_names: &[String]) -> Vec<String> {
+        self.keyword_indices
+            .iter()
+            .map(|&i| {
+                usize::try_from(i)
+                    .ok()
+                    .and_then(|i| keyword_names.get(i))
+                    .cloned()
+                    .unwrap_or_else(|| format!("#{i}"))
+            })
+            .collect()
+    }
+}
+
+/// One pass of a sub-shader (`SerializedPass`), read tolerantly like [`SubProgramInfo`]:
+/// render state and tags stay in [`Self::raw`]; the program variants are typed.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PassInfo {
+    /// `m_State.m_Name` (empty for an unnamed pass).
+    pub name: String,
+    /// `m_Platforms`, raw Unity shader-compiler platform values this pass was compiled
+    /// for (empty in versions that do not write it).
+    pub platforms: Vec<i64>,
+    /// Every stage's keyword variants, vertex first.
+    pub programs: Vec<SubProgramInfo>,
+    /// The whole `SerializedPass` value (render state, tags, name indices, ...).
+    pub raw: Val,
+}
+
+impl PassInfo {
+    fn from_val(v: &Val) -> PassInfo {
+        let mut programs = Vec::new();
+        for stage in ShaderStage::ALL {
+            let variants = v
+                .dig(&[stage.field_name(), "m_SubPrograms"])
+                .and_then(Val::as_arr)
+                .unwrap_or(&[]);
+            programs.extend(
+                variants
+                    .iter()
+                    .map(|sp| SubProgramInfo::from_val(stage, sp)),
+            );
+        }
+        PassInfo {
+            name: v
+                .dig(&["m_State", "m_Name"])
+                .and_then(Val::as_str)
+                .unwrap_or("")
+                .to_owned(),
+            platforms: v
+                .get("m_Platforms")
+                .and_then(Val::as_arr)
+                .unwrap_or(&[])
+                .iter()
+                .filter_map(Val::as_i64)
+                .collect(),
+            programs,
+            raw: v.clone(),
+        }
+    }
+
+    /// The variants of one stage.
+    pub fn stage_programs(&self, stage: ShaderStage) -> impl Iterator<Item = &SubProgramInfo> {
+        self.programs.iter().filter(move |p| p.stage == stage)
+    }
+}
+
+impl SubShader {
+    /// The passes of this sub-shader with their program variants typed
+    /// ([`PassInfo`]); render state stays in each pass's raw value.
+    pub fn passes(&self) -> Vec<PassInfo> {
+        self.0
+            .get("m_Passes")
+            .and_then(Val::as_arr)
+            .unwrap_or(&[])
+            .iter()
+            .map(PassInfo::from_val)
+            .collect()
+    }
+}
+
+/// Pick the keyword variant a material uses, from one stage's variants.
+///
+/// A variant is eligible only when every keyword it was compiled with is enabled
+/// (that is what `shader_feature` / `multi_compile` mean: the variant *is* that keyword
+/// set). Among eligible variants the one matching the most enabled keywords wins — the
+/// most specific variant Unity compiled for this material — and ties go to the variant
+/// listed first, which is Unity's own order. `enabled` is the full enabled set: the
+/// material's valid keywords plus any global keywords the caller turns on (fog, shadows,
+/// instancing, ...), because a variant compiled for a global keyword is only eligible
+/// when the caller says that keyword is on.
+///
+/// Returns `None` when no variant is eligible (for example every variant needs a
+/// keyword that is off), which a renderer treats as "no real program for this stage"
+/// and falls back from.
+pub fn select_variant<'a>(
+    variants: impl IntoIterator<Item = &'a SubProgramInfo>,
+    keyword_names: &[String],
+    enabled: &[String],
+) -> Option<&'a SubProgramInfo> {
+    let mut best: Option<(&SubProgramInfo, usize)> = None;
+    for variant in variants {
+        let keywords = variant.keywords(keyword_names);
+        if !keywords.iter().all(|k| enabled.iter().any(|e| e == k)) {
+            continue;
+        }
+        let matched = keywords.len();
+        if best.is_none_or(|(_, best_matched)| matched > best_matched) {
+            best = Some((variant, matched));
+        }
+    }
+    best.map(|(variant, _)| variant)
 }
 
 impl Model for SubShader {
@@ -344,8 +589,9 @@ impl Tables {
         &body[self.blob_start..self.blob_start + self.blob_len]
     }
 
-    /// Every decompressed segment: `(table row, bytes)` in table order.
-    fn segments(&self, body: &[u8]) -> Result<Vec<(usize, Vec<u8>)>> {
+    /// Every decompressed segment: `(table row, segment index, bytes)` in table order.
+    /// The segment index is what a variant's `m_BlobIndex` refers to within its row.
+    fn segments(&self, body: &[u8]) -> Result<Vec<(usize, usize, Vec<u8>)>> {
         let blob = self.blob(body);
         let mut out = Vec::new();
         let mut total = 0usize;
@@ -397,7 +643,7 @@ impl Tables {
                         }
                     }
                 };
-                out.push((row, raw));
+                out.push((row, stage, raw));
             }
         }
         Ok(out)
@@ -421,7 +667,7 @@ impl Shader {
         let tables = find_tables(body)
             .ok_or_else(|| anyhow!("Shader body has no compressed program tables"))?;
         let mut out = Vec::new();
-        for (row, raw) in tables.segments(body)? {
+        for (row, _segment, raw) in tables.segments(body)? {
             for container in find_containers(&raw) {
                 let Some(shdr) = container.chunk(b"SHDR") else {
                     continue;
@@ -430,6 +676,143 @@ impl Shader {
             }
         }
         Ok(out)
+    }
+}
+
+/// What kind of compiled program a blob segment (or a slice of one) holds, decided by
+/// the bytes themselves rather than by trusting a platform enum value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BytecodeKind {
+    /// A raw SPIR-V module (Vulkan): the real-shader path's input.
+    SpirV {
+        /// `(major, minor)` SPIR-V version.
+        version: (u32, u32),
+        /// The module's id bound.
+        bound: u32,
+    },
+    /// A `DXBC` container (Direct3D 11/12).
+    Dxbc,
+    /// Shader source text (GLSL / Metal), as stored for those APIs.
+    SourceText,
+    /// Anything else: SMOL-V-encoded SPIR-V, console bytecode, parameter blobs, ...
+    /// Kept, not dropped, so a caller can count and report what it could not use.
+    Unknown,
+}
+
+/// One compiled program extracted from a Shader body's blob.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExtractedProgram {
+    /// Row of the program tables: one row per platform the shader was compiled for,
+    /// in the order the tables list them.
+    pub platform_row: usize,
+    /// Segment index within the row: the index a variant's `m_BlobIndex` refers to.
+    pub segment_index: usize,
+    /// Byte offset of this program inside its decompressed segment (a segment can hold
+    /// a Unity-side prefix before the program, and more than one program).
+    pub offset_in_segment: usize,
+    /// What the bytes are.
+    pub kind: BytecodeKind,
+    /// The program bytes, exactly: for SPIR-V the whole module, for DXBC the whole
+    /// container, for source text / unknown the whole segment.
+    pub bytes: Vec<u8>,
+}
+
+impl ExtractedProgram {
+    /// Whether this is a raw SPIR-V module the real-shader path can transpile.
+    pub fn is_spirv(&self) -> bool {
+        matches!(self.kind, BytecodeKind::SpirV { .. })
+    }
+}
+
+/// Whether a segment is shader source text (GLSL / Metal) rather than bytecode.
+fn looks_like_source_text(raw: &[u8]) -> bool {
+    let text = match std::str::from_utf8(raw) {
+        Ok(t) => t.trim_start_matches('\0').trim_start(),
+        Err(_) => return false,
+    };
+    text.starts_with("#version")
+        || text.starts_with("#include")
+        || text.starts_with("#define")
+        || text.starts_with("using namespace metal")
+        || text.starts_with("//")
+}
+
+impl Shader {
+    /// Every compiled program in a Shader body, classified by bytecode kind.
+    ///
+    /// The body layout and table location are the same as
+    /// [`Shader::programs_from_bytes`]. Each decompressed segment is scanned for SPIR-V
+    /// modules and DXBC containers (both can sit behind a Unity-side prefix); a segment
+    /// holding neither is returned whole as [`BytecodeKind::SourceText`] when it is
+    /// shader source and [`BytecodeKind::Unknown`] otherwise — SMOL-V-encoded Vulkan
+    /// programs land in `Unknown` until a SMOL-V decoder exists, which is exactly the
+    /// signal a renderer needs to fall back to its reproduction path for that material.
+    pub fn extracted_programs_from_bytes(body: &[u8]) -> Result<Vec<ExtractedProgram>> {
+        let tables = find_tables(body)
+            .ok_or_else(|| anyhow!("Shader body has no compressed program tables"))?;
+        let mut out = Vec::new();
+        for (row, segment, raw) in tables.segments(body)? {
+            let mut found = false;
+            for module in spirv::find_modules(&raw) {
+                found = true;
+                out.push(ExtractedProgram {
+                    platform_row: row,
+                    segment_index: segment,
+                    offset_in_segment: module.offset,
+                    kind: BytecodeKind::SpirV {
+                        version: module.header.version_major_minor(),
+                        bound: module.header.bound,
+                    },
+                    bytes: module.bytes.to_vec(),
+                });
+            }
+            // DXBC containers have no offset in the existing scan API, so locate each
+            // container's bytes by its declared total size from the magic positions.
+            let mut at = 0usize;
+            while at + 4 <= raw.len() {
+                let Some(i) = raw[at..].windows(4).position(|w| w == b"DXBC") else {
+                    break;
+                };
+                let start = at + i;
+                match unity_asset_codec::dxbc::parse_container(&raw, start) {
+                    Ok(container) => {
+                        found = true;
+                        let len = (container.total_size as usize).min(raw.len() - start);
+                        out.push(ExtractedProgram {
+                            platform_row: row,
+                            segment_index: segment,
+                            offset_in_segment: start,
+                            kind: BytecodeKind::Dxbc,
+                            bytes: raw[start..start + len].to_vec(),
+                        });
+                        at = start + len.max(4);
+                    }
+                    Err(_) => at = start + 4,
+                }
+            }
+            if !found {
+                out.push(ExtractedProgram {
+                    platform_row: row,
+                    segment_index: segment,
+                    offset_in_segment: 0,
+                    kind: if looks_like_source_text(&raw) {
+                        BytecodeKind::SourceText
+                    } else {
+                        BytecodeKind::Unknown
+                    },
+                    bytes: raw,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Only the raw SPIR-V programs of a Shader body: the real-shader path's candidates.
+    pub fn spirv_programs_from_bytes(body: &[u8]) -> Result<Vec<ExtractedProgram>> {
+        Ok(Self::extracted_programs_from_bytes(body)?
+            .into_iter()
+            .filter(ExtractedProgram::is_spirv)
+            .collect())
     }
 }
 
@@ -509,8 +892,9 @@ mod tests {
         let segments = tables.segments(&body).expect("segments");
         assert_eq!(segments.len(), 1);
         assert_eq!(segments[0].0, 0);
-        assert!(segments[0].1.starts_with(b"DXBC"));
-        assert_eq!(segments[0].1, blob);
+        assert_eq!(segments[0].1, 0);
+        assert!(segments[0].2.starts_with(b"DXBC"));
+        assert_eq!(segments[0].2, blob);
 
         let programs = Shader::programs_from_bytes(&body).expect("programs");
         assert_eq!(programs.len(), 1);
@@ -585,5 +969,193 @@ mod tests {
         // The fields the model does not type stay in `rest`, in file order.
         let kept: Vec<&str> = s.rest.extra().iter().map(|(n, _)| n.as_str()).collect();
         assert_eq!(kept, vec!["m_ShaderIsBaked", "m_DefaultMaterialIndex"]);
+    }
+    /// A minimal SPIR-V module (capability, memory model, entry point), as words.
+    fn spirv_module() -> Vec<u8> {
+        let words: [u32; 13] = [
+            spirv::MAGIC,
+            0x0001_0300, // version 1.3
+            0,
+            8,
+            0,
+            (2 << 16) | 17, // OpCapability
+            1,              // Shader
+            (3 << 16) | 14, // OpMemoryModel
+            0,
+            1,
+            (4 << 16) | 15, // OpEntryPoint
+            5,              // Fragment
+            4,
+            // (the entry-point name word is omitted; extraction does not read it)
+        ];
+        // The entry point above declares 4 words but lists 3 operands after the
+        // opcode word would need a name; fix the length to the words present.
+        let mut words = words;
+        words[10] = (3 << 16) | 15;
+        words.iter().flat_map(|w| w.to_le_bytes()).collect()
+    }
+
+    #[test]
+    fn extracts_spirv_and_classifies_the_other_segments() {
+        // Two platform rows: row 0 a SPIR-V segment behind a prefix, row 1 GLSL text
+        // and an unclassified (e.g. SMOL-V) segment.
+        let module = spirv_module();
+        let mut spirv_segment = vec![0u8; 8];
+        spirv_segment.extend_from_slice(&module);
+        let glsl = b"#version 300 es\nvoid main() {}\n".to_vec();
+        let unknown = vec![0x5a; 24];
+        let segments: [&[u8]; 3] = [&spirv_segment, &glsl, &unknown];
+        let packed: Vec<Vec<u8>> = segments
+            .iter()
+            .map(|seg| compression::compress(seg, Compression::Lz4).expect("deflate"))
+            .collect();
+        let mut blob = Vec::new();
+        let mut offsets = Vec::new();
+        for seg in &packed {
+            offsets.push(blob.len() as u32);
+            blob.extend_from_slice(seg);
+        }
+        let mut b = Vec::new();
+        astr("Hidden/Test", &mut b);
+        // Row 0: one segment. Row 1: two segments.
+        b.extend_from_slice(&nested(&[&[offsets[0]], &[offsets[1], offsets[2]]]));
+        b.extend_from_slice(&nested(&[
+            &[packed[0].len() as u32],
+            &[packed[1].len() as u32, packed[2].len() as u32],
+        ]));
+        b.extend_from_slice(&nested(&[
+            &[spirv_segment.len() as u32],
+            &[glsl.len() as u32, unknown.len() as u32],
+        ]));
+        b.extend_from_slice(&(blob.len() as u32).to_le_bytes());
+        b.extend_from_slice(&blob);
+
+        let programs = Shader::extracted_programs_from_bytes(&b).expect("programs");
+        assert_eq!(programs.len(), 3, "{programs:?}");
+        assert_eq!(programs[0].platform_row, 0);
+        assert_eq!(programs[0].segment_index, 0);
+        assert_eq!(programs[0].offset_in_segment, 8);
+        assert_eq!(
+            programs[0].kind,
+            BytecodeKind::SpirV {
+                version: (1, 3),
+                bound: 8
+            }
+        );
+        assert_eq!(programs[0].bytes, module);
+        assert_eq!(programs[1].platform_row, 1);
+        assert_eq!(programs[1].segment_index, 0);
+        assert_eq!(programs[1].kind, BytecodeKind::SourceText);
+        assert_eq!(programs[2].segment_index, 1);
+        assert_eq!(programs[2].kind, BytecodeKind::Unknown);
+        assert_eq!(programs[2].bytes, unknown);
+
+        let spirv_only = Shader::spirv_programs_from_bytes(&b).expect("spirv");
+        assert_eq!(spirv_only.len(), 1);
+        assert!(spirv_only[0].is_spirv());
+    }
+
+    fn sub_program(stage: ShaderStage, blob_index: i64, keyword_indices: &[i64]) -> Val {
+        obj(vec![
+            ("m_BlobIndex", i(blob_index)),
+            (
+                "m_KeywordIndices",
+                Val::Arr(keyword_indices.iter().map(|&k| i(k)).collect()),
+            ),
+            ("m_GpuProgramType", i(42)),
+            ("m_ShaderHardwareTier", i(0)),
+            (
+                "m_Channels",
+                obj(vec![(
+                    "m_Channels",
+                    Val::Arr(vec![obj(vec![("source", i(0)), ("target", i(1))])]),
+                )]),
+            ),
+            (
+                "m_Parameters",
+                obj(vec![("m_VectorParams", Val::Arr(vec![]))]),
+            ),
+            // A field this layer does not model: it must survive in `raw`.
+            ("m_PlayerSubPrograms", Val::Arr(vec![])),
+            ("_stage", Val::Str(stage.as_str().into())),
+        ])
+    }
+
+    #[test]
+    fn passes_type_their_program_variants_and_keep_the_residual() {
+        let pass = obj(vec![
+            ("m_Platforms", Val::Arr(vec![i(2), i(9)])),
+            (
+                "m_State",
+                obj(vec![("m_Name", Val::Str("ForwardBase".into()))]),
+            ),
+            (
+                "progVertex",
+                obj(vec![(
+                    "m_SubPrograms",
+                    Val::Arr(vec![
+                        sub_program(ShaderStage::Vertex, 0, &[]),
+                        sub_program(ShaderStage::Vertex, 1, &[0]),
+                    ]),
+                )]),
+            ),
+            (
+                "progFragment",
+                obj(vec![(
+                    "m_SubPrograms",
+                    Val::Arr(vec![sub_program(ShaderStage::Fragment, 2, &[0, 1])]),
+                )]),
+            ),
+        ]);
+        let sub_shader = SubShader(obj(vec![
+            ("m_Passes", Val::Arr(vec![pass])),
+            ("m_LOD", i(200)),
+        ]));
+        assert_eq!(sub_shader.pass_names(), vec!["ForwardBase".to_owned()]);
+        let passes = sub_shader.passes();
+        assert_eq!(passes.len(), 1);
+        assert_eq!(passes[0].name, "ForwardBase");
+        assert_eq!(passes[0].platforms, vec![2, 9]);
+        assert_eq!(passes[0].programs.len(), 3);
+        let vertex: Vec<_> = passes[0].stage_programs(ShaderStage::Vertex).collect();
+        assert_eq!(vertex.len(), 2);
+        assert_eq!(vertex[1].blob_index, 1);
+        assert_eq!(vertex[1].keyword_indices, vec![0]);
+        assert_eq!(vertex[1].gpu_program_type, 42);
+        assert_eq!(vertex[1].channels, vec![(0, 1)]);
+        assert!(vertex[1].parameters.is_some());
+        assert!(vertex[1].raw.get("m_PlayerSubPrograms").is_some());
+        assert!(passes[0].raw.get("m_State").is_some());
+    }
+
+    #[test]
+    fn variant_selection_picks_the_most_specific_eligible_variant() {
+        let names = vec![
+            "SHADOWS".to_owned(),
+            "FOG".to_owned(),
+            "INSTANCING".to_owned(),
+        ];
+        let mk = |blob: i64, kws: &[i64]| {
+            SubProgramInfo::from_val(
+                ShaderStage::Fragment,
+                &sub_program(ShaderStage::Fragment, blob, kws),
+            )
+        };
+        let variants = [mk(0, &[]), mk(1, &[0]), mk(2, &[0, 1]), mk(3, &[2])];
+        let pick = |enabled: &[&str]| {
+            let enabled: Vec<String> = enabled.iter().map(|s| s.to_string()).collect();
+            select_variant(variants.iter(), &names, &enabled).map(|v| v.blob_index)
+        };
+        assert_eq!(pick(&[]), Some(0));
+        assert_eq!(pick(&["SHADOWS"]), Some(1));
+        assert_eq!(pick(&["SHADOWS", "FOG"]), Some(2));
+        // A variant needing a keyword that is off is never picked, however specific.
+        assert_eq!(pick(&["FOG"]), Some(0));
+        assert_eq!(pick(&["INSTANCING", "SHADOWS", "FOG"]), Some(2));
+        // No eligible variant at all.
+        let only = [mk(9, &[0])];
+        assert!(select_variant(only.iter(), &names, &[]).is_none());
+        // Out-of-table keyword indices stay distinguishable.
+        assert_eq!(mk(4, &[7]).keywords(&names), vec!["#7".to_owned()]);
     }
 }

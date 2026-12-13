@@ -3,6 +3,8 @@
 //! * [`dxbc`] parses the `DXBC` container and decodes the D3D10/SM4 instruction stream of a
 //!   compiled shader program, so a caller can walk the instructions of a shader stored in a
 //!   bundle without a GPU or an external disassembler.
+//! * [`spirv`] identifies raw SPIR-V modules inside a shader blob segment and slices them
+//!   out exactly, for a caller that transpiles them (the renderer's real-shader path).
 //! * [`mesh`] turns a `Mesh` object's `Val` into its vertex streams and index buffers, and
 //!   patches those buffers back, which is what a caller needs to inspect or rewrite geometry
 //!   while keeping the object's field tree intact.
@@ -12,3 +14,4 @@
 
 pub mod dxbc;
 pub mod mesh;
+pub mod spirv;
