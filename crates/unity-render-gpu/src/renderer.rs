@@ -20,16 +20,16 @@ use std::path::Path;
 
 use anyhow::{bail, Result};
 use bytemuck::{Pod, Zeroable};
-use unity_render_core::anim;
 use unity_render_core::camera::{Camera, View};
 use unity_render_core::culling::{
     select_lod, simplify_indices, vertical_projection_scale, BoundingSphere, Frustum, LodSettings,
 };
 use unity_render_core::math::{self, Mat4};
 use unity_render_core::model::{Material, RenderLayer, RenderScene, Surface};
-use unity_render_core::skin;
-use unity_render_core::ugui::{GlyphAtlas, UguiEvent, UguiInteractionState, UguiLayout, UguiScene};
 use unity_render_core::ui::{UiDrawList, UiTexture};
+use unity_scene::anim;
+use unity_scene::skin;
+use unity_scene::ugui::{GlyphAtlas, UguiEvent, UguiInteractionState, UguiLayout, UguiScene};
 use wgpu::util::DeviceExt;
 
 use crate::shaders::{self, ShaderMode};
@@ -1856,7 +1856,9 @@ impl Renderer {
             ..
         } = &mut *rt;
         draw_list.clear();
-        *last_layout = ugui.build_screen_ui(width, height, state, atlas, handle, draw_list);
+        *last_layout = unity_scene::ugui::build_screen_ui(
+            ugui, width, height, state, atlas, handle, draw_list,
+        );
         if atlas.version() != *atlas_version {
             self.update_ui_texture_bytes(
                 handle,
@@ -3773,7 +3775,7 @@ mod tests {
         assert_eq!(gpu.static_batch_count(), 1);
         assert_eq!(gpu.static_instance_count(), 64);
 
-        let mut cam = unity_render_core::camera::frame_scene(&scene);
+        let mut cam = unity_scene::framing::frame_scene(&scene);
         cam.distance *= 1.3;
         renderer.set_shader_mode(ShaderMode::Pbr);
         let pbr_pixels = renderer.render(&gpu, &cam, 0.0, 160, 90).unwrap();
@@ -3980,7 +3982,7 @@ mod tests {
         let Ok(renderer) = Renderer::new() else {
             return;
         };
-        use unity_render_core::ugui::{
+        use unity_scene::ugui::{
             CanvasRenderMode, RectTransformData, UguiCanvas, UguiGraphic, UguiImage, UguiMask,
             UguiNode, UguiSelectable, UguiSelectableKind, UguiText, UguiTextAlignment,
         };
@@ -4218,7 +4220,7 @@ mod tests {
         let Ok(renderer) = Renderer::new() else {
             return;
         };
-        use unity_render_core::ugui::{
+        use unity_scene::ugui::{
             CanvasRenderMode, RectTransformData, UguiCanvas, UguiGraphic, UguiImage, UguiNode,
             UguiText, UguiTextAlignment,
         };
@@ -4297,7 +4299,7 @@ mod tests {
         });
         scene.ugui = ugui;
 
-        UguiScene::bake_world_canvases(&mut scene);
+        unity_scene::ugui::bake_world_canvases(&mut scene);
 
         let gpu = renderer.upload(&scene).unwrap();
         assert!(gpu.has_ui_layer());
@@ -4343,7 +4345,7 @@ mod tests {
         let Ok(renderer) = Renderer::new() else {
             return;
         };
-        use unity_render_core::ugui::{
+        use unity_scene::ugui::{
             CanvasRenderMode, RectTransformData, UguiCanvas, UguiGraphic, UguiImage, UguiNode,
             UguiScene, UguiSelectable, UguiSelectableKind,
         };

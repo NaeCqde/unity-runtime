@@ -263,56 +263,6 @@ impl View {
     }
 }
 
-/// Compute the camera target and distance that frame a scene's bounds.
-///
-/// `bounds` is the scene's axis-aligned bounding box as `min, max`. The returned camera keeps the
-/// whole box in view from a comfortable three-quarter angle, with the near and far planes set to
-/// bracket the box.
-/// Frame a scene's trimmed bounds, the way a viewer should open on a model.
-///
-/// The distance is fitted for a 16:9 view; use [`frame_scene_at`] with the real aspect ratio when
-/// the output is not 16:9, or the model is cropped on the narrower axis.
-pub fn frame_scene(scene: &crate::model::RenderScene) -> Camera {
-    frame_scene_at(scene, 0.0, 16.0 / 9.0)
-}
-
-/// Frame the geometry as it is actually drawn at `time`.
-///
-/// A skinned mesh is stored in its bind pose, which is not where it appears once the clip is
-/// applied: an idle pose can stand a model well off the centre of its bind-pose bounds, so framing
-/// from the bind pose leaves the model off-centre in the view. This skins the vertices on the CPU at
-/// `time` (the same palette the renderer builds) and frames those positions.
-pub fn frame_scene_at(scene: &crate::model::RenderScene, time: f32, aspect: f32) -> Camera {
-    let mut positions: Vec<[f32; 3]> = Vec::new();
-    for mesh in &scene.meshes {
-        let skinned = (mesh.skin.is_some() && !mesh.bones.is_empty()).then(|| {
-            let poses = mesh.animations.first().map_or_else(
-                || {
-                    mesh.bones
-                        .iter()
-                        .map(|b| crate::anim::BonePose::from_matrix(&crate::Mat4(b.bind_local)))
-                        .collect::<Vec<_>>()
-                },
-                |clip| crate::anim::sample_bones(clip, time, &mesh.bones),
-            );
-            let palette = crate::skin::palette(mesh, &poses);
-            crate::skin::skin_cpu(mesh, &palette)
-        });
-        let placed = |p: [f32; 3]| mesh.transform.transform_point(p);
-        match skinned {
-            Some(vertices) => positions.extend(vertices.into_iter().map(placed)),
-            None => positions.extend(
-                mesh.vertex_data
-                    .as_chunks::<11>()
-                    .0
-                    .iter()
-                    .map(|chunk| placed([chunk[0], chunk[1], chunk[2]])),
-            ),
-        }
-    }
-    frame(crate::model::trimmed_bounds(positions.into_iter()), aspect)
-}
-
 pub fn frame(bounds: ([f32; 3], [f32; 3]), aspect: f32) -> Camera {
     let (min, max) = bounds;
     let center = [

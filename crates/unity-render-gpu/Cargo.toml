@@ -20,6 +20,7 @@ pollster.workspace = true
 # The renderer only consumes a RenderScene: it needs the model, never the loaders, so it pulls in
 # no Unity parsing code and none of the texture decoders.
 unity-render-core = { path = "../unity-render-core", default-features = false }
+unity-scene = { path = "../unity-scene" }
 png = { workspace = true, optional = true }
 gif = { workspace = true, optional = true }
 wgpu.workspace = true

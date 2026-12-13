@@ -1,7 +1,7 @@
 use super::*;
-use crate::math::Mat4;
-use crate::model::{RenderLayer, RenderScene, Surface};
-use crate::ui::{UiDrawList, UiTexture};
+use unity_render_core::math::Mat4;
+use unity_render_core::model::{RenderLayer, RenderScene, Surface};
+use unity_render_core::ui::{UiDrawList, UiTexture};
 
 fn approx(a: f32, b: f32, eps: f32) -> bool {
     (a - b).abs() <= eps
@@ -379,7 +379,15 @@ fn image_simple_uv_orientation_and_preserve_aspect() {
     let mut atlas = GlyphAtlas::new();
     let mut out = UiDrawList::new();
     let state = UguiInteractionState::new();
-    scene.build_screen_ui(800, 600, &state, &mut atlas, UiTexture::Custom(0), &mut out);
+    build_screen_ui(
+        &scene,
+        800,
+        600,
+        &state,
+        &mut atlas,
+        UiTexture::Custom(0),
+        &mut out,
+    );
 
     assert_eq!(out.commands.len(), 1);
     assert_eq!(out.commands[0].texture, UiTexture::Scene(3));
@@ -416,7 +424,15 @@ fn image_sliced_generates_nine_quads_and_respects_fill_center() {
     let mut atlas = GlyphAtlas::new();
     let mut out = UiDrawList::new();
     let state = UguiInteractionState::new();
-    scene.build_screen_ui(800, 600, &state, &mut atlas, UiTexture::Custom(0), &mut out);
+    build_screen_ui(
+        &scene,
+        800,
+        600,
+        &state,
+        &mut atlas,
+        UiTexture::Custom(0),
+        &mut out,
+    );
     assert_eq!(out.vertices.len(), 36);
     assert_eq!(out.indices.len(), 54);
 
@@ -431,7 +447,15 @@ fn image_sliced_generates_nine_quads_and_respects_fill_center() {
         [200.0, 100.0],
     );
     out.clear();
-    scene_hollow.build_screen_ui(800, 600, &state, &mut atlas, UiTexture::Custom(0), &mut out);
+    build_screen_ui(
+        &scene_hollow,
+        800,
+        600,
+        &state,
+        &mut atlas,
+        UiTexture::Custom(0),
+        &mut out,
+    );
     assert_eq!(out.vertices.len(), 32);
     assert_eq!(out.indices.len(), 48);
 }
@@ -459,7 +483,15 @@ fn image_tiled_and_filled_modes() {
         [100.0, 100.0],
     );
     let mut out = UiDrawList::new();
-    tiled.build_screen_ui(800, 600, &state, &mut atlas, UiTexture::Custom(0), &mut out);
+    build_screen_ui(
+        &tiled,
+        800,
+        600,
+        &state,
+        &mut atlas,
+        UiTexture::Custom(0),
+        &mut out,
+    );
     assert_eq!(out.indices.len(), 36);
 
     // Filled Horizontal (50% from left -> width 100 of 200, u in 0..0.5).
@@ -475,7 +507,15 @@ fn image_tiled_and_filled_modes() {
         [200.0, 100.0],
     );
     out.clear();
-    fill_h.build_screen_ui(800, 600, &state, &mut atlas, UiTexture::Custom(0), &mut out);
+    build_screen_ui(
+        &fill_h,
+        800,
+        600,
+        &state,
+        &mut atlas,
+        UiTexture::Custom(0),
+        &mut out,
+    );
     assert_eq!(out.indices.len(), 6);
     assert!(approx(out.vertices[1].position[0], 100.0, 1e-4));
     assert!(approx(out.vertices[1].uv[0], 0.5, 1e-5));
@@ -493,7 +533,15 @@ fn image_tiled_and_filled_modes() {
         [200.0, 100.0],
     );
     out.clear();
-    fill_v.build_screen_ui(800, 600, &state, &mut atlas, UiTexture::Custom(0), &mut out);
+    build_screen_ui(
+        &fill_v,
+        800,
+        600,
+        &state,
+        &mut atlas,
+        UiTexture::Custom(0),
+        &mut out,
+    );
     assert_eq!(out.indices.len(), 6);
     assert!(approx(out.vertices[0].position[1], 75.0, 1e-4));
     assert!(approx(out.vertices[2].position[1], 100.0, 1e-4));
@@ -514,7 +562,15 @@ fn image_tiled_and_filled_modes() {
         [100.0, 100.0],
     );
     out.clear();
-    fill_r.build_screen_ui(800, 600, &state, &mut atlas, UiTexture::Custom(0), &mut out);
+    build_screen_ui(
+        &fill_r,
+        800,
+        600,
+        &state,
+        &mut atlas,
+        UiTexture::Custom(0),
+        &mut out,
+    );
     assert_eq!(out.indices.len(), 9); // 3 triangles
     for v in &out.vertices {
         assert!(
@@ -658,7 +714,15 @@ fn rect_mask_2d_scissor_in_2d_and_software_clip_in_world_space() {
     let mut atlas = GlyphAtlas::new();
     let mut out = UiDrawList::new();
     let state = UguiInteractionState::new();
-    scene.build_screen_ui(800, 600, &state, &mut atlas, UiTexture::Custom(0), &mut out);
+    build_screen_ui(
+        &scene,
+        800,
+        600,
+        &state,
+        &mut atlas,
+        UiTexture::Custom(0),
+        &mut out,
+    );
     assert_eq!(out.commands.len(), 1);
     // Mask screen rect is x=[50..150], y=[40..120]; with L=5, R=5, T=10, B=10 -> [55, 50, 90, 60]
     assert_eq!(out.commands[0].clip_rect, Some([55, 50, 90, 60]));
@@ -698,7 +762,7 @@ fn rect_mask_2d_scissor_in_2d_and_software_clip_in_world_space() {
         ..Default::default()
     });
 
-    UguiScene::bake_world_canvases(&mut wscene);
+    bake_world_canvases(&mut wscene);
     assert_eq!(wscene.meshes.len(), 1);
     let mesh = &wscene.meshes[0];
     assert_eq!(mesh.layer, RenderLayer::Ui);
@@ -925,7 +989,7 @@ fn bake_world_canvases_emits_ui_layer_meshes_unlit_materials_and_right_side_up_t
     });
 
     assert!(!scene.is_empty());
-    UguiScene::bake_world_canvases(&mut scene);
+    bake_world_canvases(&mut scene);
 
     assert_eq!(scene.meshes.len(), 1);
     assert_eq!(

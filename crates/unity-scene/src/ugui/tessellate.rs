@@ -3,8 +3,10 @@
 use std::collections::HashMap;
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
-use crate::model::{Material, RenderLayer, RenderMesh, RenderScene, SubMesh, Surface, Texture};
-use crate::ui::{UiDrawList, UiTexture, UiVertex};
+use unity_render_core::model::{
+    Material, RenderLayer, RenderMesh, RenderScene, SubMesh, Surface, Texture,
+};
+use unity_render_core::ui::{UiDrawList, UiTexture, UiVertex};
 
 use super::font::GlyphAtlas;
 use super::interact::UguiInteractionState;
@@ -1041,7 +1043,7 @@ impl WorldCanvasBuilder {
         }
     }
 
-    fn finish(self, transform: crate::math::Mat4) -> Option<RenderMesh> {
+    fn finish(self, transform: unity_render_core::math::Mat4) -> Option<RenderMesh> {
         if self.indices.is_empty() {
             return None;
         }

@@ -5,10 +5,17 @@ use super::{
     UguiGridLayout, UguiLayoutGroup, UguiLinearLayout, UguiMask, UguiNode, UguiScene, UiScaleMode,
 };
 
-impl CanvasScalerConfig {
+/// The Unity `CanvasScaler` scale computation. [`CanvasScalerConfig`] lives in
+/// `unity-render-core` with the rest of the canvas data model, so the solver hangs its one method
+/// off a local extension trait instead of an inherent impl.
+pub trait CanvasScalerExt {
     /// Compute the Unity scale factor (screen pixels per canvas unit) for a `width × height`
     /// viewport.
-    pub fn compute_scale(&self, width: f32, height: f32) -> f32 {
+    fn compute_scale(&self, width: f32, height: f32) -> f32;
+}
+
+impl CanvasScalerExt for CanvasScalerConfig {
+    fn compute_scale(&self, width: f32, height: f32) -> f32 {
         if width <= 0.0 || height <= 0.0 {
             return self.scale_factor.max(1e-4);
         }

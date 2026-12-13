@@ -21,6 +21,7 @@ env_logger.workspace = true
 pollster.workspace = true
 unity-render-core = { path = "../unity-render-core", features = ["bundle", "fs", "textures", "animation"] }
 unity-render-gpu = { path = "../unity-render-gpu", features = ["png"] }
+unity-scene = { path = "../unity-scene" }
 winit.workspace = true
 
 [features]

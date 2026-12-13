@@ -10,10 +10,11 @@
 
 use std::path::Path;
 
-use unity_render_core::camera::{frame_scene_at, Camera, View};
+use unity_render_core::camera::{Camera, View};
 use unity_render_core::load::load_any;
-use unity_render_core::ugui::UguiInteractionState;
 use unity_render_gpu::{wgpu, Renderer};
+use unity_scene::framing::frame_scene_at;
+use unity_scene::ugui::UguiInteractionState;
 
 /// Build an offscreen colour target in `format` that can also be copied back to the host.
 fn color_target(

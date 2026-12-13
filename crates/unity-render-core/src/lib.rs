@@ -3,8 +3,9 @@
 //! This crate turns any Unity input — a UnityFS bundle (`.bundle` / `.assets` / `.vrca`), a
 //! `.unitypackage` archive, a `.unity` scene, or a whole Unity project — into one [`RenderScene`]:
 //! the drawable meshes with their vertices, submeshes and materials, the bone hierarchy, the
-//! animation clips and the camera framing. Nothing here touches a GPU, so the loaders, the
-//! animation evaluation, the skinning maths and the camera all run and are tested without one.
+//! animation clips and the camera framing. Nothing here touches a GPU, so the loaders and the
+//! camera all run and are tested without one. The per-frame evaluation (animation sampling,
+//! skinning, uGUI layout/tessellation) lives in the `unity-scene` crate on top of this model.
 //!
 //! The [`unity-render-gpu`] crate consumes a [`RenderScene`] and draws it; the `unity-render`
 //! binary loads an input and hands the scene to the renderer.
@@ -22,18 +23,14 @@
 //! - [`math`] — column-major 4x4 matrix and quaternion helpers shared by the camera, skinning and
 //!   the loaders.
 //! - [`load`] — the input dispatch and the per-format loaders (bundle, unitypackage, scene, project).
-//! - [`anim`] — evaluating animation-clip curves into bone transforms at a time `t`.
-//! - [`skin`] — the bone palette (`inverse bind pose × bone matrix`) and the skinned vertex output.
 //! - [`camera`] — the orbit camera, its view-projection matrix and the scene framing.
 
-pub mod anim;
 pub mod camera;
 pub mod culling;
 pub mod load;
 pub mod math;
 pub mod model;
 pub mod primitives;
-pub mod skin;
 pub mod ugui;
 pub mod ui;
 
@@ -44,11 +41,8 @@ pub use model::{
     Animation, Bone, Material, RenderLayer, RenderMesh, RenderScene, SubMesh, Texture,
 };
 pub use primitives::Primitive;
-pub use ugui::{
-    CanvasGroupData, CanvasRenderMode, CanvasScalerConfig, GlyphAtlas, RectTransformData,
-    ResolvedNode, ScreenMatchMode, UguiCanvas, UguiEvent, UguiFillMethod, UguiFont, UguiGraphic,
-    UguiGridLayout, UguiImage, UguiImageType, UguiInteractionState, UguiLayout, UguiLayoutElement,
-    UguiLayoutGroup, UguiLinearLayout, UguiMask, UguiNode, UguiRawImage, UguiScene, UguiSelectable,
-    UguiSelectableKind, UguiSprite, UguiText, UguiTextAlignment, UiScaleMode,
-};
+// The canvas data model stays here (the loaded scene owns it); the per-frame evaluation over it —
+// layout solving, tessellation, hit-testing, glyph atlases — lives in the `unity-scene` crate, which
+// re-exports these names so callers can import the whole uGUI surface from one place.
+pub use ugui::*;
 pub use ui::{UiDrawCommand, UiDrawList, UiTexture, UiVertex};

@@ -2331,6 +2331,7 @@ dependencies = [
  "pollster",
  "unity-render-core",
  "unity-render-gpu",
+ "unity-scene",
  "winit",
 ]
 
@@ -2339,7 +2340,6 @@ name = "unity-render-core"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "fontdue",
  "unity-asset-io",
  "unity-asset-model",
  "unity-asset-textures",
@@ -2355,6 +2355,7 @@ dependencies = [
  "pollster",
  "unity-render-core",
  "unity-render-gpu",
+ "unity-scene",
  "winit",
 ]
 
@@ -2368,7 +2369,17 @@ dependencies = [
  "png",
  "pollster",
  "unity-render-core",
+ "unity-scene",
  "wgpu",
+]
+
+[[package]]
+name = "unity-scene"
+version = "0.1.0"
+dependencies = [
+ "fontdue",
+ "unity-asset-model",
+ "unity-render-core",
 ]
 
 [[package]]

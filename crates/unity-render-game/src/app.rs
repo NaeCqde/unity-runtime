@@ -16,10 +16,10 @@ use unity_render_core::camera::{Camera, View};
 use unity_render_core::load::load_any;
 use unity_render_core::math::Mat4;
 use unity_render_core::model::RenderScene;
-use unity_render_core::ugui::UguiInteractionState;
 use unity_render_core::ui::UiDrawList;
 use unity_render_gpu::renderer::GpuScene;
 use unity_render_gpu::{wgpu, Renderer};
+use unity_scene::ugui::UguiInteractionState;
 
 use crate::game::{GameState, Input};
 use crate::world::{self, Handles};
@@ -44,6 +44,8 @@ fn build_scene(seed: u64, avatar: Option<&Path>) -> Result<(RenderScene, Handles
             Err(e) => eprintln!("unity-render-game: avatar load failed ({e:#}), using capsule"),
         }
     }
+    // World-space canvases on the avatar are baked by the evaluation layer, not by the loader.
+    unity_scene::ugui::bake_world_canvases(&mut scene);
     Ok((scene, handles))
 }
 
@@ -432,7 +434,7 @@ pub fn run_offscreen(
     move_instances(&mut gpu, &state, &handles, time.max(0.5));
     renderer.prepare(&gpu, time.max(0.5));
     let aspect = width as f32 / height.max(1) as f32;
-    let camera = unity_render_core::camera::frame_scene_at(&scene, time.max(0.5), aspect);
+    let camera = unity_scene::framing::frame_scene_at(&scene, time.max(0.5), aspect);
     renderer.render_to_png(&gpu, &camera, time.max(0.5), width, height, path)?;
     eprintln!(
         "unity-render-game: wrote {} ({}x{})",

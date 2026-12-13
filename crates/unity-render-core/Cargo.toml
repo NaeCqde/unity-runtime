@@ -1,6 +1,6 @@
 [package]
 name = "unity-render-core"
-description = "GPU-free core of unity-render: the render-scene data model, the loaders for every Unity input (bundles, .unitypackage, scenes, projects), animation evaluation, skinning and camera math"
+description = "GPU-free core of unity-render: the render-scene data model, the loaders for every Unity input (bundles, .unitypackage, scenes, projects) and the camera math; per-frame evaluation lives in unity-scene"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,7 +8,6 @@ publish.workspace = true
 
 [dependencies]
 anyhow.workspace = true
-fontdue = { workspace = true, optional = true }
 unity-asset-io = { workspace = true, optional = true }
 unity-asset-model = { workspace = true, optional = true }
 unity-asset-textures = { workspace = true, optional = true }
@@ -20,9 +19,10 @@ unity-asset-textures = { workspace = true, optional = true }
 #   unity-render-core = { version = "...", default-features = false, features = ["bundle"] }
 #
 # Every feature only adds parsing code (and its dependencies); the render-scene model, the
-# animation evaluation, the skinning maths, the camera and the uGUI layout/tessellation engine are
-# always compiled.
-default = ["bundle", "textures", "animation", "fs", "fonts"]
+# camera and the uGUI canvas data model are always compiled. The per-frame evaluation over them
+# (animation sampling, skinning, uGUI layout/tessellation/interaction) is a separate crate,
+# `unity-scene`.
+default = ["bundle", "textures", "animation", "fs"]
 
 # UnityFS bundles: `.bundle`, `.assets` and `.vrca`. Pulls in the Unity reader (unity-asset).
 bundle = ["dep:unity-asset-io", "dep:unity-asset-model"]
@@ -40,6 +40,3 @@ animation = ["bundle"]
 # hands in bytes (`load::load_bytes`), such as a WebAssembly module.
 fs = []
 
-# TrueType/OpenType glyph rasterization for uGUI `Text` via `fontdue`. Without it, `GlyphAtlas`
-# falls back to the built-in 8x8 ASCII bitmap font with zero extra dependencies.
-fonts = ["dep:fontdue"]

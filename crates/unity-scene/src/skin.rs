@@ -5,8 +5,8 @@
 //! the CPU, which is what the headless PNG path and the unit tests use when there is no GPU.
 
 use crate::anim::BonePose;
-use crate::math::Mat4;
-use crate::model::RenderMesh;
+use unity_render_core::math::Mat4;
+use unity_render_core::model::RenderMesh;
 
 /// Build the bone palette for `mesh` from its bind poses and the current bone transforms.
 ///
@@ -24,7 +24,7 @@ pub fn palette(mesh: &RenderMesh, poses: &[BonePose]) -> Vec<[f32; 16]> {
 /// The renderer keeps the bones and the bind poses of a skinned mesh — not a whole
 /// [`RenderMesh`] — so it can rebuild the palette every frame without copying the vertex data.
 pub fn palette_from(
-    bones: &[crate::model::Bone],
+    bones: &[unity_render_core::model::Bone],
     bind_poses: &[[f32; 16]],
     poses: &[BonePose],
 ) -> Vec<[f32; 16]> {
@@ -35,7 +35,7 @@ pub fn palette_from(
 
 /// Build the palette into `out`, reusing its allocation: the per-frame path allocates nothing.
 pub fn palette_into(
-    bones: &[crate::model::Bone],
+    bones: &[unity_render_core::model::Bone],
     bind_poses: &[[f32; 16]],
     poses: &[BonePose],
     out: &mut Vec<[f32; 16]>,

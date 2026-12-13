@@ -1012,9 +1012,6 @@ fn add_ugui_canvases(
         }
     }
 
-    // Bake all WorldSpace canvases into 3D RenderLayer::Ui meshes.
-    crate::ugui::UguiScene::bake_world_canvases(out);
-
     fn has_ancestor_canvas(
         resolver: &Resolver<'_>,
         mut cur_file: usize,

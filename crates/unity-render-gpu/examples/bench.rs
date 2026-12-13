@@ -16,7 +16,7 @@ fn main() -> anyhow::Result<()> {
     let height: u32 = args.next().unwrap_or_else(|| "720".into()).parse()?;
 
     let scene = unity_render_core::load::load_any(std::path::Path::new(&path))?;
-    let camera = unity_render_core::camera::frame_scene(&scene);
+    let camera = unity_scene::framing::frame_scene(&scene);
 
     let start = Instant::now();
     let renderer = unity_render_gpu::Renderer::new()?;

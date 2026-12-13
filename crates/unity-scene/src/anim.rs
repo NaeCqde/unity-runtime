@@ -1,11 +1,11 @@
 //! Evaluating animation-clip curves into bone transforms at a time `t`.
 //!
-//! [`sample`] walks every track of an [`crate::model::Animation`], interpolates its keyframes at
+//! [`sample`] walks every track of an [`unity_render_core::model::Animation`], interpolates its keyframes at
 //! `t`, and returns the local transform of each bone. The result feeds [`crate::skin`], which turns
 //! it into the bone palette the GPU skinning shader uses.
 
-use crate::math::{decompose_trs, lerp3, slerp, Mat4};
-use crate::model::{Animation, Bone, BoneTrack};
+use unity_render_core::math::{decompose_trs, lerp3, slerp, Mat4};
+use unity_render_core::model::{Animation, Bone, BoneTrack};
 
 /// The local transform of one bone at time `t`: translation, rotation and scale.
 #[derive(Debug, Clone, Copy, Default)]

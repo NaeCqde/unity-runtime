@@ -1,0 +1,18 @@
+[package]
+name = "unity-scene"
+description = "The per-frame evaluation layer of unity-render: animation sampling, bone skinning and the uGUI layout / tessellation / interaction engine that turn a loaded unity-render-core scene into draw commands and skinned vertices"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+unity-render-core = { path = "../unity-render-core", default-features = false }
+unity-asset-model = { workspace = true }
+fontdue = { workspace = true, optional = true }
+
+[features]
+# TrueType/OpenType glyph rasterization for uGUI `Text` via `fontdue`. Without it, [`GlyphAtlas`]
+# falls back to the built-in 8x8 ASCII bitmap font with zero extra dependencies.
+default = ["fonts"]
+fonts = ["dep:fontdue"]

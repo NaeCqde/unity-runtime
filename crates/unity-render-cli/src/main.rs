@@ -135,12 +135,14 @@ fn main() -> anyhow::Result<()> {
         let other = load::load_any(path)?;
         scene.append_beside(other);
     }
+    // World-space canvases are baked by the evaluation layer, not by the loader.
+    unity_scene::ugui::bake_world_canvases(&mut scene);
     // Frame the camera before the upload: the bounds are read from the CPU scene, which is dropped
     // once the GPU copy exists. The distance is fitted for the output's real aspect ratio, so a
     // portrait or square render is not cropped on the narrow axis.
     let (width, height) = parse_size(&cli.size)?;
     let aspect = width as f32 / height as f32;
-    let mut camera = camera::frame_scene_at(&scene, cli.time, aspect);
+    let mut camera = unity_scene::framing::frame_scene_at(&scene, cli.time, aspect);
     camera.move_speed = cli.move_speed.clamp(0.05, 20.0);
     if let Some(ref view_name) = cli.view {
         let preset = CameraPreset::from_name(view_name).ok_or_else(|| {

@@ -6,9 +6,9 @@
 //! `Toggle`, `Slider`) purely on the CPU:
 //!
 //! - **Screen-space canvases** (`ScreenSpaceOverlay` and `ScreenSpaceCamera`) are laid out for the
-//!   active viewport and tessellated into a [`UiDrawList`] via [`UguiScene::build_screen_ui`].
-//! - **World-space canvases** (`WorldSpace`) are baked into 3D [`RenderLayer::Ui`] meshes via
-//!   [`UguiScene::bake_world_canvases`].
+//!   active viewport and tessellated into a `UiDrawList` by `unity_scene::ugui::build_screen_ui`.
+//! - **World-space canvases** (`WorldSpace`) are baked into 3D `RenderLayer::Ui` meshes by
+//!   `unity_scene::ugui::bake_world_canvases`, which callers run once after loading.
 //!
 //! # UV conventions
 //!
@@ -26,19 +26,8 @@
 //!   - In 3D world space (`RenderMesh`, `+Y` up): top (`+Y`) vertices sample `v_top = y0 / h` and
 //!     bottom (`-Y`) vertices sample `v_bottom = y1 / h`, keeping both 2D and 3D text right-side-up.
 
-pub mod font;
-pub mod interact;
-pub mod layout;
-pub mod tessellate;
-#[cfg(test)]
-mod tests;
-
-pub use font::{parse_rich_text, GlyphAtlas, PositionedGlyph, RichTextRun};
-// The uGUI component enums are Unity semantics and live in unity-asset next to the typed classes;
-// this crate aliases them so layout and tessellation keep their short local names.
-pub use interact::{UguiEvent, UguiInteractionState};
-pub use layout::{ResolvedNode, UguiLayout};
-pub use tessellate::bake_world_canvases;
+// The per-frame uGUI evaluation (layout solving, tessellation, hit-testing, glyph atlases) lives in
+// the `unity-scene` crate; this module keeps only the canvas data model the loaded scene owns.
 pub use unity_asset_model::classes::canvas::CanvasRenderMode;
 pub use unity_asset_model::classes::ugui::{
     FillMethod as UguiFillMethod, ImageType as UguiImageType, ScreenMatchMode,
@@ -46,8 +35,6 @@ pub use unity_asset_model::classes::ugui::{
 };
 
 use crate::math::Mat4;
-use crate::model::RenderScene;
-use crate::ui::{UiDrawList, UiTexture};
 
 /// All uGUI canvases, hierarchy nodes and embedded fonts extracted from a Unity scene or built
 /// programmatically.
@@ -127,28 +114,6 @@ impl UguiScene {
         self.canvases.append(&mut other.canvases);
         self.nodes.append(&mut other.nodes);
         self.fonts.append(&mut other.fonts);
-    }
-
-    /// Lay out all enabled screen-space canvases for a `width × height` viewport and emit their
-    /// 2D draw commands into `out`, returning the resolved [`UguiLayout`] for hit-testing.
-    pub fn build_screen_ui(
-        &self,
-        width: u32,
-        height: u32,
-        state: &UguiInteractionState,
-        atlas: &mut GlyphAtlas,
-        atlas_texture: UiTexture,
-        out: &mut UiDrawList,
-    ) -> UguiLayout {
-        let layout = layout::compute_screen_layout(self, width, height);
-        tessellate::emit_screen_ui(self, &layout, state, atlas, atlas_texture, out);
-        layout
-    }
-
-    /// Bake all enabled `WorldSpace` canvases in `scene.ugui` into 3D [`crate::RenderLayer::Ui`]
-    /// meshes inside `scene.meshes` (plus a glyph atlas texture if any WorldSpace text is present).
-    pub fn bake_world_canvases(scene: &mut RenderScene) {
-        tessellate::bake_world_canvases(scene);
     }
 }
 
