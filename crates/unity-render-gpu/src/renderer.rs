@@ -35,6 +35,16 @@
 //!   mip chain plus final composite (exposure, colour adjustments, ACES/Neutral tonemapping,
 //!   vignette) produce the frame; screen-space UI draws after, unprocessed. No profile, an empty
 //!   profile, or Low tier keeps the direct-to-target path pixel-identical.
+//! - **Planar mirrors** (`world` feature): each enabled
+//!   [`unity_render_core::world::Mirror`] renders the scene from its reflected view
+//!   (oblique near-plane clipping at the mirror plane, flipped front-face convention for
+//!   the mirrored winding) into a reflection texture in the same format as the frame
+//!   target — linear HDR under post-processing, so bloom/tonemapping apply once over the
+//!   composite — and the surface quad samples it projectively. The tier caps the
+//!   reflection resolution and count and disables reflections entirely at
+//!   [`QualityTier::Low`] (dark fallback surface); mirror-in-mirror recursion is one
+//!   level deep. Mirrors are supplied through the scene model or the runtime
+//!   [`GpuScene`] API, never guessed from component names.
 //! - **Frustum culling & distance LOD**: each static instance (and skinned mesh) is tested against
 //!   the view frustum every frame, and large static meshes automatically generate spatial-clustered
 //!   LOD1/LOD2 index ranges sharing the original vertex buffer.
@@ -224,6 +234,15 @@ pub struct FrameStats {
     /// Post-processing fullscreen draws this frame (bloom chain plus the
     /// composite); zero when no profile applied or the tier is Low.
     pub post_process_draws: u32,
+    /// Planar-mirror reflection passes rendered this frame (one per
+    /// mirror whose reflection was drawn, plus the preliminary round
+    /// when several mirrors reflect each other); zero at
+    /// [`QualityTier::Low`], with mirrors off, or with no mirror in
+    /// range and facing the eye.
+    pub mirror_reflections: u32,
+    /// Mirror surface quads drawn into the frame (including fallback
+    /// surfaces that show no reflection).
+    pub mirror_quads: u32,
 }
 
 /// The per-frame constants: the view, the key light and its shadow cascades. The layout
@@ -538,6 +557,54 @@ fn bloom_plan(post: &unity_render_core::world::PostProcess, tier: QualityTier) -
     (wanted.min(tier.bloom_levels()).max(1), divisor)
 }
 
+/// Uniform parameters for the planar mirror surface (`mirror.wgsl`),
+/// mirroring `MirrorUniform` there field for field.
+#[cfg(feature = "world")]
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct MirrorUniform {
+    view_proj: [f32; 16],
+    /// `xyz` eye position, `w` reflection intensity.
+    eye: [f32; 4],
+    /// `rgb` tint, `w` has-reflection flag.
+    tint: [f32; 4],
+    /// `xyz` surface normal, `w` unused.
+    normal: [f32; 4],
+    /// `rgb` fog colour, `w` fog enabled (the `WorldGlobals` packing).
+    fog_color: [f32; 4],
+    /// `x` density, `y` linear start, `z` linear end, `w` mode.
+    fog_params: [f32; 4],
+}
+
+/// One cached reflection target: colour (sampled by the mirror quad) and
+/// depth, rebuilt when the size or format it is asked for changes. The
+/// bind group is rebuilt with it; it binds the renderer's shared mirror
+/// uniform buffer, whose contents are rewritten per quad draw.
+#[cfg(feature = "world")]
+struct MirrorTarget {
+    size: (u32, u32),
+    format: wgpu::TextureFormat,
+    _texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    _depth: wgpu::Texture,
+    depth_view: wgpu::TextureView,
+    group: wgpu::BindGroup,
+}
+
+/// One frame's mirror work: which mirrors got a reflection texture (and
+/// in which cached target slot), and what the reflection passes cost.
+/// Produced by `Renderer::render_mirrors` before the world pass and
+/// consumed by `Renderer::draw_mirror_quads` after it.
+#[cfg(feature = "world")]
+struct MirrorFrame {
+    /// `(mirror index, target slot)` for every mirror whose reflection
+    /// was rendered this frame.
+    reflected: Vec<(usize, usize)>,
+    reflections: u32,
+    draw_calls: u32,
+    triangles: u32,
+}
+
 /// Uniform parameters for the foveated composite pass (`foveate_composite.wgsl`).
 #[cfg(feature = "vr")]
 #[repr(C)]
@@ -763,7 +830,7 @@ pub struct Renderer {
     static_buffers: Vec<wgpu::VertexBufferLayout<'static>>,
     skinned_buffers: Vec<wgpu::VertexBufferLayout<'static>>,
     /// Colour pipelines cached by `(target format, shader mode)`.
-    pipelines: RefCell<HashMap<(wgpu::TextureFormat, ShaderMode), ColorPipelines>>,
+    pipelines: RefCell<HashMap<(wgpu::TextureFormat, ShaderMode, bool), ColorPipelines>>,
     shadow_static: wgpu::RenderPipeline,
     shadow_skinned: wgpu::RenderPipeline,
     sampler: wgpu::Sampler,
@@ -852,7 +919,7 @@ pub struct Renderer {
     terrain_lite_module: wgpu::ShaderModule,
     #[cfg(feature = "world")]
     terrain_pipelines:
-        RefCell<HashMap<(wgpu::TextureFormat, ShaderMode, bool), wgpu::RenderPipeline>>,
+        RefCell<HashMap<(wgpu::TextureFormat, ShaderMode, bool, bool), wgpu::RenderPipeline>>,
     #[cfg(feature = "world")]
     ribbon_uniform_buffer: wgpu::Buffer,
     #[cfg(feature = "world")]
@@ -903,6 +970,37 @@ pub struct Renderer {
     /// 1x1 black view bound in the bloom slot of passes that do not read it.
     #[cfg(feature = "world")]
     _post_dummy_view: wgpu::TextureView,
+    // --- Planar mirror resources (`world` feature only) ---
+    /// Runtime on/off for mirror reflections (the surface quads still
+    /// draw, as the dark fallback, so the mirror stays an object).
+    #[cfg(feature = "world")]
+    mirrors_enabled: Cell<bool>,
+    #[cfg(feature = "world")]
+    mirror_module: wgpu::ShaderModule,
+    #[cfg(feature = "world")]
+    mirror_layout: wgpu::BindGroupLayout,
+    #[cfg(feature = "world")]
+    mirror_pipeline_layout: wgpu::PipelineLayout,
+    /// Mirror surface pipelines keyed by target format.
+    #[cfg(feature = "world")]
+    mirror_pipelines: RefCell<HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>>,
+    #[cfg(feature = "world")]
+    mirror_uniform_buffer: wgpu::Buffer,
+    /// Dynamic quad vertex buffer (four world-space corners, rewritten
+    /// per mirror draw).
+    #[cfg(feature = "world")]
+    mirror_vertex_buffer: wgpu::Buffer,
+    #[cfg(feature = "world")]
+    mirror_index_buffer: wgpu::Buffer,
+    /// Cached reflection targets, one slot per simultaneously reflected
+    /// mirror (slot order is the frame's active-mirror order).
+    #[cfg(feature = "world")]
+    mirror_targets: RefCell<Vec<MirrorTarget>>,
+    /// Bind group over a 1x1 black texture, for fallback mirror surfaces.
+    #[cfg(feature = "world")]
+    mirror_dummy_group: wgpu::BindGroup,
+    #[cfg(feature = "world")]
+    _mirror_dummy_view: wgpu::TextureView,
 }
 
 impl Renderer {
@@ -1051,6 +1149,23 @@ impl Renderer {
     /// Enable or disable ScreenSpace uGUI canvas rendering at runtime.
     pub fn set_ugui_enabled(&self, enabled: bool) {
         self.ugui_enabled.set(enabled);
+    }
+
+    /// Whether planar-mirror reflections render (default on; the quality
+    /// tier still gates them, and Low never reflects).
+    #[cfg(feature = "world")]
+    pub fn mirrors_enabled(&self) -> bool {
+        self.mirrors_enabled.get()
+    }
+
+    /// Turn mirror reflections on or off at runtime. Off still draws
+    /// each mirror's surface as a dark fallback quad — the mirror stays
+    /// an object in the world, it just stops costing a scene draw. To
+    /// remove a mirror entirely, disable it on the scene
+    /// ([`GpuScene::set_mirror_enabled`]).
+    #[cfg(feature = "world")]
+    pub fn set_mirrors_enabled(&self, enabled: bool) {
+        self.mirrors_enabled.set(enabled);
     }
 
     fn create_ui_texture_raw(
@@ -1334,6 +1449,8 @@ impl Renderer {
         let particle_module = compile_shader("particle", shaders::PARTICLE)?;
         #[cfg(feature = "world")]
         let post_module = compile_shader("post_process", shaders::POST_PROCESS)?;
+        #[cfg(feature = "world")]
+        let mirror_module = compile_shader("mirror", shaders::MIRROR)?;
 
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("unity-render"),
@@ -2044,6 +2161,70 @@ impl Renderer {
         #[cfg(feature = "world")]
         let post_dummy_view = flat_view(&device, &queue, [0, 0, 0, 255]);
 
+        // --- Planar mirror resources (`world` feature only) ---
+        #[cfg(feature = "world")]
+        let mirror_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("mirror"),
+            entries: &[
+                uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT),
+                texture_entry(1),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        #[cfg(feature = "world")]
+        let mirror_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("mirror"),
+                bind_group_layouts: &[Some(&mirror_layout)],
+                immediate_size: 0,
+            });
+        #[cfg(feature = "world")]
+        let mirror_uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("mirror uniform"),
+            size: std::mem::size_of::<MirrorUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        #[cfg(feature = "world")]
+        let mirror_vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("mirror quad vertices"),
+            size: 4 * 12,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        #[cfg(feature = "world")]
+        let mirror_index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("mirror quad indices"),
+            contents: bytemuck::cast_slice(&[0u32, 1, 2, 0, 2, 3]),
+            usage: wgpu::BufferUsages::INDEX,
+        });
+        #[cfg(feature = "world")]
+        let mirror_dummy_view = flat_view(&device, &queue, [0, 0, 0, 255]);
+        #[cfg(feature = "world")]
+        let mirror_dummy_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("mirror fallback"),
+            layout: &mirror_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: mirror_uniform_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&mirror_dummy_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&clamp_sampler),
+                },
+            ],
+        });
+
         Ok(Self {
             device,
             queue,
@@ -2176,6 +2357,28 @@ impl Renderer {
             post_targets: RefCell::new(None),
             #[cfg(feature = "world")]
             _post_dummy_view: post_dummy_view,
+            #[cfg(feature = "world")]
+            mirrors_enabled: Cell::new(true),
+            #[cfg(feature = "world")]
+            mirror_module,
+            #[cfg(feature = "world")]
+            mirror_layout,
+            #[cfg(feature = "world")]
+            mirror_pipeline_layout,
+            #[cfg(feature = "world")]
+            mirror_pipelines: RefCell::new(HashMap::new()),
+            #[cfg(feature = "world")]
+            mirror_uniform_buffer,
+            #[cfg(feature = "world")]
+            mirror_vertex_buffer,
+            #[cfg(feature = "world")]
+            mirror_index_buffer,
+            #[cfg(feature = "world")]
+            mirror_targets: RefCell::new(Vec::new()),
+            #[cfg(feature = "world")]
+            mirror_dummy_group,
+            #[cfg(feature = "world")]
+            _mirror_dummy_view: mirror_dummy_view,
         })
     }
 
@@ -2194,7 +2397,7 @@ impl Renderer {
     pub fn upload(&self, scene: &RenderScene) -> Result<GpuScene> {
         let has_screen_ugui = scene.ugui.has_screen_space_canvases();
         #[cfg(feature = "world")]
-        let has_components = scene.world.has_components();
+        let has_components = scene.world.has_components() || scene.world.has_mirrors();
         #[cfg(not(feature = "world"))]
         let has_components = false;
         if scene.meshes.is_empty() && !has_screen_ugui && !has_components {
@@ -3077,6 +3280,8 @@ impl Renderer {
             particle_time_override: Cell::new(None),
             #[cfg(feature = "world")]
             post_process: scene.world.post_process,
+            #[cfg(feature = "world")]
+            mirrors: RefCell::new(scene.world.mirrors.clone()),
             lightmap_groups,
             probe_groups,
             _probe_cube_views: probe_cube_views,
@@ -3275,12 +3480,51 @@ impl Renderer {
         if width == 0 || height == 0 {
             bail!("the frame size is empty");
         }
-        #[cfg(feature = "vr")]
-        if self.foveation.get().is_active() {
-            return self.draw_world_foveated(scene, view, color, format, depth, width, height);
+        // Planar mirrors reflect first, into their own targets in this
+        // frame's format (linear HDR when post-processing will composite
+        // over the result, so the reflection is tonemapped once, with
+        // the frame). Their surface quads draw after the world pass,
+        // depth-tested against it; the 3D UI layer and screen-space UI
+        // still draw over them, and post-processing never runs inside a
+        // reflection.
+        #[cfg(feature = "world")]
+        let mirror_frame = self.render_mirrors(scene, view, format, width, height);
+        #[allow(unused_mut)]
+        let mut stats = {
+            #[cfg(feature = "vr")]
+            if self.foveation.get().is_active() {
+                self.draw_world_foveated(scene, view, color, format, depth, width, height)
+            } else {
+                self.draw_layer_pass(
+                    scene,
+                    view,
+                    RenderLayer::World,
+                    color,
+                    format,
+                    depth,
+                    true,
+                    false,
+                )
+            }
+            #[cfg(not(feature = "vr"))]
+            self.draw_layer_pass(
+                scene,
+                view,
+                RenderLayer::World,
+                color,
+                format,
+                depth,
+                true,
+                false,
+            )
+        };
+        #[cfg(feature = "world")]
+        if let Some(frame) = &mirror_frame {
+            stats.mirror_reflections = frame.reflections;
+            stats.draw_calls += frame.draw_calls;
+            stats.triangles += frame.triangles;
+            self.draw_mirror_quads(scene, view, color, format, depth, frame, None, &mut stats);
         }
-        let stats =
-            self.draw_layer_pass(scene, view, RenderLayer::World, color, format, depth, true);
         self.last_stats.set(stats);
         Ok(())
     }
@@ -3298,7 +3542,7 @@ impl Renderer {
         depth: &wgpu::TextureView,
         width: u32,
         height: u32,
-    ) -> Result<()> {
+    ) -> FrameStats {
         let fov = self.foveation.get();
         let outer_scale = fov.outer_scale.clamp(0.2, 1.0);
         let outer_w = ((width as f32 * outer_scale).round() as u32).max(1);
@@ -3340,6 +3584,7 @@ impl Renderer {
                 format,
                 &t.outer_depth_view,
                 true,
+                false,
             )
         };
 
@@ -3361,6 +3606,7 @@ impl Renderer {
                     format,
                     &t.inner_depth_view,
                     true,
+                    false,
                 )
             };
             stats.draw_calls += inner_stats.draw_calls;
@@ -3421,8 +3667,7 @@ impl Renderer {
             pass.draw(0..3, 0..1);
         }
         self.queue.submit(Some(encoder.finish()));
-        self.last_stats.set(stats);
-        Ok(())
+        stats
     }
 
     /// Draw all 3D world-space UI meshes ([`RenderLayer::Ui`]) at full native resolution on top of
@@ -3446,8 +3691,16 @@ impl Renderer {
         if !scene.has_ui_layer {
             return Ok(());
         }
-        let ui_stats =
-            self.draw_layer_pass(scene, view, RenderLayer::Ui, color, format, depth, false);
+        let ui_stats = self.draw_layer_pass(
+            scene,
+            view,
+            RenderLayer::Ui,
+            color,
+            format,
+            depth,
+            false,
+            false,
+        );
         let mut combined = self.last_stats.get();
         combined.total_instances += ui_stats.total_instances;
         combined.drawn_instances += ui_stats.drawn_instances;
@@ -3788,6 +4041,7 @@ impl Renderer {
 
     /// Internal: render all meshes matching `layer` in one render pass.
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     fn draw_layer_pass(
         &self,
         scene: &GpuScene,
@@ -3797,6 +4051,7 @@ impl Renderer {
         format: wgpu::TextureFormat,
         depth: &wgpu::TextureView,
         clear: bool,
+        mirrored: bool,
     ) -> FrameStats {
         let is_ui = layer == RenderLayer::Ui;
         let tier = self.quality.get();
@@ -4153,15 +4408,15 @@ impl Renderer {
             pass.set_bind_group(0, &self.globals_group, &[]);
             pass.set_bind_group(3, &scene.shadow_group, &[]);
 
-            let pipelines = self.pipelines(format, shader_mode);
+            let pipelines = self.pipelines(format, shader_mode, mirrored);
             #[cfg(feature = "world")]
             let ribbon_opaque = self.ribbon_pipeline(format, false);
             #[cfg(feature = "world")]
             let ribbon_blend = self.ribbon_pipeline(format, true);
             #[cfg(feature = "world")]
-            let terrain_first = self.terrain_pipeline(format, shader_mode, false);
+            let terrain_first = self.terrain_pipeline(format, shader_mode, false, mirrored);
             #[cfg(feature = "world")]
-            let terrain_additive = self.terrain_pipeline(format, shader_mode, true);
+            let terrain_additive = self.terrain_pipeline(format, shader_mode, true, mirrored);
             #[cfg(feature = "world")]
             let particle_alpha = self.particle_pipeline(format, 0);
             #[cfg(feature = "world")]
@@ -4922,12 +5177,17 @@ impl Renderer {
     }
 
     /// The colour pipelines for `(format, mode)`, built on first use and cached.
+    /// `mirrored` selects the front-face-flipped variant the planar
+    /// mirror reflection pass needs: the reflection matrix has
+    /// determinant -1, so every triangle's winding flips and the usual
+    /// back-face culling would cull the whole mirrored scene.
     fn pipelines(
         &self,
         format: wgpu::TextureFormat,
         mode: ShaderMode,
+        mirrored: bool,
     ) -> std::cell::Ref<'_, ColorPipelines> {
-        let key = (format, mode);
+        let key = (format, mode, mirrored);
         if !self.pipelines.borrow().contains_key(&key) {
             let module = match mode {
                 ShaderMode::Pbr => &self.pbr_module,
@@ -4966,6 +5226,11 @@ impl Renderer {
                         }),
                         primitive: wgpu::PrimitiveState {
                             topology: wgpu::PrimitiveTopology::TriangleList,
+                            front_face: if mirrored {
+                                wgpu::FrontFace::Cw
+                            } else {
+                                wgpu::FrontFace::Ccw
+                            },
                             cull_mode: Some(wgpu::Face::Back),
                             ..Default::default()
                         },
@@ -5481,6 +5746,441 @@ impl Renderer {
         stats.draw_calls += draws;
         stats.post_process_draws = draws;
         self.last_stats.set(stats);
+    }
+
+    /// Render every active mirror's reflection texture for this frame
+    /// (Phase 4-3), returning the frame record the surface quads draw
+    /// from, or `None` when the scene has no enabled usable mirror at
+    /// all (the common case: zero cost, pixel-identical frame).
+    ///
+    /// A mirror reflects when it is enabled, usable, facing the eye,
+    /// within its `max_distance`, mirrors are switched on and the tier
+    /// allows reflections; the nearest [`QualityTier::max_mirrors`] win.
+    /// Each reflection is a full scene draw from the reflected view
+    /// (oblique-clipped at the plane, winding flipped) in the frame's
+    /// own format — so under post-processing it is linear HDR and the
+    /// composite tonemaps it once, with the frame; post-processing
+    /// itself never runs inside a reflection. Shadows and fog come
+    /// along through the ordinary layer pass: cascades refit to the
+    /// reflected view (and the main pass refits them back), and fog
+    /// distances measure the true eye → surface → object path because
+    /// the reflected eye is the shader's camera.
+    ///
+    /// Mirror-in-mirror recursion is one level deep: with several
+    /// active mirrors, a preliminary round renders each reflection
+    /// without mirror surfaces, then a second round re-renders each
+    /// with the other mirrors' quads (sampling the preliminary
+    /// textures) drawn in. A lone mirror never draws itself.
+    #[cfg(feature = "world")]
+    fn render_mirrors(
+        &self,
+        scene: &GpuScene,
+        view: &View,
+        format: wgpu::TextureFormat,
+        width: u32,
+        height: u32,
+    ) -> Option<MirrorFrame> {
+        use unity_render_core::world::Mirror;
+        let mirrors = scene.mirrors.borrow().clone();
+        if !mirrors.iter().any(|m| m.enabled && m.is_usable()) {
+            return None;
+        }
+        let tier = self.quality.get();
+        let mut frame = MirrorFrame {
+            reflected: Vec::new(),
+            reflections: 0,
+            draw_calls: 0,
+            triangles: 0,
+        };
+        if !self.mirrors_enabled.get() || tier.max_mirrors() == 0 {
+            return Some(frame);
+        }
+        // Candidates: facing the eye, in range, with a reflected view.
+        let mut candidates: Vec<(usize, f32, View)> = mirrors
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.enabled && m.is_usable())
+            .filter_map(|(index, m)| {
+                let dist = math::length(math::sub(m.center, view.eye));
+                if m.max_distance > 0.0 && dist > m.max_distance {
+                    return None;
+                }
+                m.reflected_view(view).map(|v| (index, dist, v))
+            })
+            .collect();
+        candidates.sort_by(|a, b| a.1.total_cmp(&b.1));
+        candidates.truncate(tier.max_mirrors());
+        candidates.sort_by_key(|(index, _, _)| *index);
+        if candidates.is_empty() {
+            return Some(frame);
+        }
+        frame.reflected = candidates
+            .iter()
+            .enumerate()
+            .map(|(slot, (index, _, _))| (*index, slot))
+            .collect();
+
+        let rounds = if candidates.len() > 1 { 2 } else { 1 };
+        for round in 0..rounds {
+            for (slot, (index, _, reflected)) in candidates.iter().enumerate() {
+                let mirror = mirrors[*index];
+                let ceiling = tier.mirror_resolution();
+                let res_w = if mirror.resolution == 0 {
+                    ceiling
+                } else {
+                    mirror.resolution.min(ceiling)
+                }
+                .max(16);
+                let res_h =
+                    ((res_w as f32 * height as f32 / width.max(1) as f32).round() as u32).max(16);
+                self.ensure_mirror_target(slot, (res_w, res_h), format);
+                let (color_view, depth_view) = {
+                    let targets = self.mirror_targets.borrow();
+                    (targets[slot].view.clone(), targets[slot].depth_view.clone())
+                };
+                let mut clear = true;
+                if mirror.layer_mask & Mirror::LAYER_WORLD != 0 {
+                    let stats = self.draw_layer_pass(
+                        scene,
+                        reflected,
+                        RenderLayer::World,
+                        &color_view,
+                        format,
+                        &depth_view,
+                        clear,
+                        true,
+                    );
+                    frame.draw_calls += stats.draw_calls;
+                    frame.triangles += stats.triangles;
+                    clear = false;
+                }
+                if mirror.layer_mask & Mirror::LAYER_UI != 0 && scene.has_ui_layer {
+                    let stats = self.draw_layer_pass(
+                        scene,
+                        reflected,
+                        RenderLayer::Ui,
+                        &color_view,
+                        format,
+                        &depth_view,
+                        clear,
+                        true,
+                    );
+                    frame.draw_calls += stats.draw_calls;
+                    frame.triangles += stats.triangles;
+                    clear = false;
+                }
+                if clear {
+                    // The mask asked for nothing this scene has: still
+                    // clear, so the surface shows the frame clear colour
+                    // rather than last frame's reflection.
+                    self.clear_target(&color_view, &depth_view);
+                }
+                frame.reflections += 1;
+                if round == 1 {
+                    // One recursion level: the other mirrors' surfaces,
+                    // sampling their preliminary-round textures, drawn
+                    // into this reflection from its virtual eye.
+                    let mut quad_stats = FrameStats::default();
+                    self.draw_mirror_quads(
+                        scene,
+                        reflected,
+                        &color_view,
+                        format,
+                        &depth_view,
+                        &frame,
+                        Some(*index),
+                        &mut quad_stats,
+                    );
+                    frame.draw_calls += quad_stats.draw_calls;
+                    frame.triangles += quad_stats.triangles;
+                }
+            }
+        }
+        Some(frame)
+    }
+
+    /// Clear a colour+depth target pair to the frame clear colour.
+    #[cfg(feature = "world")]
+    fn clear_target(&self, color: &wgpu::TextureView, depth: &wgpu::TextureView) {
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("mirror clear"),
+            });
+        encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("mirror clear"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: color,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color {
+                        r: 0.05,
+                        g: 0.05,
+                        b: 0.06,
+                        a: 1.0,
+                    }),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: depth,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.0),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        self.queue.submit(Some(encoder.finish()));
+    }
+
+    /// Draw every enabled mirror's surface quad into `color`/`depth`
+    /// (loading both), sampling the reflection textures `frame`
+    /// rendered. Mirrors without a reflection this frame — Low tier,
+    /// mirrors off, out of range, beyond the tier's count cap, or seen
+    /// from behind — draw the dark fallback surface instead, so the
+    /// mirror remains an object in the world. `exclude` skips one
+    /// mirror (a reflection never draws its own surface).
+    ///
+    /// The quads are opaque and depth-writing, drawn after the world
+    /// pass: they occlude and are occluded like world geometry, and
+    /// the 3D UI / screen-space UI drawn afterwards stays on top.
+    /// Transparent world geometry in front of a mirror was blended
+    /// before the quad draws, so it does not tint the reflection — the
+    /// same ordering limit an opaque mirror mesh in the world pass
+    /// would have if it sorted with the opaque phase.
+    #[cfg(feature = "world")]
+    #[allow(clippy::too_many_arguments)]
+    fn draw_mirror_quads(
+        &self,
+        scene: &GpuScene,
+        view: &View,
+        color: &wgpu::TextureView,
+        format: wgpu::TextureFormat,
+        depth: &wgpu::TextureView,
+        frame: &MirrorFrame,
+        exclude: Option<usize>,
+        stats: &mut FrameStats,
+    ) {
+        let mirrors = scene.mirrors.borrow().clone();
+        let world = world_globals_for(scene, self.quality.get().max_lights());
+        let pipeline = self.mirror_pipeline(format);
+        for (index, mirror) in mirrors.iter().enumerate() {
+            if !mirror.enabled || !mirror.is_usable() || exclude == Some(index) {
+                continue;
+            }
+            let slot = frame
+                .reflected
+                .iter()
+                .find(|(i, _)| *i == index)
+                .map(|(_, slot)| *slot);
+            let has_reflection = slot.is_some() && mirror.signed_distance(view.eye) > 0.0;
+            let uniform = MirrorUniform {
+                view_proj: view.view_projection,
+                eye: [
+                    view.eye[0],
+                    view.eye[1],
+                    view.eye[2],
+                    mirror.intensity.max(0.0),
+                ],
+                tint: [
+                    mirror.tint[0],
+                    mirror.tint[1],
+                    mirror.tint[2],
+                    if has_reflection { 1.0 } else { 0.0 },
+                ],
+                normal: {
+                    let n = mirror.unit_normal();
+                    [n[0], n[1], n[2], 0.0]
+                },
+                fog_color: world.fog_color,
+                fog_params: world.fog_params,
+            };
+            self.queue
+                .write_buffer(&self.mirror_uniform_buffer, 0, bytemuck::bytes_of(&uniform));
+            self.queue.write_buffer(
+                &self.mirror_vertex_buffer,
+                0,
+                bytemuck::cast_slice(&mirror.corners()),
+            );
+            let group = match slot {
+                Some(slot) if has_reflection => self.mirror_targets.borrow()[slot].group.clone(),
+                _ => self.mirror_dummy_group.clone(),
+            };
+            let mut encoder = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("mirror surface"),
+                });
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("mirror surface"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: color,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: depth,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_pipeline(&pipeline);
+                pass.set_bind_group(0, &group, &[]);
+                pass.set_vertex_buffer(0, self.mirror_vertex_buffer.slice(..));
+                pass.set_index_buffer(
+                    self.mirror_index_buffer.slice(..),
+                    wgpu::IndexFormat::Uint32,
+                );
+                pass.draw_indexed(0..6, 0, 0..1);
+            }
+            self.queue.submit(Some(encoder.finish()));
+            stats.mirror_quads += 1;
+            stats.draw_calls += 1;
+            stats.triangles += 2;
+        }
+    }
+
+    /// The mirror surface pipeline for `format`, built on first use.
+    /// Double-sided (the shader darkens the back face), opaque,
+    /// depth-tested and depth-writing like world geometry.
+    #[cfg(feature = "world")]
+    fn mirror_pipeline(&self, format: wgpu::TextureFormat) -> wgpu::RenderPipeline {
+        if let Some(pipeline) = self.mirror_pipelines.borrow().get(&format) {
+            return pipeline.clone();
+        }
+        let targets = [Some(wgpu::ColorTargetState {
+            format,
+            blend: Some(wgpu::BlendState::REPLACE),
+            write_mask: wgpu::ColorWrites::ALL,
+        })];
+        let vlayout = [Some(wgpu::VertexBufferLayout {
+            array_stride: 12,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &[wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x3,
+                offset: 0,
+                shader_location: 0,
+            }],
+        })];
+        let pipeline = self
+            .device
+            .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("mirror surface"),
+                layout: Some(&self.mirror_pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &self.mirror_module,
+                    entry_point: Some(shaders::MIRROR_VERTEX),
+                    compilation_options: Default::default(),
+                    buffers: &vlayout,
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &self.mirror_module,
+                    entry_point: Some(shaders::MIRROR_FRAGMENT),
+                    compilation_options: Default::default(),
+                    targets: &targets,
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    cull_mode: None,
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState::default(),
+                }),
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            });
+        self.mirror_pipelines
+            .borrow_mut()
+            .insert(format, pipeline.clone());
+        pipeline
+    }
+
+    /// Ensure cached reflection target `slot` matches `(size, format)`,
+    /// rebuilding it (with its bind group) when it does not.
+    #[cfg(feature = "world")]
+    fn ensure_mirror_target(&self, slot: usize, size: (u32, u32), format: wgpu::TextureFormat) {
+        let mut targets = self.mirror_targets.borrow_mut();
+        if let Some(existing) = targets.get(slot) {
+            if existing.size == size && existing.format == format {
+                return;
+            }
+        }
+        let make = |label: &str, format: wgpu::TextureFormat| {
+            let tex = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width: size.0.max(1),
+                    height: size.1.max(1),
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            });
+            let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+            (tex, view)
+        };
+        let (texture, view) = make("mirror reflection", format);
+        let (depth, depth_view) = make("mirror reflection depth", DEPTH_FORMAT);
+        let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("mirror reflection"),
+            layout: &self.mirror_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.mirror_uniform_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&self.clamp_sampler),
+                },
+            ],
+        });
+        let target = MirrorTarget {
+            size,
+            format,
+            _texture: texture,
+            view,
+            _depth: depth,
+            depth_view,
+            group,
+        };
+        if slot < targets.len() {
+            targets[slot] = target;
+        } else {
+            targets.push(target);
+        }
     }
 
     /// Cached post-processing pipeline for one entry point and target
@@ -6135,11 +6835,12 @@ impl Renderer {
         format: wgpu::TextureFormat,
         mode: ShaderMode,
         additive: bool,
+        mirrored: bool,
     ) -> wgpu::RenderPipeline {
         if let Some(pipeline) = self
             .terrain_pipelines
             .borrow()
-            .get(&(format, mode, additive))
+            .get(&(format, mode, additive, mirrored))
         {
             return pipeline.clone();
         }
@@ -6162,7 +6863,13 @@ impl Renderer {
                 },
                 primitive: wgpu::PrimitiveState {
                     topology: wgpu::PrimitiveTopology::TriangleList,
-                    front_face: wgpu::FrontFace::Ccw,
+                    // Flipped in the mirror reflection pass, like the
+                    // mesh pipelines (see `pipelines`).
+                    front_face: if mirrored {
+                        wgpu::FrontFace::Cw
+                    } else {
+                        wgpu::FrontFace::Ccw
+                    },
                     cull_mode: Some(wgpu::Face::Back),
                     ..Default::default()
                 },
@@ -6208,7 +6915,7 @@ impl Renderer {
             });
         self.terrain_pipelines
             .borrow_mut()
-            .insert((format, mode, additive), pipeline.clone());
+            .insert((format, mode, additive, mirrored), pipeline.clone());
         pipeline
     }
 
@@ -7611,6 +8318,13 @@ pub struct GpuScene {
     /// carried an effective global volume profile.
     #[cfg(feature = "world")]
     post_process: Option<unity_render_core::world::PostProcess>,
+    /// Planar mirrors captured at upload, plus any added at runtime
+    /// through [`GpuScene::add_mirror`]. Behind a `RefCell` like the
+    /// trail histories: the frame loop holds `&GpuScene`, and a caller
+    /// (a world script translating `VRCMirrorReflection`, a game) may
+    /// add, move or toggle mirrors between frames.
+    #[cfg(feature = "world")]
+    mirrors: RefCell<Vec<unity_render_core::world::Mirror>>,
     /// One bind group per baked lightmap page, in page order; empty without the `world`
     /// feature or when the input carried no lightmaps.
     lightmap_groups: Vec<wgpu::BindGroup>,
@@ -7684,6 +8398,69 @@ impl GpuScene {
     #[cfg(feature = "world")]
     pub fn post_process(&self) -> Option<unity_render_core::world::PostProcess> {
         self.post_process
+    }
+
+    /// How many planar mirrors this scene carries (enabled or not).
+    #[cfg(feature = "world")]
+    pub fn mirror_count(&self) -> usize {
+        self.mirrors.borrow().len()
+    }
+
+    /// A snapshot of the scene's mirrors, in index order.
+    #[cfg(feature = "world")]
+    pub fn mirrors(&self) -> Vec<unity_render_core::world::Mirror> {
+        self.mirrors.borrow().clone()
+    }
+
+    /// Add a mirror at runtime, returning its index for the setters
+    /// below. This is how a caller that interprets an authored mirror
+    /// component (VRChat's `VRCMirrorReflection` in the future
+    /// `vrc-render`) supplies the generic plane the renderer reflects
+    /// in; mirrors present in the loaded scene model arrive the same
+    /// way at upload.
+    #[cfg(feature = "world")]
+    pub fn add_mirror(&self, mirror: unity_render_core::world::Mirror) -> usize {
+        let mut mirrors = self.mirrors.borrow_mut();
+        mirrors.push(mirror);
+        mirrors.len() - 1
+    }
+
+    /// Replace mirror `index` wholesale (move it, resize it, retint
+    /// it). Out-of-range indices are ignored so a stale handle cannot
+    /// panic the frame loop.
+    #[cfg(feature = "world")]
+    pub fn set_mirror(&self, index: usize, mirror: unity_render_core::world::Mirror) {
+        if let Some(slot) = self.mirrors.borrow_mut().get_mut(index) {
+            *slot = mirror;
+        }
+    }
+
+    /// Enable or disable mirror `index`: disabled draws neither the
+    /// surface nor a reflection. Out-of-range indices are ignored.
+    #[cfg(feature = "world")]
+    pub fn set_mirror_enabled(&self, index: usize, enabled: bool) {
+        if let Some(slot) = self.mirrors.borrow_mut().get_mut(index) {
+            slot.enabled = enabled;
+        }
+    }
+
+    /// Remove mirror `index`, shifting later indices down. Returns
+    /// whether anything was removed.
+    #[cfg(feature = "world")]
+    pub fn remove_mirror(&self, index: usize) -> bool {
+        let mut mirrors = self.mirrors.borrow_mut();
+        if index < mirrors.len() {
+            mirrors.remove(index);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Remove every mirror from the scene.
+    #[cfg(feature = "world")]
+    pub fn clear_mirrors(&self) {
+        self.mirrors.borrow_mut().clear();
     }
 
     /// Number of uploaded terrains.
@@ -10111,5 +10888,172 @@ mod tests {
         let medium = render(&renderer, Some(bloom));
         assert!(renderer.last_stats().post_process_draws > 1);
         assert!(mean(&medium) > mean(&base));
+    }
+
+    /// Phase 4-3: a planar mirror reflects the scene in front of it
+    /// (oblique-clipped at the plane, so geometry behind it never
+    /// leaks in), the tier gates the reflection, the runtime API adds
+    /// and toggles mirrors, several mirrors recurse one level, and
+    /// post-processing composites over the reflection exactly once.
+    #[cfg(feature = "world")]
+    #[test]
+    fn planar_mirror_reflects_the_scene_in_front_of_it() {
+        use unity_render_core::world::Mirror;
+        let Ok(renderer) = Renderer::new() else {
+            return; // skip if no GPU adapter on CI
+        };
+        // Eye at [0, 1, 4] looking at the mirror plane z = -2.
+        let camera = Camera {
+            target: [0.0, 1.0, -2.0],
+            yaw: 0.0,
+            pitch: 0.0,
+            distance: 6.0,
+            fov: std::f32::consts::FRAC_PI_4,
+            near: 0.1,
+            far: 500.0,
+            ..Default::default()
+        };
+        // A red cube in front of the mirror (right of centre) and a
+        // green cube behind it (left). The red cube's reflection lands
+        // near pixel (89, 64) of a 128x128 frame, clear of its direct
+        // image at the right edge; the green cube would land near
+        // (35, 64) if the oblique clipping let it through.
+        let scene = |with_mirror: bool| {
+            let mut scene = RenderScene {
+                name: "mirror".into(),
+                materials: vec![
+                    Material {
+                        color: [1.0, 0.0, 0.0, 1.0],
+                        unlit: true,
+                        ..Default::default()
+                    },
+                    Material {
+                        color: [0.0, 1.0, 0.0, 1.0],
+                        unlit: true,
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            };
+            let cube = |material: usize, pos: [f32; 3]| {
+                primitives::make_mesh(
+                    Primitive::Cube,
+                    material,
+                    Mat4::from_trs(pos, [0.0, 0.0, 0.0, 1.0], [0.8, 0.8, 0.8]),
+                )
+            };
+            scene.meshes.push(cube(0, [1.3, 1.0, 0.0]));
+            scene.meshes.push(cube(1, [-0.9, 1.0, -4.0]));
+            if with_mirror {
+                scene.world.mirrors.push(Mirror::new(
+                    [0.0, 1.0, -2.0],
+                    [0.0, 0.0, 1.0],
+                    [3.0, 3.0],
+                ));
+            }
+            scene
+        };
+        let at = |pixels: &[u8], x: usize, y: usize| {
+            let i = (y * 128 + x) * 4;
+            [pixels[i], pixels[i + 1], pixels[i + 2]]
+        };
+        let render = |renderer: &Renderer, scene: &RenderScene| {
+            let gpu = renderer.upload(scene).unwrap();
+            renderer.render(&gpu, &camera, 0.0, 128, 128).unwrap()
+        };
+
+        // Baseline without a mirror: nothing red at the reflection spot.
+        renderer.set_quality(QualityTier::Medium);
+        let bare = render(&renderer, &scene(false));
+        assert!(
+            at(&bare, 89, 64)[0] < 80,
+            "no mirror, no reflection: {:?} centre {:?} right {:?}",
+            at(&bare, 89, 64),
+            at(&bare, 64, 64),
+            at(&bare, 114, 64)
+        );
+        assert_eq!(renderer.last_stats().mirror_reflections, 0);
+        assert_eq!(renderer.last_stats().mirror_quads, 0);
+
+        // With the mirror at Medium: the red cube reflects, the green
+        // cube behind the plane does not leak through.
+        let mirrored = render(&renderer, &scene(true));
+        let stats = renderer.last_stats();
+        assert_eq!(stats.mirror_reflections, 1);
+        assert_eq!(stats.mirror_quads, 1);
+        assert!(
+            at(&mirrored, 89, 64)[0] > 180,
+            "red cube reflected: {:?}",
+            at(&mirrored, 89, 64)
+        );
+        assert!(
+            at(&mirrored, 35, 64)[1] < 80,
+            "behind-mirror geometry clipped: {:?}",
+            at(&mirrored, 35, 64)
+        );
+
+        // Low tier: no reflection pass, the surface is the dark fallback.
+        renderer.set_quality(QualityTier::Low);
+        let low = render(&renderer, &scene(true));
+        assert_eq!(renderer.last_stats().mirror_reflections, 0);
+        assert_eq!(renderer.last_stats().mirror_quads, 1);
+        assert!(at(&low, 89, 64)[0] < 80, "Low shows no reflection");
+
+        // A layer mask that excludes the world reflects only the clear
+        // colour, but still renders (and counts) the pass.
+        renderer.set_quality(QualityTier::Medium);
+        let mut masked = scene(true);
+        masked.world.mirrors[0].layer_mask = Mirror::LAYER_UI;
+        let masked_px = render(&renderer, &masked);
+        assert_eq!(renderer.last_stats().mirror_reflections, 1);
+        assert!(at(&masked_px, 89, 64)[0] < 80, "world layer masked out");
+
+        // Runtime API: add a mirror to a scene uploaded without one,
+        // toggle it off (no surface at all) and back on.
+        let gpu = renderer.upload(&scene(false)).unwrap();
+        assert_eq!(gpu.mirror_count(), 0);
+        let index = gpu.add_mirror(Mirror::new([0.0, 1.0, -2.0], [0.0, 0.0, 1.0], [3.0, 3.0]));
+        let px = renderer.render(&gpu, &camera, 0.0, 128, 128).unwrap();
+        assert!(at(&px, 89, 64)[0] > 180, "runtime-added mirror reflects");
+        gpu.set_mirror_enabled(index, false);
+        let px = renderer.render(&gpu, &camera, 0.0, 128, 128).unwrap();
+        assert_eq!(renderer.last_stats().mirror_quads, 0);
+        assert!(at(&px, 89, 64)[0] < 80, "disabled mirror draws nothing");
+        gpu.set_mirror_enabled(index, true);
+        renderer.set_mirrors_enabled(false);
+        let px = renderer.render(&gpu, &camera, 0.0, 128, 128).unwrap();
+        assert_eq!(renderer.last_stats().mirror_reflections, 0);
+        assert_eq!(renderer.last_stats().mirror_quads, 1, "fallback surface");
+        assert!(at(&px, 89, 64)[0] < 80, "mirrors off shows no reflection");
+        renderer.set_mirrors_enabled(true);
+        assert!(gpu.remove_mirror(index));
+        assert_eq!(gpu.mirror_count(), 0);
+
+        // Two mirrors: a preliminary round plus the one-level recursion
+        // round is four reflection passes, and both surfaces draw.
+        let mut two = scene(true);
+        two.world
+            .mirrors
+            .push(Mirror::new([-2.5, 1.0, -2.0], [0.0, 0.0, 1.0], [1.5, 3.0]));
+        let _ = render(&renderer, &two);
+        assert_eq!(renderer.last_stats().mirror_reflections, 4);
+        assert_eq!(renderer.last_stats().mirror_quads, 2);
+
+        // Post-processing composites over the HDR reflection once: the
+        // reflection is still there, tonemapped, with one composite.
+        renderer.set_quality(QualityTier::High);
+        let mut post = scene(true);
+        post.world.post_process = Some(unity_render_core::world::PostProcess {
+            tonemapper: unity_render_core::world::Tonemapper::Aces,
+            ..Default::default()
+        });
+        let px = render(&renderer, &post);
+        assert_eq!(renderer.last_stats().mirror_reflections, 1);
+        assert_eq!(renderer.last_stats().post_process_draws, 1);
+        assert!(
+            at(&px, 89, 64)[0] > 100 && at(&px, 89, 64)[0] < 255,
+            "reflection tonemapped once: {:?}",
+            at(&px, 89, 64)
+        );
     }
 }

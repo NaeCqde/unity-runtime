@@ -109,6 +109,18 @@ pub const POST_BLOOM_UP: &str = "fs_bloom_up";
 #[cfg(feature = "world")]
 pub const POST_COMPOSITE: &str = "fs_composite";
 
+/// The planar mirror surface shader (`mirror.wgsl`): projective sampling
+/// of the reflection texture. Only compiled with the `world` feature.
+#[cfg(feature = "world")]
+pub const MIRROR: &str = include_str!("mirror.wgsl");
+
+/// Mirror surface vertex entry point.
+#[cfg(feature = "world")]
+pub const MIRROR_VERTEX: &str = "vs_mirror";
+/// Mirror surface fragment entry point.
+#[cfg(feature = "world")]
+pub const MIRROR_FRAGMENT: &str = "fs_mirror";
+
 /// The particle billboard/instanced-mesh shader (`particle.wgsl`):
 /// `ParticleSystem` particles simulated by `unity-scene`. Only compiled
 /// with the `world` feature.
@@ -308,6 +320,33 @@ impl QualityTier {
         }
     }
 
+    /// The planar-mirror reflection resolution ceiling (texture width in
+    /// texels; the height follows the frame aspect), and the default for
+    /// a mirror that asks for none. Zero at Low: a mirror is a whole
+    /// extra scene draw, exactly the kind of cost the Low tier exists to
+    /// refuse, so the surface falls back to a dark tint there. Medium
+    /// reflects at 512, High at 1024; an authored resolution may ask for
+    /// less, never more than the ceiling.
+    pub fn mirror_resolution(self) -> u32 {
+        match self {
+            QualityTier::Low => 0,
+            QualityTier::Medium => 512,
+            QualityTier::High => 1024,
+        }
+    }
+
+    /// How many mirrors one frame may render reflections for (the nearest
+    /// ones win; the rest draw the fallback surface). Each is a full
+    /// scene draw plus its shadow cascades, so the cap is small even at
+    /// High. Zero at Low, matching [`QualityTier::mirror_resolution`].
+    pub fn max_mirrors(self) -> usize {
+        match self {
+            QualityTier::Low => 0,
+            QualityTier::Medium => 2,
+            QualityTier::High => 4,
+        }
+    }
+
     /// The fragment shader this tier reproduces with by default: lite at Low and Medium, PBR at High.
     pub fn default_shader_mode(self) -> ShaderMode {
         match self {
@@ -370,6 +409,12 @@ mod quality_tier_tests {
         assert_eq!(QualityTier::Low.max_particles(), 256);
         assert_eq!(QualityTier::Medium.max_particles(), 2000);
         assert_eq!(QualityTier::High.max_particles(), 10000);
+        assert_eq!(QualityTier::Low.mirror_resolution(), 0);
+        assert_eq!(QualityTier::Medium.mirror_resolution(), 512);
+        assert_eq!(QualityTier::High.mirror_resolution(), 1024);
+        assert_eq!(QualityTier::Low.max_mirrors(), 0);
+        assert_eq!(QualityTier::Medium.max_mirrors(), 2);
+        assert_eq!(QualityTier::High.max_mirrors(), 4);
     }
 
     #[test]
