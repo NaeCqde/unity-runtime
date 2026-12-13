@@ -22,7 +22,21 @@
 //!   the light's own shadow type, strength, bias, normal bias and resolution setting are
 //!   honoured under that ceiling. A fully baked directional contributes neither direct light
 //!   nor a shadow map (both are in the lightmaps), and a mixed directional's baked shadow
-//!   mask replaces the realtime cascade for lightmapped receivers.
+//!   mask replaces the realtime cascade for lightmapped receivers. The key light's
+//!   `m_ShadowAngle` widens the cascade PCF tap spacing.
+//! - **Spot / point shadows** (`world` feature): extra spot lights render a 2D
+//!   perspective shadow map and extra point lights a six-face (cube) shadow map,
+//!   sampled with PCF in both mesh shaders and both terrain shaders (3x3 in PBR,
+//!   2x2 in lite, one tap for hard shadows), honouring each light's strength, bias,
+//!   normal bias, near plane, resolution request and `m_ShadowRadius` soft-filter
+//!   width. The tier caps how many may cast at once (Low none, Medium two spot and
+//!   one point, High four spot and two point) and their resolution ceilings; slots
+//!   are assigned per frame by priority (intensity and camera distance), so a
+//!   brighter or nearer caster wins a slot over a dimmer or farther one. Fully
+//!   baked lights never enter the extra-light loop, so they cast nothing either.
+//!   Mirror reflections re-render the same maps through the world pass, and
+//!   post-processing composites the already-shadowed HDR frame, so both stay
+//!   consistent without extra work.
 //! - **Reflection / light probes**: each object samples the reflection probe whose
 //!   influence box contains it (selected per object by `unity-scene` at upload; the batch
 //!   key carries the probe like the lightmap page) for environment specular in both
@@ -87,6 +101,13 @@ pub const OFFSCREEN_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unor
 pub(crate) const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 /// The most shadow cascades the shaders and the shadow texture array carry.
 pub const MAX_SHADOW_CASCADES: usize = 4;
+/// The most spot shadow maps (slots) the shaders and the spot shadow texture
+/// array carry; the quality tier caps how many are used at once.
+pub const MAX_SPOT_SHADOWS: usize = 4;
+/// The most point shadow maps (slots) the shaders and the point shadow
+/// texture array carry, six cube faces per slot; the quality tier caps how
+/// many are used at once.
+pub const MAX_POINT_SHADOWS: usize = 2;
 /// The Medium tier's per-cascade shadow resolution; kept as the named default size.
 pub const SHADOW_SIZE: u32 = 1024;
 /// The stride of the core's interleaved vertex stream: `position, normal, tangent, uv`.
@@ -268,6 +289,10 @@ pub struct FrameStats {
     /// Skybox background draws this frame (one per world pass that cleared
     /// with a skybox present, mirror reflections included).
     pub skybox_draws: u32,
+    /// Spot/point shadow-map depth passes rendered this frame (one per spot
+    /// slot, six per point slot, mirror reflections included); zero at
+    /// [`QualityTier::Low`] or with no positional shadow caster in range.
+    pub positional_shadow_passes: u32,
 }
 
 /// The per-frame constants: the view, the key light and its shadow cascades. The layout
@@ -285,7 +310,8 @@ struct Globals {
     params: [f32; 4],
     /// `x` = shadow texel size, `y` = depth bias, `z` = shadows on, `w` = shadow strength.
     shadow: [f32; 4],
-    /// `x` = cascade count, `y` = normal bias in texels, `z` = soft shadows, `w` unused.
+    /// `x` = cascade count, `y` = normal bias in texels, `z` = soft shadows,
+    /// `w` = PCF tap spacing in texels (from the key light's shadow angle).
     shadow_params: [f32; 4],
     /// `rgb` = key light colour times intensity, `w` unused.
     key_color: [f32; 4],
@@ -293,6 +319,9 @@ struct Globals {
     cascade_splits: [f32; 4],
     /// World-space texel size of each cascade.
     cascade_texel: [f32; 4],
+    /// One light view-projection per spot shadow-map slot; entries past the
+    /// assigned slots are unused.
+    spot_shadow_view_proj: [[f32; 16]; MAX_SPOT_SHADOWS],
     /// Scene lights and fog; zero when the input carried none.
     world: WorldGlobals,
 }
@@ -315,6 +344,10 @@ struct ShadowSettings {
     near_plane: f32,
     /// Texels the light asks for, before the quality tier's ceiling; `None` inherits.
     requested_resolution: Option<u32>,
+    /// Soft-shadow filter radius in world units (Unity `m_ShadowRadius`, point/spot).
+    radius: f32,
+    /// Soft-shadow cone angle in degrees (Unity `m_ShadowAngle`, directional).
+    angle: f32,
     /// Mixed bake mode: lightmapped receivers read the baked shadow mask instead of the
     /// realtime cascades.
     mixed: bool,
@@ -349,6 +382,8 @@ impl KeyLight {
                 normal_bias: 0.4,
                 near_plane: 0.2,
                 requested_resolution: None,
+                radius: 0.0,
+                angle: 0.0,
                 mixed: false,
             },
         }
@@ -371,6 +406,8 @@ impl KeyLight {
                 normal_bias: 0.4,
                 near_plane: 0.2,
                 requested_resolution: None,
+                radius: 0.0,
+                angle: 0.0,
                 mixed: false,
             },
         }
@@ -503,7 +540,16 @@ pub(crate) struct WorldGlobals {
     pub(crate) lights_cone: [[f32; 4]; MAX_LIGHTS],
     /// `xyz` forward axis of each light in world space, `w` unused.
     pub(crate) lights_forward: [[f32; 4]; MAX_LIGHTS],
-    /// `x` light count, `yzw` unused.
+    /// Per-light shadow record: `x` shadow-map slot assigned this frame (-1 =
+    /// none), `y` shadow strength, `z` depth bias, `w` soft flag (-1 = casts
+    /// nothing, 0 = hard, 1 = soft PCF).
+    pub(crate) lights_shadow: [[f32; 4]; MAX_LIGHTS],
+    /// Per-light shadow record, second half: `x` normal bias in shadow texels,
+    /// `y` shadow radius in world units (`m_ShadowRadius`), `z` shadow near
+    /// plane, `w` shadow far plane.
+    pub(crate) lights_shadow2: [[f32; 4]; MAX_LIGHTS],
+    /// `x` light count, `y` spot shadow texel size, `z` point shadow texel
+    /// size, `w` positional shadows enabled.
     pub(crate) count_and_flags: [f32; 4],
     /// `rgb` fog colour at full density, `w` enabled flag.
     pub(crate) fog_color: [f32; 4],
@@ -512,9 +558,16 @@ pub(crate) struct WorldGlobals {
 }
 
 impl WorldGlobals {
-    /// An all-zero world block: no extra lights and no fog.
+    /// An all-zero world block: no extra lights and no fog. The shadow slots
+    /// start at -1 (no shadow map) rather than the zeroed 0, so a block that
+    /// never went through per-frame slot assignment samples nothing.
     fn zeroed() -> WorldGlobals {
-        WorldGlobals::default()
+        let mut world = WorldGlobals::default();
+        for record in &mut world.lights_shadow {
+            record[0] = -1.0;
+            record[3] = -1.0;
+        }
+        world
     }
 }
 
@@ -1674,26 +1727,32 @@ impl Renderer {
                 count: None,
             }],
         });
-        // One depth texture array, one layer per shadow cascade.
+        // Depth texture arrays: one layer per directional shadow cascade
+        // (binding 0), one per spot shadow slot (binding 2) and six cube
+        // faces per point shadow slot (binding 3), sharing the comparison
+        // sampler at binding 1.
+        let depth_array_entry = |binding: u32| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Depth,
+                view_dimension: wgpu::TextureViewDimension::D2Array,
+                multisampled: false,
+            },
+            count: None,
+        };
         let shadow_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("shadow"),
             entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Depth,
-                        view_dimension: wgpu::TextureViewDimension::D2Array,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
+                depth_array_entry(0),
                 wgpu::BindGroupLayoutEntry {
                     binding: 1,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
                     count: None,
                 },
+                depth_array_entry(2),
+                depth_array_entry(3),
             ],
         });
 
@@ -2121,6 +2180,14 @@ impl Renderer {
                 wgpu::BindGroupEntry {
                     binding: 1,
                     resource: wgpu::BindingResource::Sampler(&shadow_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&dummy_shadow_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&dummy_shadow_view),
                 },
             ],
         });
@@ -3171,6 +3238,54 @@ impl Renderer {
                 })
             })
             .collect();
+        // Spot and point shadow maps, allocated like the cascades for the
+        // tier in effect at upload: one layer per spot slot, six cube faces
+        // per point slot, a token layer when the tier or the scene has no
+        // positional caster. Slots are assigned to lights per frame.
+        let (
+            (spot_shadow_resolution, spot_shadow_slots),
+            (point_shadow_resolution, point_shadow_slots),
+        ) = positional_shadow_allocation(scene, self.quality.get());
+        let make_shadow_array = |label: &str, resolution: u32, layers: usize| {
+            let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width: resolution,
+                    height: resolution,
+                    depth_or_array_layers: layers.max(1) as u32,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: DEPTH_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            });
+            let view = texture.create_view(&wgpu::TextureViewDescriptor {
+                dimension: Some(wgpu::TextureViewDimension::D2Array),
+                ..Default::default()
+            });
+            let layer_views: Vec<wgpu::TextureView> = (0..layers.max(1))
+                .map(|layer| {
+                    texture.create_view(&wgpu::TextureViewDescriptor {
+                        dimension: Some(wgpu::TextureViewDimension::D2),
+                        base_array_layer: layer as u32,
+                        array_layer_count: Some(1),
+                        ..Default::default()
+                    })
+                })
+                .collect();
+            (texture, view, layer_views)
+        };
+        let (spot_shadow_texture, spot_shadow_view, spot_shadow_layer_views) =
+            make_shadow_array("spot shadows", spot_shadow_resolution, spot_shadow_slots);
+        let (point_shadow_texture, point_shadow_view, point_shadow_layer_views) = make_shadow_array(
+            "point shadows",
+            point_shadow_resolution,
+            point_shadow_slots * 6,
+        );
         let shadow_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("shadow cascades"),
             layout: &self.shadow_layout,
@@ -3182,6 +3297,14 @@ impl Renderer {
                 wgpu::BindGroupEntry {
                     binding: 1,
                     resource: wgpu::BindingResource::Sampler(&self.shadow_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&spot_shadow_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&point_shadow_view),
                 },
             ],
         });
@@ -3386,6 +3509,8 @@ impl Renderer {
             world_lights_color,
             world_lights_cone,
             world_lights_forward,
+            world_lights_shadow,
+            world_lights_shadow2,
             world_fog,
         ) = pack_world_snapshot(scene);
 
@@ -3667,6 +3792,8 @@ impl Renderer {
                                 &world_lights_color,
                                 &world_lights_cone,
                                 &world_lights_forward,
+                                &world_lights_shadow,
+                                &world_lights_shadow2,
                                 &world_fog,
                                 self.quality.get().max_lights(),
                             ),
@@ -3919,9 +4046,17 @@ impl Renderer {
             _fallbacks: [white_srgb, white_linear, flat_normal],
             _shadow_view: shadow_view,
             shadow_layer_views,
+            _spot_shadow_view: spot_shadow_view,
+            spot_shadow_layer_views,
+            _point_shadow_view: point_shadow_view,
+            point_shadow_layer_views,
             shadow_group,
             shadow_resolution,
             shadow_cascades,
+            spot_shadow_resolution,
+            spot_shadow_slots,
+            point_shadow_resolution,
+            point_shadow_slots,
             key_light,
             bounds: scene.bounds(),
             #[cfg(feature = "world")]
@@ -3932,6 +4067,10 @@ impl Renderer {
             world_lights_cone,
             #[cfg(feature = "world")]
             world_lights_forward,
+            #[cfg(feature = "world")]
+            world_lights_shadow,
+            #[cfg(feature = "world")]
+            world_lights_shadow2,
             #[cfg(feature = "world")]
             world_fog,
             material_families,
@@ -3995,6 +4134,8 @@ impl Renderer {
             probe_groups,
             _probe_cube_views: probe_cube_views.into_iter().flatten().collect(),
             _shadow_texture: shadow_texture,
+            _spot_shadow_texture: spot_shadow_texture,
+            _point_shadow_texture: point_shadow_texture,
         })
     }
 
@@ -4796,10 +4937,31 @@ impl Renderer {
                 tier,
             )
         };
-        if cascades.count > 0 {
-            self.draw_shadows(scene, &cascades, view);
+        // Assign this frame's spot/point shadow slots by priority and render
+        // every shadow map (cascades plus positional views) before the colour
+        // pass samples them. The UI layer casts and receives none of them,
+        // matching the directional cascades; a mirror reflection pass runs
+        // this same world pass, so reflections carry the same shadows.
+        let positional = if is_ui {
+            PositionalShadowPlan::empty()
+        } else {
+            positional_shadow_plan(scene, view.eye, tier)
+        };
+        if cascades.count > 0 || positional.pass_count() > 0 {
+            self.draw_shadows(scene, &cascades, &positional, view);
         }
         let key = scene.key_light;
+        let mut world = world_globals_for(scene, tier.max_lights());
+        for (i, &slot) in positional.assignments.iter().enumerate() {
+            world.lights_shadow[i][0] = slot as f32;
+        }
+        world.count_and_flags[1] = 1.0 / scene.spot_shadow_resolution.max(1) as f32;
+        world.count_and_flags[2] = 1.0 / scene.point_shadow_resolution.max(1) as f32;
+        world.count_and_flags[3] = if positional.pass_count() > 0 {
+            1.0
+        } else {
+            0.0
+        };
         self.queue.write_buffer(
             &self.globals_buffer,
             0,
@@ -4820,12 +4982,16 @@ impl Renderer {
                     cascades.count as f32,
                     key.shadow.normal_bias.max(0.0),
                     if key.shadow.soft { 1.0 } else { 0.0 },
-                    0.0,
+                    // PCF tap spacing in texels: the authored shadow angle
+                    // (`m_ShadowAngle`, degrees) widens the baseline one-texel
+                    // spacing by a fifth of a texel per degree, capped at four.
+                    (1.0 + key.shadow.angle.max(0.0) * 0.2).clamp(1.0, 4.0),
                 ],
                 key_color: [key.color[0], key.color[1], key.color[2], 0.0],
                 cascade_splits: cascades.splits,
                 cascade_texel: cascades.texel_world,
-                world: world_globals_for(scene, tier.max_lights()),
+                spot_shadow_view_proj: positional.spot_matrices,
+                world,
             }),
         );
 
@@ -4833,7 +4999,10 @@ impl Renderer {
         let proj_y = vertical_projection_scale(&view.view_projection);
         let lod_settings = self.lod_settings.get();
 
-        let mut stats = FrameStats::default();
+        let mut stats = FrameStats {
+            positional_shadow_passes: positional.pass_count(),
+            ..FrameStats::default()
+        };
         let mut batch_plans: Vec<[(u32, u32); 3]> = Vec::with_capacity(scene.static_batches.len());
         let mut skinned_plans: Vec<(usize, u32)> = Vec::with_capacity(scene.skinned_meshes.len());
         #[cfg(feature = "world")]
@@ -8590,10 +8759,19 @@ impl Renderer {
         self.skinning_applied.set(Some(mode));
     }
 
-    /// Draw every shadow cascade of the key directional light, one depth pass per cascade
-    /// layer, using GPU instancing for static batches. The instance records are uploaded
-    /// once and shared by all cascades; only the light view-projection changes per pass.
-    fn draw_shadows(&self, scene: &GpuScene, cascades: &CascadeSet, view: &View) {
+    /// Draw every shadow map of one frame — the key directional light's cascades,
+    /// the assigned spot slots and the assigned point slots' six cube faces — one
+    /// depth pass per layer, using GPU instancing for static batches. The instance
+    /// records are uploaded once and shared by all views; only the light
+    /// view-projection and target layer change per pass, so terrain chunks and
+    /// tree instances cast into positional maps exactly as into the cascades.
+    fn draw_shadows(
+        &self,
+        scene: &GpuScene,
+        cascades: &CascadeSet,
+        positional: &PositionalShadowPlan,
+        view: &View,
+    ) {
         #[cfg(feature = "world")]
         let mut terrain_shadow_plans: Vec<TerrainPlan> = Vec::new();
         let mut batch_ranges: Vec<(u32, u32)> = Vec::with_capacity(scene.static_batches.len());
@@ -8707,14 +8885,43 @@ impl Renderer {
         }
 
         let instance_buf = self.instance_buffer.borrow();
+        // Every (light view-projection, target layer) pair this frame renders.
+        let mut shadow_views: Vec<([f32; 16], &wgpu::TextureView)> = Vec::new();
         for cascade in 0..cascades.count.min(scene.shadow_layer_views.len()) {
+            shadow_views.push((
+                cascades.matrices[cascade],
+                &scene.shadow_layer_views[cascade],
+            ));
+        }
+        for slot in 0..positional
+            .spot_count
+            .min(scene.spot_shadow_layer_views.len())
+        {
+            shadow_views.push((
+                positional.spot_matrices[slot],
+                &scene.spot_shadow_layer_views[slot],
+            ));
+        }
+        for (slot, faces) in positional
+            .point_matrices
+            .iter()
+            .enumerate()
+            .take(positional.point_count)
+        {
+            for (face, matrix) in faces.iter().enumerate() {
+                if let Some(layer) = scene.point_shadow_layer_views.get(slot * 6 + face) {
+                    shadow_views.push((*matrix, layer));
+                }
+            }
+        }
+        for (matrix, layer_view) in shadow_views {
             // Queue order matters: this write lands before the submit below it, and the
-            // next cascade's write after that submit, so each pass sees its own matrix.
+            // next view's write after that submit, so each pass sees its own matrix.
             self.queue.write_buffer(
                 &self.shadow_globals_buffer,
                 0,
                 bytemuck::bytes_of(&Globals {
-                    view_proj: cascades.matrices[cascade],
+                    view_proj: matrix,
                     cascade_view_proj: cascades.matrices,
                     light_dir: [
                         scene.key_light.dir[0],
@@ -8735,7 +8942,7 @@ impl Renderer {
                     label: Some("shadow cascade"),
                     color_attachments: &[],
                     depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                        view: &scene.shadow_layer_views[cascade],
+                        view: layer_view,
                         depth_ops: Some(wgpu::Operations {
                             load: wgpu::LoadOp::Clear(1.0),
                             store: wgpu::StoreOp::Store,
@@ -9196,9 +9403,11 @@ impl Default for GpuUguiRuntime {
     }
 }
 
-/// The four per-light arrays plus the fog record the shader block carries out of one scene.
+/// The six per-light arrays plus the fog record the shader block carries out of one scene.
 #[cfg(feature = "world")]
 type WorldSnapshot = (
+    Vec<[f32; 4]>,
+    Vec<[f32; 4]>,
     Vec<[f32; 4]>,
     Vec<[f32; 4]>,
     Vec<[f32; 4]>,
@@ -9206,15 +9415,21 @@ type WorldSnapshot = (
     [f32; 8],
 );
 
-/// Pack a scene's lights and fog into the four per-light arrays and the eight-float fog record the
+/// Pack a scene's lights and fog into the per-light arrays and the eight-float fog record the
 /// shader block carries. Pure on purpose: the upload path and the tests share this one function so
-/// the packing rules are verified without a GPU adapter.
+/// the packing rules are verified without a GPU adapter. The shadow records carry every
+/// spot/point caster's strength, bias, normal bias, radius and near/far planes; the slot
+/// component starts at -1 and is assigned per frame by priority. A fully baked light never
+/// reaches this packing (see the loop below), so it casts no shadow either.
 #[cfg(feature = "world")]
 fn pack_world_snapshot(scene: &unity_render_core::model::RenderScene) -> WorldSnapshot {
     let mut pos = Vec::new();
     let mut color = Vec::new();
     let mut cone = Vec::new();
     let mut forward = Vec::new();
+    let mut shadow = Vec::new();
+    let mut shadow2 = Vec::new();
+    let bounds = scene.bounds();
     // The key directional is shaded (and shadowed) through the key-light path, and a
     // fully baked light's direct contribution is already in the lightmaps; neither may
     // enter the extra-light loop or the scene would be lit twice.
@@ -9253,6 +9468,50 @@ fn pack_world_snapshot(scene: &unity_render_core::model::RenderScene) -> WorldSn
         ]);
         let f = light.forward();
         forward.push([f[0], f[1], f[2], 0.0]);
+        // Only spot and point lights cast through the positional shadow maps;
+        // an extra directional or rectangle light records "casts nothing".
+        let positional = matches!(
+            light.kind,
+            unity_render_core::world::LightKind::Spot | unity_render_core::world::LightKind::Point
+        );
+        let casts = positional && light.casts_shadows();
+        // The shadow camera's far plane: the light's range when it has one,
+        // else far enough to cover the whole scene from the light.
+        let far = if light.range > 0.0 {
+            light.range
+        } else {
+            let (min, max) = bounds;
+            let mut far = 1.0f32;
+            for x in [min[0], max[0]] {
+                for y in [min[1], max[1]] {
+                    for z in [min[2], max[2]] {
+                        far = far.max(math::length(math::sub([x, y, z], light.position)));
+                    }
+                }
+            }
+            far
+        }
+        .max(0.1);
+        let near = light.shadow.near_plane.clamp(0.01, far * 0.5);
+        shadow.push([
+            -1.0,
+            light.shadow.strength.clamp(0.0, 1.0),
+            // Unity's bias scaled into depth-buffer units, as for the cascades.
+            (light.shadow.bias * 0.024).clamp(0.0, 0.01),
+            if !casts {
+                -1.0
+            } else if light.shadow.shadow_type.is_soft() {
+                1.0
+            } else {
+                0.0
+            },
+        ]);
+        shadow2.push([
+            light.shadow.normal_bias.max(0.0),
+            light.shadow.radius.max(0.0),
+            near,
+            far,
+        ]);
     }
     let fog = &scene.world.fog;
     let mode = match fog.mode {
@@ -9271,16 +9530,19 @@ fn pack_world_snapshot(scene: &unity_render_core::model::RenderScene) -> WorldSn
         fog.linear_end,
         mode,
     ];
-    (pos, color, cone, forward, world_fog)
+    (pos, color, cone, forward, shadow, shadow2, world_fog)
 }
 
 /// Builds the shader block from already-packed arrays; shared by upload and the tests.
 #[cfg(feature = "world")]
+#[allow(clippy::too_many_arguments)]
 fn world_block_from_packed(
     pos: &[[f32; 4]],
     color: &[[f32; 4]],
     cone: &[[f32; 4]],
     forward: &[[f32; 4]],
+    shadow: &[[f32; 4]],
+    shadow2: &[[f32; 4]],
     fog: &[f32; 8],
     max_lights: usize,
 ) -> WorldGlobals {
@@ -9292,6 +9554,8 @@ fn world_block_from_packed(
     world.lights_color[..count].copy_from_slice(&color[..count]);
     world.lights_cone[..count].copy_from_slice(&cone[..count]);
     world.lights_forward[..count].copy_from_slice(&forward[..count]);
+    world.lights_shadow[..count].copy_from_slice(&shadow[..count]);
+    world.lights_shadow2[..count].copy_from_slice(&shadow2[..count]);
     world.count_and_flags[0] = count as f32;
     world.fog_color[..4].copy_from_slice(&fog[..4]);
     world.fog_params.copy_from_slice(&fog[4..8]);
@@ -9342,6 +9606,8 @@ fn key_light_for(scene: &RenderScene) -> KeyLight {
                     normal_bias: light.shadow.normal_bias,
                     near_plane: light.shadow.near_plane,
                     requested_resolution: light.shadow.requested_resolution(),
+                    radius: light.shadow.radius,
+                    angle: light.shadow.angle,
                     mixed: light.bake_mode.is_mixed(),
                 },
             };
@@ -9375,6 +9641,276 @@ fn shadow_allocation(key: &KeyLight, tier: QualityTier) -> (u32, usize) {
         .min(ceiling)
         .max(64);
     (resolution, cascades.min(MAX_SHADOW_CASCADES))
+}
+
+/// The spot/point shadow texture allocation for one scene at upload:
+/// `((spot resolution, spot slots), (point resolution, point slots))`. Slots
+/// are the tier's cap bounded by how many casters of each kind the scene
+/// carries (fully baked lights cast nothing, as everywhere); the resolution
+/// is the largest caster request under the tier's ceiling, or the ceiling
+/// itself when a caster inherits. A tier without positional shadows (or a
+/// scene without casters) allocates a token layer and no slots, like the
+/// cascades. Without the `world` feature there are no scene lights at all.
+fn positional_shadow_allocation(
+    scene: &RenderScene,
+    tier: QualityTier,
+) -> ((u32, usize), (u32, usize)) {
+    #[cfg(feature = "world")]
+    {
+        use unity_render_core::world::LightKind;
+        let allocate = |kind: LightKind, cap: usize, ceiling: u32, max_slots: usize| {
+            if cap == 0 || ceiling == 0 {
+                return (256, 0);
+            }
+            let mut casters = 0usize;
+            let mut resolution = 0u32;
+            for light in &scene.world.lights {
+                if light.kind != kind || !light.contributes_direct() || !light.casts_shadows() {
+                    continue;
+                }
+                casters += 1;
+                resolution = resolution.max(
+                    light
+                        .shadow
+                        .requested_resolution()
+                        .unwrap_or(ceiling)
+                        .min(ceiling),
+                );
+            }
+            if casters == 0 {
+                return (256, 0);
+            }
+            (resolution.max(64), casters.min(cap).min(max_slots))
+        };
+        (
+            allocate(
+                LightKind::Spot,
+                tier.spot_shadow_lights(),
+                tier.spot_shadow_resolution(),
+                MAX_SPOT_SHADOWS,
+            ),
+            allocate(
+                LightKind::Point,
+                tier.point_shadow_lights(),
+                tier.point_shadow_resolution(),
+                MAX_POINT_SHADOWS,
+            ),
+        )
+    }
+    #[cfg(not(feature = "world"))]
+    {
+        let _ = (scene, tier);
+        ((256, 0), (256, 0))
+    }
+}
+
+/// One frame's positional shadow assignment: which extra lights got a spot
+/// or point shadow-map slot, and the light view-projection of every assigned
+/// view (one per spot slot, six cube faces per point slot). Pure data,
+/// computed from the packed light arrays and the camera so the priority and
+/// fitting math is testable without a GPU adapter.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct PositionalShadowPlan {
+    /// Assigned slot per extra-light index, -1 for none.
+    assignments: [i32; MAX_LIGHTS],
+    /// Spot light view-projection per slot; entries past `spot_count` unused.
+    spot_matrices: [[f32; 16]; MAX_SPOT_SHADOWS],
+    spot_count: usize,
+    /// Point cube-face view-projections per slot (`+X, -X, +Y, -Y, +Z, -Z`);
+    /// entries past `point_count` unused.
+    point_matrices: [[[f32; 16]; 6]; MAX_POINT_SHADOWS],
+    point_count: usize,
+}
+
+impl PositionalShadowPlan {
+    fn empty() -> PositionalShadowPlan {
+        PositionalShadowPlan {
+            assignments: [-1; MAX_LIGHTS],
+            spot_matrices: [IDENTITY; MAX_SPOT_SHADOWS],
+            spot_count: 0,
+            point_matrices: [[IDENTITY; 6]; MAX_POINT_SHADOWS],
+            point_count: 0,
+        }
+    }
+
+    /// Depth passes this plan renders: one per spot slot, six per point slot.
+    fn pass_count(&self) -> u32 {
+        (self.spot_count + self.point_count * 6) as u32
+    }
+}
+
+/// The priority of one positional shadow caster for slot assignment: its
+/// luminance (colour times intensity, already packed) times shadow strength,
+/// discounted by camera distance relative to its range (an unlimited-range
+/// light discounts gently with absolute distance). Brighter and nearer
+/// casters win slots; the score only orders candidates of one kind.
+#[cfg(feature = "world")]
+fn positional_shadow_priority(color: [f32; 4], strength: f32, camera_distance: f32) -> f32 {
+    let luminance =
+        0.2126 * color[0].max(0.0) + 0.7152 * color[1].max(0.0) + 0.0722 * color[2].max(0.0);
+    let range = color[3];
+    let discount = if range > 0.0 {
+        1.0 + (camera_distance / range) * (camera_distance / range)
+    } else {
+        1.0 + camera_distance * 0.05
+    };
+    luminance * strength.clamp(0.0, 1.0) / discount
+}
+
+/// A spot light's shadow view-projection: a perspective camera at the light
+/// looking along its forward axis, with the outer cone angle as the field of
+/// view and the packed near/far planes.
+#[cfg(feature = "world")]
+fn spot_shadow_matrix(
+    position: [f32; 3],
+    forward: [f32; 3],
+    outer_cone_rad: f32,
+    near: f32,
+    far: f32,
+) -> [f32; 16] {
+    let forward = math::normalize(forward);
+    let forward = if math::length(forward) < 0.5 {
+        [0.0, 0.0, 1.0]
+    } else {
+        forward
+    };
+    let up_hint = if forward[1].abs() > 0.9 {
+        [0.0, 0.0, 1.0]
+    } else {
+        [0.0, 1.0, 0.0]
+    };
+    let view = Mat4::look_at(position, math::add(position, forward), up_hint);
+    let fov = outer_cone_rad.clamp(0.02, std::f32::consts::PI - 0.02);
+    Mat4::perspective(fov, 1.0, near, far).mul(&view).0
+}
+
+/// A point light's six cube-face shadow view-projections, in face order
+/// `+X, -X, +Y, -Y, +Z, -Z`, each a 90-degree perspective camera at the
+/// light. The up hints match the face axes the shaders reconstruct when
+/// sampling, so a receiver direction lands on the same texel the shadow
+/// pass wrote.
+#[cfg(feature = "world")]
+fn point_shadow_matrices(position: [f32; 3], near: f32, far: f32) -> [[f32; 16]; 6] {
+    let faces: [([f32; 3], [f32; 3]); 6] = [
+        ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+        ([-1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+        ([0.0, 1.0, 0.0], [0.0, 0.0, -1.0]),
+        ([0.0, -1.0, 0.0], [0.0, 0.0, 1.0]),
+        ([0.0, 0.0, 1.0], [0.0, 1.0, 0.0]),
+        ([0.0, 0.0, -1.0], [0.0, 1.0, 0.0]),
+    ];
+    let proj = Mat4::perspective(std::f32::consts::FRAC_PI_2, 1.0, near, far);
+    let mut matrices = [IDENTITY; 6];
+    for (face, (dir, up)) in faces.into_iter().enumerate() {
+        let view = Mat4::look_at(position, math::add(position, dir), up);
+        matrices[face] = proj.mul(&view).0;
+    }
+    matrices
+}
+
+/// Assign this frame's spot/point shadow slots from the packed light arrays:
+/// candidates are the extra lights inside the tier's light cap whose shadow
+/// record says they cast, ordered per kind by [`positional_shadow_priority`]
+/// (ties keep scene order), bounded by the tier's slot cap and the slots
+/// allocated at upload. Pure, so the selection rules are testable.
+#[cfg(feature = "world")]
+fn positional_shadow_plan(
+    scene: &GpuScene,
+    eye: [f32; 3],
+    tier: QualityTier,
+) -> PositionalShadowPlan {
+    positional_shadow_plan_from(
+        &scene.world_lights_pos,
+        &scene.world_lights_color,
+        &scene.world_lights_cone,
+        &scene.world_lights_forward,
+        &scene.world_lights_shadow,
+        &scene.world_lights_shadow2,
+        scene.spot_shadow_slots,
+        scene.point_shadow_slots,
+        eye,
+        tier,
+    )
+}
+
+/// The pure core of [`positional_shadow_plan`], over the packed light arrays
+/// and the allocated slot counts, so assignment is testable without a GPU.
+#[cfg(feature = "world")]
+#[allow(clippy::too_many_arguments)]
+fn positional_shadow_plan_from(
+    lights_pos: &[[f32; 4]],
+    lights_color: &[[f32; 4]],
+    lights_cone: &[[f32; 4]],
+    lights_forward: &[[f32; 4]],
+    lights_shadow: &[[f32; 4]],
+    lights_shadow2: &[[f32; 4]],
+    spot_slots: usize,
+    point_slots: usize,
+    eye: [f32; 3],
+    tier: QualityTier,
+) -> PositionalShadowPlan {
+    let mut plan = PositionalShadowPlan::empty();
+    if !tier.shadows() {
+        return plan;
+    }
+    let light_count = lights_pos.len().min(MAX_LIGHTS).min(tier.max_lights());
+    // (kind flag, slot cap, allocated slots): spot first, then point.
+    for (kind_flag, cap, allocated) in [
+        (0.0f32, tier.spot_shadow_lights(), spot_slots),
+        (2.0f32, tier.point_shadow_lights(), point_slots),
+    ] {
+        let slots = cap.min(allocated);
+        if slots == 0 {
+            continue;
+        }
+        let mut candidates: Vec<(usize, f32)> = (0..light_count)
+            .filter(|&i| lights_pos[i][3] == kind_flag && lights_shadow[i][3] >= 0.0)
+            .map(|i| {
+                let pos = lights_pos[i];
+                let distance = math::length(math::sub([pos[0], pos[1], pos[2]], eye));
+                (
+                    i,
+                    positional_shadow_priority(lights_color[i], lights_shadow[i][1], distance),
+                )
+            })
+            .collect();
+        candidates.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(a.0.cmp(&b.0))
+        });
+        for (slot, &(i, _)) in candidates.iter().take(slots).enumerate() {
+            plan.assignments[i] = slot as i32;
+            let pos = lights_pos[i];
+            let position = [pos[0], pos[1], pos[2]];
+            let near = lights_shadow2[i][2];
+            let far = lights_shadow2[i][3];
+            if kind_flag == 0.0 {
+                let fwd = lights_forward[i];
+                plan.spot_matrices[slot] = spot_shadow_matrix(
+                    position,
+                    [fwd[0], fwd[1], fwd[2]],
+                    lights_cone[i][0],
+                    near,
+                    far,
+                );
+                plan.spot_count = plan.spot_count.max(slot + 1);
+            } else {
+                plan.point_matrices[slot] = point_shadow_matrices(position, near, far);
+                plan.point_count = plan.point_count.max(slot + 1);
+            }
+        }
+    }
+    plan
+}
+
+#[cfg(not(feature = "world"))]
+fn positional_shadow_plan(
+    _scene: &GpuScene,
+    _eye: [f32; 3],
+    _tier: QualityTier,
+) -> PositionalShadowPlan {
+    PositionalShadowPlan::empty()
 }
 
 /// Unproject one NDC point through the inverse view-projection, dividing by w.
@@ -9902,6 +10438,8 @@ pub(crate) fn world_globals_for(scene: &GpuScene, max_lights: usize) -> WorldGlo
             &scene.world_lights_color,
             &scene.world_lights_cone,
             &scene.world_lights_forward,
+            &scene.world_lights_shadow,
+            &scene.world_lights_shadow2,
             &scene.world_fog,
             max_lights,
         )
@@ -9996,11 +10534,28 @@ pub struct GpuScene {
     _shadow_view: wgpu::TextureView,
     /// One single-layer view per allocated cascade, for the shadow passes.
     shadow_layer_views: Vec<wgpu::TextureView>,
+    /// Sampling view over every spot shadow layer, kept alive for the bind group.
+    _spot_shadow_view: wgpu::TextureView,
+    /// One single-layer view per allocated spot shadow slot.
+    spot_shadow_layer_views: Vec<wgpu::TextureView>,
+    /// Sampling view over every point shadow face layer, kept alive for the bind group.
+    _point_shadow_view: wgpu::TextureView,
+    /// One single-layer view per allocated point shadow face (six per slot).
+    point_shadow_layer_views: Vec<wgpu::TextureView>,
     pub(crate) shadow_group: wgpu::BindGroup,
     /// Per-cascade shadow resolution in texels, allocated at upload.
     shadow_resolution: u32,
     /// Allocated shadow cascades (0 when the upload tier had no shadows).
     shadow_cascades: usize,
+    /// Spot shadow resolution in texels, allocated at upload.
+    spot_shadow_resolution: u32,
+    /// Allocated spot shadow slots (0 when the upload tier had no shadows or
+    /// the scene no spot caster).
+    spot_shadow_slots: usize,
+    /// Point shadow resolution in texels per cube face, allocated at upload.
+    point_shadow_resolution: u32,
+    /// Allocated point shadow slots (0 likewise).
+    point_shadow_slots: usize,
     /// The key directional light captured at upload.
     pub(crate) key_light: KeyLight,
     /// Scene bounds captured at upload, for fitting the shadow cascades.
@@ -10015,9 +10570,18 @@ pub struct GpuScene {
     world_lights_cone: Vec<[f32; 4]>,
     #[cfg(feature = "world")]
     world_lights_forward: Vec<[f32; 4]>,
+    /// Per-light shadow records (strength/bias/soft flag and normal
+    /// bias/radius/near/far), parallel to the other light arrays; the slot
+    /// component is assigned per frame.
+    #[cfg(feature = "world")]
+    world_lights_shadow: Vec<[f32; 4]>,
+    #[cfg(feature = "world")]
+    world_lights_shadow2: Vec<[f32; 4]>,
     #[cfg(feature = "world")]
     world_fog: [f32; 8],
     _shadow_texture: wgpu::Texture,
+    _spot_shadow_texture: wgpu::Texture,
+    _point_shadow_texture: wgpu::Texture,
 }
 
 impl GpuScene {
@@ -10291,13 +10855,15 @@ impl GpuScene {
         state.pointer_up(ugui, &rt.last_layout, x, y)
     }
 
-    /// The bytes the shadow cascades cost: resolution squared per cascade, four bytes a
-    /// depth texel.
+    /// The bytes every shadow map costs: resolution squared per cascade, spot
+    /// slot and point cube face, four bytes a depth texel.
     pub fn shadow_bytes(&self) -> u64 {
-        (self.shadow_resolution as u64)
-            * (self.shadow_resolution as u64)
-            * (self.shadow_cascades.max(1) as u64)
-            * 4
+        let layer = |resolution: u32, layers: usize| {
+            (resolution as u64) * (resolution as u64) * (layers.max(1) as u64) * 4
+        };
+        layer(self.shadow_resolution, self.shadow_cascades)
+            + layer(self.spot_shadow_resolution, self.spot_shadow_slots)
+            + layer(self.point_shadow_resolution, self.point_shadow_slots * 6)
     }
 
     /// Allocated shadow cascades for this scene (0 when uploaded at a tier without
@@ -10309,6 +10875,27 @@ impl GpuScene {
     /// Per-cascade shadow resolution in texels allocated for this scene.
     pub fn shadow_resolution(&self) -> u32 {
         self.shadow_resolution
+    }
+
+    /// Allocated spot shadow slots for this scene (0 when uploaded at a tier
+    /// without positional shadows or with no spot caster).
+    pub fn spot_shadow_count(&self) -> usize {
+        self.spot_shadow_slots
+    }
+
+    /// Spot shadow resolution in texels allocated for this scene.
+    pub fn spot_shadow_resolution(&self) -> u32 {
+        self.spot_shadow_resolution
+    }
+
+    /// Allocated point shadow slots for this scene (six cube faces each).
+    pub fn point_shadow_count(&self) -> usize {
+        self.point_shadow_slots
+    }
+
+    /// Point shadow resolution in texels per cube face allocated for this scene.
+    pub fn point_shadow_resolution(&self) -> u32 {
+        self.point_shadow_resolution
     }
 
     /// Number of unique instanced static batches in this GPU scene.
@@ -10683,12 +11270,14 @@ mod tests {
 
         // Packing and block-building are pure functions shared with the upload path, so this runs on
         // CI runners that have no GPU adapter at all.
-        let (pos, color, cone, forward, fog) = pack_world_snapshot(&scene);
+        let (pos, color, cone, forward, shadow, shadow2, fog) = pack_world_snapshot(&scene);
         assert_eq!(pos.len(), 1);
         assert_eq!(pos[0][3], 2.0, "point lights carry kind flag 2");
         assert_eq!(color[0][3], 12.0, "range travels in colour.w");
 
-        let block = world_block_from_packed(&pos, &color, &cone, &forward, &fog, MAX_LIGHTS);
+        let block = world_block_from_packed(
+            &pos, &color, &cone, &forward, &shadow, &shadow2, &fog, MAX_LIGHTS,
+        );
         assert_eq!(block.count_and_flags[0], 1.0);
         assert_eq!(
             block.fog_color[3], 1.0,
@@ -10701,9 +11290,10 @@ mod tests {
         // A scene without lights or fog packs an all-zero block, which is what keeps avatar renders
         // byte-identical to the pre-world-lighting shader path.
         let bare = primitive_grid_scene(1, Primitive::Cube);
-        let (bpos, bcolor, bcone, bforward, bfog) = pack_world_snapshot(&bare);
-        let bare_block =
-            world_block_from_packed(&bpos, &bcolor, &bcone, &bforward, &bfog, MAX_LIGHTS);
+        let (bpos, bcolor, bcone, bforward, bshadow, bshadow2, bfog) = pack_world_snapshot(&bare);
+        let bare_block = world_block_from_packed(
+            &bpos, &bcolor, &bcone, &bforward, &bshadow, &bshadow2, &bfog, MAX_LIGHTS,
+        );
         assert_eq!(bare_block.count_and_flags[0], 0.0);
         // The default fog colour still travels, but its enabled flag is off so the shader ignores it.
         assert_eq!(bare_block.fog_color[3], 0.0);
@@ -10736,7 +11326,7 @@ mod tests {
         }
         scene.world.fog.mode = FogMode::Linear;
 
-        let (pos, color, cone, forward, fog) = pack_world_snapshot(&scene);
+        let (pos, color, cone, forward, shadow, shadow2, fog) = pack_world_snapshot(&scene);
         assert_eq!(
             pos.len(),
             5,
@@ -10749,8 +11339,16 @@ mod tests {
             (QualityTier::Medium, 4),
             (QualityTier::High, MAX_LIGHTS.min(5)),
         ] {
-            let block =
-                world_block_from_packed(&pos, &color, &cone, &forward, &fog, tier.max_lights());
+            let block = world_block_from_packed(
+                &pos,
+                &color,
+                &cone,
+                &forward,
+                &shadow,
+                &shadow2,
+                &fog,
+                tier.max_lights(),
+            );
             assert_eq!(
                 block.count_and_flags[0] as usize, expected,
                 "{tier} carries {expected} lights"
@@ -10765,7 +11363,16 @@ mod tests {
         }
 
         // A tier above the hard shader limit still clamps to MAX_LIGHTS rather than overflowing.
-        let over = world_block_from_packed(&pos, &color, &cone, &forward, &fog, MAX_LIGHTS + 3);
+        let over = world_block_from_packed(
+            &pos,
+            &color,
+            &cone,
+            &forward,
+            &shadow,
+            &shadow2,
+            &fog,
+            MAX_LIGHTS + 3,
+        );
         assert_eq!(over.count_and_flags[0] as usize, MAX_LIGHTS.min(5));
     }
 
@@ -11393,6 +12000,245 @@ mod tests {
             baked_mean < no_shadow - 10.0,
             "baked sun must not double-light: baked {baked_mean} realtime {no_shadow}"
         );
+    }
+
+    /// Positional shadow allocation follows the tier caps and ceilings, a
+    /// caster may ask for less resolution than the ceiling, and a fully baked
+    /// spot/point light allocates (and casts) nothing.
+    #[cfg(feature = "world")]
+    #[test]
+    fn positional_shadow_allocation_follows_the_tier_and_skips_baked_lights() {
+        use unity_render_core::world::{LightBakeMode, LightKind, ShadowType};
+        let mut scene = primitive_grid_scene(1, Primitive::Cube);
+        for kind in [
+            LightKind::Spot,
+            LightKind::Spot,
+            LightKind::Spot,
+            LightKind::Point,
+            LightKind::Point,
+        ] {
+            let mut light = directional_light(LightBakeMode::Realtime, ShadowType::Soft);
+            light.kind = kind;
+            light.shadow.custom_resolution = -1;
+            scene.world.lights.push(light);
+        }
+        // Low allocates nothing; Medium caps at two spot and one point;
+        // High takes all three spots and both points.
+        assert_eq!(
+            positional_shadow_allocation(&scene, QualityTier::Low),
+            ((256, 0), (256, 0))
+        );
+        assert_eq!(
+            positional_shadow_allocation(&scene, QualityTier::Medium),
+            ((512, 2), (512, 1))
+        );
+        assert_eq!(
+            positional_shadow_allocation(&scene, QualityTier::High),
+            ((1024, 3), (512, 2))
+        );
+        // A caster asking for 256 texels gets 256 under the Medium ceiling.
+        scene.world.lights[0].shadow.custom_resolution = 256;
+        scene.world.lights[1].shadow.custom_resolution = 256;
+        scene.world.lights[2].shadow.custom_resolution = 256;
+        assert_eq!(
+            positional_shadow_allocation(&scene, QualityTier::Medium).0,
+            (256, 2)
+        );
+        // Fully baked casters allocate nothing, like the baked sun.
+        for light in &mut scene.world.lights {
+            light.bake_mode = LightBakeMode::Baked;
+        }
+        assert_eq!(
+            positional_shadow_allocation(&scene, QualityTier::High),
+            ((256, 0), (256, 0))
+        );
+        let (pos, ..) = pack_world_snapshot(&scene);
+        assert!(
+            pos.is_empty(),
+            "baked lights never enter the extra-light loop"
+        );
+    }
+
+    /// Slot assignment is by priority (intensity and camera distance) under
+    /// the tier cap, the packed shadow records carry strength/bias/radius and
+    /// near/far, and the spot/point matrices project receivers inside their
+    /// clip boxes.
+    #[cfg(feature = "world")]
+    #[test]
+    fn positional_shadow_slots_go_to_the_brightest_nearest_casters() {
+        use unity_render_core::world::{
+            Light, LightBakeMode, LightKind, LightShadowSettings, ShadowType,
+        };
+        let mut scene = primitive_grid_scene(1, Primitive::Cube);
+        // Three spot casters: dim-near, bright-far, bright-near. Medium has
+        // two spot slots, so the dim one must lose despite being nearest.
+        for (intensity, position) in [
+            (0.2, [0.0, 3.0, 0.0]),
+            (3.0, [30.0, 3.0, 0.0]),
+            (3.0, [0.0, 3.0, 0.0]),
+        ] {
+            scene.world.lights.push(Light {
+                kind: LightKind::Spot,
+                color: [1.0, 1.0, 1.0, 1.0],
+                intensity,
+                range: 40.0,
+                spot_angle_deg: 60.0,
+                inner_spot_angle_deg: 40.0,
+                position,
+                rotation: [0.0, 0.0, 0.0, 1.0],
+                shadow: LightShadowSettings {
+                    shadow_type: ShadowType::Soft,
+                    strength: 0.8,
+                    radius: 0.25,
+                    near_plane: 0.5,
+                    ..Default::default()
+                },
+                bake_mode: LightBakeMode::Realtime,
+            });
+        }
+        let (pos, color, cone, forward, shadow, shadow2, _fog) = pack_world_snapshot(&scene);
+        assert_eq!(
+            shadow[0],
+            [-1.0, 0.8, (0.05f32 * 0.024).clamp(0.0, 0.01), 1.0]
+        );
+        assert_eq!(shadow2[0][1], 0.25, "shadow radius travels in world units");
+        assert_eq!(shadow2[0][2], 0.5, "near plane travels");
+        assert_eq!(shadow2[0][3], 40.0, "far plane is the light range");
+
+        let plan = positional_shadow_plan_from(
+            &pos,
+            &color,
+            &cone,
+            &forward,
+            &shadow,
+            &shadow2,
+            2,
+            0,
+            [0.0, 1.0, 8.0],
+            QualityTier::Medium,
+        );
+        assert_eq!(plan.spot_count, 2);
+        assert_eq!(
+            plan.assignments[2], 0,
+            "bright and near wins the first slot"
+        );
+        assert_eq!(plan.assignments[1], 1, "bright but far takes the second");
+        assert_eq!(plan.assignments[0], -1, "dim caster gets no slot at Medium");
+        // Low assigns nothing at all.
+        let low = positional_shadow_plan_from(
+            &pos,
+            &color,
+            &cone,
+            &forward,
+            &shadow,
+            &shadow2,
+            2,
+            0,
+            [0.0, 1.0, 8.0],
+            QualityTier::Low,
+        );
+        assert_eq!(low.pass_count(), 0);
+
+        // Clip-space helper: project a world point through a light matrix.
+        let clip = |m: [f32; 16], p: [f32; 3]| {
+            let w = m[3] * p[0] + m[7] * p[1] + m[11] * p[2] + m[15];
+            [
+                (m[0] * p[0] + m[4] * p[1] + m[8] * p[2] + m[12]) / w,
+                (m[1] * p[0] + m[5] * p[1] + m[9] * p[2] + m[13]) / w,
+                (m[2] * p[0] + m[6] * p[1] + m[10] * p[2] + m[14]) / w,
+            ]
+        };
+        // Spot at the origin aiming +Z: a point on the axis lands centred.
+        let spot = spot_shadow_matrix([0.0; 3], [0.0, 0.0, 1.0], 1.0, 0.1, 20.0);
+        let c = clip(spot, [0.0, 0.0, 5.0]);
+        assert!(
+            c[0].abs() < 1e-5 && c[1].abs() < 1e-5 && (0.0..1.0).contains(&c[2]),
+            "{c:?}"
+        );
+        // Point faces: a receiver toward +X is inside face 0 and behind face 1.
+        let faces = point_shadow_matrices([0.0; 3], 0.1, 20.0);
+        let c = clip(faces[0], [5.0, 1.0, -1.0]);
+        assert!(
+            c[0].abs() <= 1.0 && c[1].abs() <= 1.0 && (0.0..1.0).contains(&c[2]),
+            "{c:?}"
+        );
+        let behind_w = faces[1][3] * 5.0 + faces[1][7] + -faces[1][11] + faces[1][15];
+        assert!(behind_w < 0.0, "the -X face sees a +X receiver behind it");
+    }
+
+    /// A spot and a point shadow each darken the ground in both shaders, Low
+    /// renders without them, and the frame stats count the depth passes.
+    #[cfg(feature = "world")]
+    #[test]
+    fn spot_and_point_shadows_darken_the_ground_in_both_shaders() {
+        use unity_render_core::world::{LightBakeMode, LightKind, ShadowType};
+        let Ok(renderer) = Renderer::new() else {
+            return; // skip if no GPU adapter on CI
+        };
+        let cam = shadow_camera();
+        let scene_with = |kind: LightKind, shadow_type: ShadowType| {
+            let mut scene = shadow_scene(LightBakeMode::Realtime, ShadowType::None);
+            scene.world.lights.clear();
+            let mut light = directional_light(LightBakeMode::Realtime, shadow_type);
+            light.kind = kind;
+            light.position = [-3.0, 4.0, 0.0];
+            light.range = 20.0;
+            light.spot_angle_deg = 70.0;
+            light.inner_spot_angle_deg = 50.0;
+            light.intensity = 1.2;
+            light.shadow.radius = 0.1;
+            scene.world.lights.push(light);
+            scene
+        };
+        for (kind, passes) in [(LightKind::Spot, 1u32), (LightKind::Point, 6u32)] {
+            // Medium + lite.
+            renderer.set_quality(QualityTier::Medium);
+            renderer.clear_shader_override();
+            let shadowed = renderer
+                .upload(&scene_with(kind, ShadowType::Soft))
+                .unwrap();
+            if kind == LightKind::Spot {
+                assert_eq!(shadowed.spot_shadow_count(), 1);
+            } else {
+                assert_eq!(shadowed.point_shadow_count(), 1);
+            }
+            let medium = mean_luminance(&renderer.render(&shadowed, &cam, 0.0, 128, 128).unwrap());
+            assert_eq!(renderer.last_stats().positional_shadow_passes, passes);
+            let unshadowed = renderer
+                .upload(&scene_with(kind, ShadowType::None))
+                .unwrap();
+            let no_shadow =
+                mean_luminance(&renderer.render(&unshadowed, &cam, 0.0, 128, 128).unwrap());
+            assert!(
+                medium < no_shadow - 1.0,
+                "{kind:?} lite shadow should darken: shadowed {medium} unshadowed {no_shadow}"
+            );
+            // Low samples no positional shadow map.
+            renderer.set_quality(QualityTier::Low);
+            let low = mean_luminance(&renderer.render(&shadowed, &cam, 0.0, 128, 128).unwrap());
+            assert_eq!(renderer.last_stats().positional_shadow_passes, 0);
+            assert!(
+                low > medium + 1.0,
+                "{kind:?} low tier should not sample the shadow map: low {low} medium {medium}"
+            );
+            // High + PBR.
+            renderer.set_quality(QualityTier::High);
+            renderer.set_shader_mode(ShaderMode::Pbr);
+            let shadowed = renderer
+                .upload(&scene_with(kind, ShadowType::Soft))
+                .unwrap();
+            let pbr_shadow =
+                mean_luminance(&renderer.render(&shadowed, &cam, 0.0, 128, 128).unwrap());
+            let unshadowed = renderer
+                .upload(&scene_with(kind, ShadowType::None))
+                .unwrap();
+            let pbr_no_shadow =
+                mean_luminance(&renderer.render(&unshadowed, &cam, 0.0, 128, 128).unwrap());
+            assert!(
+                pbr_shadow < pbr_no_shadow - 0.5,
+                "{kind:?} pbr shadow should darken: shadowed {pbr_shadow} unshadowed {pbr_no_shadow}"
+            );
+        }
     }
 
     /// Mixed lighting: a lightmapped receiver reads the baked shadow mask instead of the

@@ -183,15 +183,16 @@ pub const UI_2D_FRAGMENT: &str = "fs_ui";
 /// see the module docs of this file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum QualityTier {
-    /// Two extra lights, no shadow map at all, no lightmap sampling, no post-process, lite shading
+    /// Two extra lights, no shadow map at all (directional, spot or point), no lightmap sampling,
+    /// no post-process, lite shading
     /// for every family.
     #[default]
     Low,
-    /// Four extra lights, two 1024-texel shadow cascades and lightmap sampling on, still lite
-    /// shading unless a mode is forced.
+    /// Four extra lights, two 1024-texel shadow cascades, up to two spot and one point
+    /// shadow map, and lightmap sampling on, still lite shading unless a mode is forced.
     Medium,
-    /// All eight extra lights, four shadow cascades up to 2048 texels, and PBR shading allowed for
-    /// PBR-capable surface shaders.
+    /// All eight extra lights, four shadow cascades up to 2048 texels, up to four spot and
+    /// two point shadow maps, and PBR shading allowed for PBR-capable surface shaders.
     High,
 }
 
@@ -245,6 +246,51 @@ impl QualityTier {
             QualityTier::Low => 0,
             QualityTier::Medium => 1024,
             QualityTier::High => 2048,
+        }
+    }
+
+    /// How many spot lights may carry a 2D shadow map in one frame. Zero at
+    /// [`QualityTier::Low`] (no shadow pass runs for them at all), two at Medium and
+    /// four at High; when more spot lights cast, the renderer assigns the slots per
+    /// frame by priority (intensity and camera distance). The maps are allocated at
+    /// upload for the tier in effect then, like the cascades.
+    pub fn spot_shadow_lights(self) -> usize {
+        match self {
+            QualityTier::Low => 0,
+            QualityTier::Medium => 2,
+            QualityTier::High => 4,
+        }
+    }
+
+    /// The spot shadow-map resolution ceiling in texels. A light's own resolution
+    /// setting may ask for less, never for more than the tier allows. Zero at Low.
+    pub fn spot_shadow_resolution(self) -> u32 {
+        match self {
+            QualityTier::Low => 0,
+            QualityTier::Medium => 512,
+            QualityTier::High => 1024,
+        }
+    }
+
+    /// How many point lights may carry a six-face shadow map in one frame. A point
+    /// shadow is six depth passes, so the cap is tighter than the spot cap: zero at
+    /// [`QualityTier::Low`], one at Medium and two at High, assigned per frame by
+    /// the same priority as the spot slots.
+    pub fn point_shadow_lights(self) -> usize {
+        match self {
+            QualityTier::Low => 0,
+            QualityTier::Medium => 1,
+            QualityTier::High => 2,
+        }
+    }
+
+    /// The point shadow-map resolution ceiling in texels per cube face. Faces stay
+    /// at 512 even at High: six faces at 1024 would cost more memory than the whole
+    /// directional cascade set. Zero at Low.
+    pub fn point_shadow_resolution(self) -> u32 {
+        match self {
+            QualityTier::Low => 0,
+            QualityTier::Medium | QualityTier::High => 512,
         }
     }
 
@@ -445,6 +491,18 @@ mod quality_tier_tests {
         assert_eq!(QualityTier::Low.shadow_resolution(), 0);
         assert_eq!(QualityTier::Medium.shadow_resolution(), 1024);
         assert_eq!(QualityTier::High.shadow_resolution(), 2048);
+        assert_eq!(QualityTier::Low.spot_shadow_lights(), 0);
+        assert_eq!(QualityTier::Medium.spot_shadow_lights(), 2);
+        assert_eq!(QualityTier::High.spot_shadow_lights(), 4);
+        assert_eq!(QualityTier::Low.spot_shadow_resolution(), 0);
+        assert_eq!(QualityTier::Medium.spot_shadow_resolution(), 512);
+        assert_eq!(QualityTier::High.spot_shadow_resolution(), 1024);
+        assert_eq!(QualityTier::Low.point_shadow_lights(), 0);
+        assert_eq!(QualityTier::Medium.point_shadow_lights(), 1);
+        assert_eq!(QualityTier::High.point_shadow_lights(), 2);
+        assert_eq!(QualityTier::Low.point_shadow_resolution(), 0);
+        assert_eq!(QualityTier::Medium.point_shadow_resolution(), 512);
+        assert_eq!(QualityTier::High.point_shadow_resolution(), 512);
         assert!(!QualityTier::Low.probes());
         assert!(QualityTier::Medium.probes());
         assert!(QualityTier::High.probes());

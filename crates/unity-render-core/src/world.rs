@@ -145,9 +145,11 @@ pub struct LightShadowSettings {
     pub normal_bias: f32,
     /// `m_NearPlane`: near plane of the shadow camera.
     pub near_plane: f32,
-    /// `m_ShadowRadius` (point/spot soft shadows); carried, not sampled yet.
+    /// `m_ShadowRadius` (point/spot soft shadows), in world units; the renderer
+    /// widens the PCF tap spacing by it at the receiver.
     pub radius: f32,
-    /// `m_ShadowAngle` (directional soft shadows); carried, not sampled yet.
+    /// `m_ShadowAngle` (directional soft shadows), in degrees; the renderer
+    /// widens the cascade PCF tap spacing by it.
     pub angle: f32,
 }
 

@@ -4,8 +4,8 @@
 // renderer can switch between PBR and Lite at zero resource cost.
 //
 // This is the reproduction path's low-spec shader: it never runs Unity's own shader code, it spends
-// at most [`LITE_MAX_LIGHTS`] scene lights per fragment with cheap distance attenuation, no shadow
-// sampling for those extras, and no post-process pass at all. Heavy elements are gated by the
+// at most [`LITE_MAX_LIGHTS`] scene lights per fragment with cheap distance attenuation, 2x2-PCF shadow
+// sampling for spot/point extras, and no post-process pass at all. Heavy elements are gated by the
 // renderer's quality tier before they ever reach this file.
 
 // The scene-wide lighting extras: up to 8 lights beyond the single key light plus fog. Every field
@@ -19,7 +19,14 @@ struct WorldGlobals {
     lights_cone: array<vec4<f32>, 8>,
     // xyz forward axis in world space, w unused.
     lights_forward: array<vec4<f32>, 8>,
-    // x light count, yzw unused.
+    // x shadow-map slot (-1 = no shadow map this frame), y shadow strength,
+    // z depth bias, w soft flag (-1 = casts nothing, 0 = hard, 1 = soft PCF).
+    lights_shadow: array<vec4<f32>, 8>,
+    // x normal bias in shadow texels, y shadow radius in world units
+    // (`m_ShadowRadius`), z shadow near plane, w shadow far plane.
+    lights_shadow2: array<vec4<f32>, 8>,
+    // x light count, y spot shadow texel size, z point shadow texel size,
+    // w positional shadows enabled.
     count_and_flags: vec4<f32>,
     // rgb fog colour at full density, w enabled flag.
     fog_color: vec4<f32>,
@@ -40,7 +47,8 @@ struct Globals {
     // x = shadow texel size (1/resolution), y = depth bias, z = shadows enabled,
     // w = shadow strength (Unity m_Strength).
     shadow: vec4<f32>,
-    // x = cascade count, y = normal bias in shadow texels, z = soft (PCF) shadows, w unused.
+    // x = cascade count, y = normal bias in shadow texels, z = soft (PCF) shadows,
+    // w = PCF tap spacing in texels (widened by the key light's `m_ShadowAngle`).
     shadow_params: vec4<f32>,
     // rgb = key light colour times intensity, w unused.
     key_color: vec4<f32>,
@@ -49,6 +57,9 @@ struct Globals {
     cascade_splits: vec4<f32>,
     // World-space texel size of each cascade, for the normal-bias offset.
     cascade_texel: vec4<f32>,
+    // One light view-projection per spot shadow-map slot; entries past the
+    // assigned slots are unused (a light with no slot never samples).
+    spot_shadow_view_proj: array<mat4x4<f32>, 4>,
     // Scene lights and fog; zero when the input carried none.
     world: WorldGlobals,
 };
@@ -70,6 +81,10 @@ struct MaterialUniform {
 @group(2) @binding(0) var<storage, read> bones: array<mat4x4<f32>>;
 @group(3) @binding(0) var shadow_map: texture_depth_2d_array;
 @group(3) @binding(1) var shadow_sampler: sampler_comparison;
+// Spot shadow maps, one perspective depth layer per assigned slot.
+@group(3) @binding(2) var spot_shadow_map: texture_depth_2d_array;
+// Point shadow maps, six depth layers (cube faces) per assigned slot.
+@group(3) @binding(3) var point_shadow_map: texture_depth_2d_array;
 
 // The baked-lightmap page this draw samples. One bind group per atlas page; the disabled group
 // (params.x = 0) is bound for unlightmapped meshes, the UI layer and quality tiers without
@@ -317,7 +332,7 @@ fn shadow_factor(world: vec3<f32>, normal: vec3<f32>, lm_uv: vec2<f32>) -> f32 {
         // Soft shadows on the lite path: 2x2 PCF (four taps, half the PBR cost).
         for (var y = 0; y <= 1; y = y + 1) {
             for (var x = 0; x <= 1; x = x + 1) {
-                let offset = (vec2<f32>(f32(x), f32(y)) - 0.5) * texel;
+                let offset = (vec2<f32>(f32(x), f32(y)) - 0.5) * texel * globals.shadow_params.w;
                 lit = lit + textureSampleCompare(shadow_map, shadow_sampler, uv + offset, cascade, depth);
             }
         }
@@ -331,11 +346,125 @@ fn shadow_factor(world: vec3<f32>, normal: vec3<f32>, lm_uv: vec2<f32>) -> f32 {
 
 // How many scene lights the lite path evaluates per fragment. The renderer caps the uploaded count
 // to this as well at QualityTier::Low, so the loop bound and the buffer contents agree.
+// Shadow factor of one extra spot/point light: 1 = lit, 0 = fully shadowed, scaled by
+// the light's shadow strength. The renderer assigns shadow-map slots per frame by
+// priority (intensity and camera distance) under the quality tier's cap; a light with
+// no slot (slot < 0), a directional/rectangle light, and every light at the Low tier
+// (count_and_flags.w = 0) return 1 without sampling. Spot lights sample their 2D
+// perspective shadow map; point lights sample the six-face array (one layer per cube
+// face, selected by the dominant axis of the receiver direction). Soft shadows PCF
+// 2x2 with a tap spacing widened by the authored shadow radius (`m_ShadowRadius`, in
+// world units at the receiver) up to two and a half texels; hard shadows take
+// one tap. The lite path spends 2x2 taps where the PBR path spends 3x3.
+fn positional_shadow_factor(i: u32, world: vec3<f32>, normal: vec3<f32>) -> f32 {
+    if (globals.world.count_and_flags.w < 0.5) {
+        return 1.0;
+    }
+    let meta = globals.world.lights_shadow[i];
+    let slot = i32(meta.x);
+    if (slot < 0) {
+        return 1.0;
+    }
+    let kind = globals.world.lights_pos[i].w;
+    let lp = globals.world.lights_pos[i].xyz;
+    let meta2 = globals.world.lights_shadow2[i];
+    let dist = length(world - lp);
+    var texel = globals.world.count_and_flags.y;
+    var texel_world = 2.0 * dist * tan(globals.world.lights_cone[i].x * 0.5) * texel;
+    if (kind > 1.5) {
+        texel = globals.world.count_and_flags.z;
+        texel_world = 2.0 * dist * texel;
+    }
+    // Normal bias in shadow texels, converted to world units at this distance.
+    let biased = world + normal * (meta2.x * texel_world);
+    var uv = vec2<f32>(0.5);
+    var layer = slot;
+    var depth = 0.0;
+    if (kind < 0.5) {
+        let clip = globals.spot_shadow_view_proj[slot] * vec4<f32>(biased, 1.0);
+        if (clip.w <= 0.0) {
+            return 1.0;
+        }
+        let ndc = clip.xyz / clip.w;
+        uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+        if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 || ndc.z < 0.0 || ndc.z > 1.0) {
+            return 1.0;
+        }
+        depth = ndc.z - meta.z;
+    } else if (kind > 1.5 && kind < 2.5) {
+        let d = biased - lp;
+        let ad = abs(d);
+        var face = 0;
+        var face_dir = vec3<f32>(1.0, 0.0, 0.0);
+        var face_x = vec3<f32>(0.0, 0.0, 1.0);
+        var face_y = vec3<f32>(0.0, 1.0, 0.0);
+        if (ad.x >= ad.y && ad.x >= ad.z) {
+            if (d.x < 0.0) {
+                face = 1;
+                face_dir = vec3<f32>(-1.0, 0.0, 0.0);
+                face_x = vec3<f32>(0.0, 0.0, -1.0);
+            }
+        } else if (ad.y >= ad.z) {
+            face_x = vec3<f32>(-1.0, 0.0, 0.0);
+            if (d.y >= 0.0) {
+                face = 2;
+                face_dir = vec3<f32>(0.0, 1.0, 0.0);
+                face_y = vec3<f32>(0.0, 0.0, -1.0);
+            } else {
+                face = 3;
+                face_dir = vec3<f32>(0.0, -1.0, 0.0);
+                face_y = vec3<f32>(0.0, 0.0, 1.0);
+            }
+        } else if (d.z >= 0.0) {
+            face = 4;
+            face_dir = vec3<f32>(0.0, 0.0, 1.0);
+            face_x = vec3<f32>(-1.0, 0.0, 0.0);
+        } else {
+            face = 5;
+            face_dir = vec3<f32>(0.0, 0.0, -1.0);
+            face_x = vec3<f32>(1.0, 0.0, 0.0);
+        }
+        let axial = dot(d, face_dir);
+        if (axial < meta2.z || axial > meta2.w) {
+            return 1.0;
+        }
+        uv = vec2<f32>(0.5 + 0.5 * dot(d, face_x) / axial, 0.5 - 0.5 * dot(d, face_y) / axial);
+        layer = slot * 6 + face;
+        // Perspective depth of the receiver along this face, matching the
+        // projection the shadow pass rendered with (near = meta2.z, far = meta2.w).
+        depth = meta2.w / (meta2.w - meta2.z)
+            - meta2.w * meta2.z / ((meta2.w - meta2.z) * axial) - meta.z;
+    } else {
+        return 1.0;
+    }
+    var lit = 0.0;
+    if (meta.w > 0.5) {
+        let spacing = clamp(max(1.0, meta2.y / max(texel_world, 1e-6)), 1.0, 2.5);
+        for (var y = 0; y <= 1; y = y + 1) {
+            for (var x = 0; x <= 1; x = x + 1) {
+                let offset = (vec2<f32>(f32(x), f32(y)) - 0.5) * texel * spacing;
+                let tap_uv = clamp(uv + offset, vec2<f32>(texel), vec2<f32>(1.0 - texel));
+                if (kind < 0.5) {
+                    lit = lit + textureSampleCompare(spot_shadow_map, shadow_sampler, tap_uv, layer, depth);
+                } else {
+                    lit = lit + textureSampleCompare(point_shadow_map, shadow_sampler, tap_uv, layer, depth);
+                }
+            }
+        }
+        lit = lit / 4.0;
+    } else if (kind < 0.5) {
+        lit = textureSampleCompare(spot_shadow_map, shadow_sampler, uv, layer, depth);
+    } else {
+        lit = textureSampleCompare(point_shadow_map, shadow_sampler, uv, layer, depth);
+    }
+    return mix(1.0, lit, clamp(meta.y, 0.0, 1.0));
+}
+
 const LITE_MAX_LIGHTS: u32 = 2u;
 
 /// Cheap diffuse plus Blinn-Phong specular from up to [`LITE_MAX_LIGHTS`] scene lights.
 ///
-/// Deliberately cheaper than `sample.wgsl`'s loop: no shadow term for these extras, no normal maps,
+/// Deliberately cheaper than `sample.wgsl`'s loop: a 2x2-PCF shadow term for spot/point extras, no normal maps,
 /// no energy compensation, and a linear-by-range falloff instead of an inverse-square one. Kind flags
 /// match WorldGlobals: 0 spot, 1 directional, 2 point, 3 rectangle (treated as point here).
 fn scene_lights(world_pos: vec3<f32>, n: vec3<f32>, v: vec3<f32>) -> vec3<f32> {
@@ -376,6 +505,7 @@ fn scene_lights(world_pos: vec3<f32>, n: vec3<f32>, v: vec3<f32>) -> vec3<f32> {
         if (ndl <= 0.0 || attenuation <= 0.0) {
             continue;
         }
+        attenuation *= positional_shadow_factor(i, world_pos, n);
         let h = normalize(l_dir + v);
         let shininess = mix(4.0, 64.0, clamp(mat.params.w, 0.0, 1.0));
         let spec = pow(max(dot(n, h), 0.0), shininess) * 0.2;
@@ -422,8 +552,8 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
     let h = normalize(l + v);
     let spec = direct * (pow(max(dot(n, h), 0.0), shininess) * 0.2);
 
-    // The key light stays shadowed and analytic; scene lights add on top without any shadow term so a
-    // low-spec machine pays one extra loop of at most LITE_MAX_LIGHTS iterations instead of more.
+    // The key light stays shadowed and analytic; scene lights add on top with their own
+    // 2x2-PCF spot/point shadow term when the tier assigns them a slot (never at Low).
     let extra = scene_lights(in.world, n, v);
     // Baked light replaces the hemispheric ambient term (it is the indirect light, measured
     // instead of guessed); the analytic direct terms stay, which is Unity's mixed-lighting
