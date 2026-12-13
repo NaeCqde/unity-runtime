@@ -211,6 +211,10 @@ pub struct FrameStats {
     pub terrain_draws: u32,
     /// Tree instances drawn this frame.
     pub tree_instances: u32,
+    /// Particle-system draws issued this frame (one instanced draw each).
+    pub particle_draws: u32,
+    /// Particles drawn this frame, across all systems.
+    pub particles: u32,
 }
 
 /// The per-frame constants: the view, the key light and its shadow cascades. The layout
@@ -511,6 +515,44 @@ struct RibbonDraw {
     transparent: bool,
 }
 
+/// GPU vertex layout for particle geometry: the unit quad (billboard
+/// modes) or an authored mesh (mesh mode), position plus UV.
+#[cfg(feature = "world")]
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct ParticleVertexGpu {
+    position: [f32; 3],
+    uv: [f32; 2],
+}
+
+/// GPU instance layout for one simulated particle. `params` carries the
+/// per-system constants (render mode, velocity/length scale, min size) so
+/// one shared camera uniform serves every system; `params2` carries the
+/// max size and pivot.
+#[cfg(feature = "world")]
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct ParticleInstanceGpu {
+    center: [f32; 3],
+    size: [f32; 3],
+    rotation: [f32; 3],
+    color: [f32; 4],
+    velocity: [f32; 3],
+    params: [f32; 4],
+    params2: [f32; 4],
+}
+
+/// One particle system's instanced draw ready for the pass.
+#[cfg(feature = "world")]
+struct ParticleDraw {
+    instance_start: u32,
+    instance_count: u32,
+    texture: Option<usize>,
+    blend: unity_render_core::world::ParticleBlend,
+    /// Index into the scene's uploaded particle meshes, for mesh mode.
+    mesh: Option<usize>,
+}
+
 /// Per-splat-pass uniform constants: four layers' tiling and surface
 /// parameters. The layout mirrors `TerrainUniform` in both terrain shaders.
 #[cfg(feature = "world")]
@@ -753,6 +795,27 @@ pub struct Renderer {
     ribbon_index_buffer: RefCell<wgpu::Buffer>,
     #[cfg(feature = "world")]
     ribbon_index_capacity: Cell<usize>,
+    // --- ParticleSystem resources (`world` feature only) ---
+    #[cfg(feature = "world")]
+    particle_module: wgpu::ShaderModule,
+    #[cfg(feature = "world")]
+    particle_pipeline_layout: wgpu::PipelineLayout,
+    /// Particle pipelines keyed by `(format, blend)` where blend is
+    /// 0 alpha, 1 additive, 2 opaque.
+    #[cfg(feature = "world")]
+    particle_pipelines: RefCell<HashMap<(wgpu::TextureFormat, u8), wgpu::RenderPipeline>>,
+    #[cfg(feature = "world")]
+    particle_uniform_buffer: wgpu::Buffer,
+    #[cfg(feature = "world")]
+    particle_uniform_group: wgpu::BindGroup,
+    #[cfg(feature = "world")]
+    particle_instance_buffer: RefCell<wgpu::Buffer>,
+    #[cfg(feature = "world")]
+    particle_instance_capacity: Cell<usize>,
+    #[cfg(feature = "world")]
+    particle_quad_vertex: wgpu::Buffer,
+    #[cfg(feature = "world")]
+    particle_quad_index: wgpu::Buffer,
 }
 
 impl Renderer {
@@ -1180,6 +1243,8 @@ impl Renderer {
         let ui_2d_module = compile_shader("ui_2d", shaders::UI_2D)?;
         #[cfg(feature = "world")]
         let ribbon_module = compile_shader("ribbon", shaders::RIBBON)?;
+        #[cfg(feature = "world")]
+        let particle_module = compile_shader("particle", shaders::PARTICLE)?;
 
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("unity-render"),
@@ -1738,6 +1803,85 @@ impl Renderer {
             )
         };
 
+        // --- ParticleSystem resources ---
+        #[cfg(feature = "world")]
+        let (
+            particle_pipeline_layout,
+            particle_uniform_buffer,
+            particle_uniform_group,
+            particle_instance_buffer,
+            particle_quad_vertex,
+            particle_quad_index,
+        ) = {
+            let uniform_layout =
+                device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some("particle uniform"),
+                    entries: &[uniform_entry(0, wgpu::ShaderStages::VERTEX)],
+                });
+            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("particle"),
+                bind_group_layouts: &[Some(&uniform_layout), Some(&ui_2d_tex_layout)],
+                immediate_size: 0,
+            });
+            // view_proj (64) + cam_right/cam_up/cam_forward/eye (4 x 16).
+            let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("particle uniform"),
+                size: 128,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let uniform_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("particle uniform"),
+                layout: &uniform_layout,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform_buffer.as_entire_binding(),
+                }],
+            });
+            let instance_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("particle instances"),
+                size: (1024 * std::mem::size_of::<ParticleInstanceGpu>()) as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let quad = [
+                ParticleVertexGpu {
+                    position: [-0.5, 0.5, 0.0],
+                    uv: [0.0, 1.0],
+                },
+                ParticleVertexGpu {
+                    position: [0.5, 0.5, 0.0],
+                    uv: [1.0, 1.0],
+                },
+                ParticleVertexGpu {
+                    position: [-0.5, -0.5, 0.0],
+                    uv: [0.0, 0.0],
+                },
+                ParticleVertexGpu {
+                    position: [0.5, -0.5, 0.0],
+                    uv: [1.0, 0.0],
+                },
+            ];
+            let quad_vertex = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("particle quad vertices"),
+                contents: bytemuck::cast_slice(&quad),
+                usage: wgpu::BufferUsages::VERTEX,
+            });
+            let quad_index = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("particle quad indices"),
+                contents: bytemuck::cast_slice(&[0u32, 2, 1, 1, 2, 3]),
+                usage: wgpu::BufferUsages::INDEX,
+            });
+            (
+                layout,
+                uniform_buffer,
+                uniform_group,
+                instance_buffer,
+                quad_vertex,
+                quad_index,
+            )
+        };
+
         // Terrain splat layout: uniform, sampler, the alpha map, then four
         // layers each of diffuse/normal/mask. The pipeline layout drops the
         // mesh shaders' bones group, shifting shadows/lightmap/probe down
@@ -1879,6 +2023,24 @@ impl Renderer {
             ribbon_index_buffer: RefCell::new(ribbon_index_buffer),
             #[cfg(feature = "world")]
             ribbon_index_capacity: Cell::new(512),
+            #[cfg(feature = "world")]
+            particle_module,
+            #[cfg(feature = "world")]
+            particle_pipeline_layout,
+            #[cfg(feature = "world")]
+            particle_pipelines: RefCell::new(HashMap::new()),
+            #[cfg(feature = "world")]
+            particle_uniform_buffer,
+            #[cfg(feature = "world")]
+            particle_uniform_group,
+            #[cfg(feature = "world")]
+            particle_instance_buffer: RefCell::new(particle_instance_buffer),
+            #[cfg(feature = "world")]
+            particle_instance_capacity: Cell::new(1024),
+            #[cfg(feature = "world")]
+            particle_quad_vertex,
+            #[cfg(feature = "world")]
+            particle_quad_index,
         })
     }
 
@@ -2690,6 +2852,42 @@ impl Renderer {
             uploaded
         };
 
+        // Particle meshes (mesh render mode), one geometry per system that
+        // carries one; billboard systems leave their slot empty.
+        #[cfg(feature = "world")]
+        let particle_meshes: Vec<Option<(wgpu::Buffer, wgpu::Buffer, u32)>> = scene
+            .world
+            .particles
+            .iter()
+            .map(|system| {
+                let mesh = system.mesh.as_ref().filter(|m| m.is_usable())?;
+                let vertices: Vec<ParticleVertexGpu> = mesh
+                    .positions
+                    .iter()
+                    .enumerate()
+                    .map(|(i, position)| ParticleVertexGpu {
+                        position: *position,
+                        uv: mesh.uvs.get(i).copied().unwrap_or([0.0, 0.0]),
+                    })
+                    .collect();
+                let vertex = self
+                    .device
+                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("particle mesh vertices"),
+                        contents: bytemuck::cast_slice(&vertices),
+                        usage: wgpu::BufferUsages::VERTEX,
+                    });
+                let index = self
+                    .device
+                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("particle mesh indices"),
+                        contents: bytemuck::cast_slice(&mesh.indices),
+                        usage: wgpu::BufferUsages::INDEX,
+                    });
+                Some((vertex, index, mesh.indices.len() as u32))
+            })
+            .collect();
+
         Ok(GpuScene {
             geometries,
             static_batches,
@@ -2734,6 +2932,14 @@ impl Renderer {
             trail_histories: RefCell::new(vec![Vec::new(); scene.world.trails.len()]),
             #[cfg(feature = "world")]
             sprites: scene.world.sprites.clone(),
+            #[cfg(feature = "world")]
+            particles: scene.world.particles.clone(),
+            #[cfg(feature = "world")]
+            particle_meshes,
+            #[cfg(feature = "world")]
+            particle_clock: Cell::new(0.0),
+            #[cfg(feature = "world")]
+            particle_time_override: Cell::new(None),
             lightmap_groups,
             probe_groups,
             _probe_cube_views: probe_cube_views,
@@ -2905,6 +3111,12 @@ impl Renderer {
     /// world draw pass that knows the view, not here.
     pub fn prepare(&self, scene: &GpuScene, time: f32) {
         self.update_bones(scene, time);
+        // The particle clock follows the frame time unless the caller
+        // pinned it with `GpuScene::set_particle_time`.
+        #[cfg(feature = "world")]
+        scene.particle_clock.set(time);
+        #[cfg(not(feature = "world"))]
+        let _ = scene;
     }
 
     /// Draw one view of [`RenderLayer::World`] into `color` and `depth` (clearing both).
@@ -3751,6 +3963,16 @@ impl Renderer {
         let ribbon_vertex_buf = self.ribbon_vertex_buffer.borrow();
         #[cfg(feature = "world")]
         let ribbon_index_buf = self.ribbon_index_buffer.borrow();
+        // Particle systems for this frame: simulated at the particle clock
+        // and uploaded as instances (one instanced draw per system).
+        #[cfg(feature = "world")]
+        let particle_draws = if is_ui {
+            Vec::new()
+        } else {
+            self.build_particle_draws(scene, view)
+        };
+        #[cfg(feature = "world")]
+        let particle_instance_buf = self.particle_instance_buffer.borrow();
 
         let color_load = if clear {
             wgpu::LoadOp::Clear(wgpu::Color {
@@ -3809,6 +4031,12 @@ impl Renderer {
             let terrain_first = self.terrain_pipeline(format, shader_mode, false);
             #[cfg(feature = "world")]
             let terrain_additive = self.terrain_pipeline(format, shader_mode, true);
+            #[cfg(feature = "world")]
+            let particle_alpha = self.particle_pipeline(format, 0);
+            #[cfg(feature = "world")]
+            let particle_additive = self.particle_pipeline(format, 1);
+            #[cfg(feature = "world")]
+            let particle_opaque = self.particle_pipeline(format, 2);
             for blend in [false, true] {
                 // 1) Static instanced batches
                 let static_pipe = if blend {
@@ -4051,6 +4279,50 @@ impl Renderer {
                         stats.draw_calls += 1;
                         stats.ribbon_draws += 1;
                         stats.triangles += draw.index_count / 3;
+                    }
+                }
+
+                // 5) Particle systems: instanced billboards/meshes, opaque
+                // ones with the opaque phase and alpha/additive ones with
+                // the blend phase, in sorting order.
+                #[cfg(feature = "world")]
+                {
+                    use unity_render_core::world::ParticleBlend;
+                    for draw in particle_draws
+                        .iter()
+                        .filter(|d| d.blend.is_transparent() == blend)
+                    {
+                        pass.set_pipeline(match draw.blend {
+                            ParticleBlend::Alpha => &particle_alpha,
+                            ParticleBlend::Additive => &particle_additive,
+                            ParticleBlend::Opaque => &particle_opaque,
+                        });
+                        let (vertex_buf, index_buf, index_count) = match draw
+                            .mesh
+                            .and_then(|i| scene.particle_meshes.get(i))
+                            .and_then(|m| m.as_ref())
+                        {
+                            Some((vertex, index, count)) => (vertex, index, *count),
+                            None => (&self.particle_quad_vertex, &self.particle_quad_index, 6),
+                        };
+                        pass.set_vertex_buffer(0, vertex_buf.slice(..));
+                        pass.set_vertex_buffer(1, particle_instance_buf.slice(..));
+                        pass.set_index_buffer(index_buf.slice(..), wgpu::IndexFormat::Uint32);
+                        pass.set_bind_group(0, &self.particle_uniform_group, &[]);
+                        let group = draw
+                            .texture
+                            .and_then(|i| scene.ui_scene_groups.get(i))
+                            .unwrap_or(&self.ui_white_group);
+                        pass.set_bind_group(1, group, &[]);
+                        pass.draw_indexed(
+                            0..index_count,
+                            0,
+                            draw.instance_start..draw.instance_start + draw.instance_count,
+                        );
+                        stats.draw_calls += 1;
+                        stats.particle_draws += 1;
+                        stats.particles += draw.instance_count;
+                        stats.triangles += (index_count / 3) * draw.instance_count;
                     }
                 }
             }
@@ -5067,6 +5339,254 @@ impl Renderer {
         // Cloned handle: the caller holds the opaque and blend pipelines at
         // once, which two RefCell borrows across a cache insert cannot do.
         self.ribbon_pipelines.borrow()[&key].clone()
+    }
+
+    /// Simulate this frame's particle systems at the scene's particle time
+    /// and upload their instances, returning one draw per non-empty system
+    /// in sorting order. Simulation lives in `unity-scene` and is
+    /// deterministic in `(system, time)`; this only uploads and resolves
+    /// textures/blend modes. The quality tier caps each system's particle
+    /// count (strict at Low).
+    #[cfg(feature = "world")]
+    fn build_particle_draws(&self, scene: &GpuScene, view: &View) -> Vec<ParticleDraw> {
+        use unity_render_core::world::ParticleRenderMode;
+        if scene.particles.is_empty() {
+            return Vec::new();
+        }
+        let time = scene.particle_time();
+        let cap = self.quality.get().max_particles();
+
+        // Camera basis from the view-projection rows: row 0 is the right
+        // axis scaled by proj_x, row 1 the up axis scaled by proj_y, and
+        // row 3 the forward axis (perspective w row).
+        let vp = &view.view_projection;
+        let row = |r: usize| [vp[r], vp[4 + r], vp[8 + r]];
+        let norm = |v: [f32; 3]| {
+            let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+            if len > 1e-9 {
+                [v[0] / len, v[1] / len, v[2] / len]
+            } else {
+                [0.0; 3]
+            }
+        };
+        let right = norm(row(0));
+        let up_row = row(1);
+        let proj_y = (up_row[0] * up_row[0] + up_row[1] * up_row[1] + up_row[2] * up_row[2]).sqrt();
+        let up = norm(up_row);
+        let mut forward = norm(row(3));
+        if forward == [0.0; 3] {
+            // Orthographic projection: forward is right × up, negated.
+            forward = norm([
+                up[1] * right[2] - up[2] * right[1],
+                up[2] * right[0] - up[0] * right[2],
+                up[0] * right[1] - up[1] * right[0],
+            ]);
+        }
+        let mut uniform = [0.0f32; 32];
+        uniform[..16].copy_from_slice(vp);
+        uniform[16..19].copy_from_slice(&right);
+        uniform[19] = proj_y;
+        uniform[20..23].copy_from_slice(&up);
+        uniform[24..27].copy_from_slice(&forward);
+        uniform[28..31].copy_from_slice(&view.eye);
+        self.queue.write_buffer(
+            &self.particle_uniform_buffer,
+            0,
+            bytemuck::cast_slice(&uniform),
+        );
+
+        let mut order: Vec<usize> = (0..scene.particles.len()).collect();
+        order.sort_by_key(|&i| {
+            let system = &scene.particles[i];
+            (system.blend.is_transparent(), system.sorting_order)
+        });
+
+        let mut instances: Vec<ParticleInstanceGpu> = Vec::new();
+        let mut draws: Vec<ParticleDraw> = Vec::new();
+        for index in order {
+            let system = &scene.particles[index];
+            if !system.play_on_awake || system.render_mode == ParticleRenderMode::None {
+                continue;
+            }
+            let particles = unity_scene::particles::evaluate_particles(system, time, view.eye, cap);
+            if particles.is_empty() {
+                continue;
+            }
+            let mode = match system.render_mode {
+                ParticleRenderMode::Billboard => 0.0,
+                ParticleRenderMode::Stretch => 1.0,
+                ParticleRenderMode::HorizontalBillboard => 2.0,
+                ParticleRenderMode::VerticalBillboard => 3.0,
+                // Mesh mode without a usable mesh falls back to billboards.
+                ParticleRenderMode::Mesh
+                    if scene
+                        .particle_meshes
+                        .get(index)
+                        .is_some_and(|m| m.is_some()) =>
+                {
+                    4.0
+                }
+                _ => 0.0,
+            };
+            let instance_start = instances.len() as u32;
+            instances.extend(particles.iter().map(|particle| ParticleInstanceGpu {
+                center: particle.position,
+                size: particle.size,
+                rotation: particle.rotation,
+                color: particle.color,
+                velocity: particle.velocity,
+                params: [
+                    mode,
+                    system.velocity_scale,
+                    system.length_scale,
+                    system.min_particle_size,
+                ],
+                params2: [
+                    system.max_particle_size,
+                    system.pivot[0],
+                    system.pivot[1],
+                    0.0,
+                ],
+            }));
+            draws.push(ParticleDraw {
+                instance_start,
+                instance_count: particles.len() as u32,
+                texture: system.texture.or_else(|| {
+                    scene
+                        .material_textures
+                        .get(system.material)
+                        .copied()
+                        .flatten()
+                }),
+                blend: system.blend,
+                mesh: (mode == 4.0).then_some(index),
+            });
+        }
+        if instances.is_empty() {
+            return Vec::new();
+        }
+        if instances.len() > self.particle_instance_capacity.get() {
+            let new_cap = instances.len().next_power_of_two().max(1024);
+            *self.particle_instance_buffer.borrow_mut() =
+                self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("particle instances"),
+                    size: (new_cap * std::mem::size_of::<ParticleInstanceGpu>()) as u64,
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+            self.particle_instance_capacity.set(new_cap);
+        }
+        {
+            let buffer = self.particle_instance_buffer.borrow();
+            self.queue
+                .write_buffer(&buffer, 0, bytemuck::cast_slice(&instances));
+        }
+        draws
+    }
+
+    /// The particle pipeline for `(format, blend)`, built on first use and
+    /// cached. Blend 0 is alpha, 1 additive, 2 opaque. All depth-test
+    /// against the world; only opaque writes depth.
+    #[cfg(feature = "world")]
+    fn particle_pipeline(&self, format: wgpu::TextureFormat, blend: u8) -> wgpu::RenderPipeline {
+        let key = (format, blend);
+        if !self.particle_pipelines.borrow().contains_key(&key) {
+            let blend_state = match blend {
+                // Additive: source alpha over one, as Unity's additive
+                // particle shaders blend.
+                1 => wgpu::BlendState {
+                    color: wgpu::BlendComponent {
+                        src_factor: wgpu::BlendFactor::SrcAlpha,
+                        dst_factor: wgpu::BlendFactor::One,
+                        operation: wgpu::BlendOperation::Add,
+                    },
+                    alpha: wgpu::BlendComponent {
+                        src_factor: wgpu::BlendFactor::One,
+                        dst_factor: wgpu::BlendFactor::One,
+                        operation: wgpu::BlendOperation::Add,
+                    },
+                },
+                2 => wgpu::BlendState::REPLACE,
+                _ => wgpu::BlendState::ALPHA_BLENDING,
+            };
+            let targets = [Some(wgpu::ColorTargetState {
+                format,
+                blend: Some(blend_state),
+                write_mask: wgpu::ColorWrites::ALL,
+            })];
+            let attr =
+                |format: wgpu::VertexFormat, offset: u64, location: u32| wgpu::VertexAttribute {
+                    format,
+                    offset,
+                    shader_location: location,
+                };
+            let vertex_attrs = [
+                attr(wgpu::VertexFormat::Float32x3, 0, 0),
+                attr(wgpu::VertexFormat::Float32x2, 12, 1),
+            ];
+            let instance_attrs = [
+                attr(wgpu::VertexFormat::Float32x3, 0, 2),
+                attr(wgpu::VertexFormat::Float32x3, 12, 3),
+                attr(wgpu::VertexFormat::Float32x3, 24, 4),
+                attr(wgpu::VertexFormat::Float32x4, 36, 5),
+                attr(wgpu::VertexFormat::Float32x3, 52, 6),
+                attr(wgpu::VertexFormat::Float32x4, 64, 7),
+                attr(wgpu::VertexFormat::Float32x4, 80, 8),
+            ];
+            let vlayout = [
+                Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<ParticleVertexGpu>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &vertex_attrs,
+                }),
+                Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<ParticleInstanceGpu>() as u64,
+                    step_mode: wgpu::VertexStepMode::Instance,
+                    attributes: &instance_attrs,
+                }),
+            ];
+            let pipeline = self
+                .device
+                .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some(match blend {
+                        1 => "particle additive",
+                        2 => "particle opaque",
+                        _ => "particle alpha",
+                    }),
+                    layout: Some(&self.particle_pipeline_layout),
+                    vertex: wgpu::VertexState {
+                        module: &self.particle_module,
+                        entry_point: Some("vs_particle"),
+                        compilation_options: Default::default(),
+                        buffers: &vlayout,
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &self.particle_module,
+                        entry_point: Some("fs_particle"),
+                        compilation_options: Default::default(),
+                        targets: &targets,
+                    }),
+                    primitive: wgpu::PrimitiveState {
+                        topology: wgpu::PrimitiveTopology::TriangleList,
+                        // Billboards and particle meshes are visible from
+                        // both sides.
+                        cull_mode: None,
+                        ..Default::default()
+                    },
+                    depth_stencil: Some(wgpu::DepthStencilState {
+                        format: DEPTH_FORMAT,
+                        depth_write_enabled: Some(blend == 2),
+                        depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                        stencil: wgpu::StencilState::default(),
+                        bias: wgpu::DepthBiasState::default(),
+                    }),
+                    multisample: wgpu::MultisampleState::default(),
+                    multiview_mask: None,
+                    cache: None,
+                });
+            self.particle_pipelines.borrow_mut().insert(key, pipeline);
+        }
+        self.particle_pipelines.borrow()[&key].clone()
     }
 
     /// The terrain surface pipeline for a format, shader mode and splat
@@ -6541,6 +7061,18 @@ pub struct GpuScene {
     /// SpriteRenderers captured at upload.
     #[cfg(feature = "world")]
     sprites: Vec<unity_render_core::world::Sprite>,
+    /// ParticleSystems captured at upload (settings; simulated per frame).
+    #[cfg(feature = "world")]
+    particles: Vec<unity_render_core::world::ParticleSystem>,
+    /// Uploaded particle meshes, parallel to `particles` (mesh mode only).
+    #[cfg(feature = "world")]
+    particle_meshes: Vec<Option<(wgpu::Buffer, wgpu::Buffer, u32)>>,
+    /// The particle clock: the last frame time `prepare` was given.
+    #[cfg(feature = "world")]
+    particle_clock: Cell<f32>,
+    /// A pinned particle time, when the caller set one; wins over the clock.
+    #[cfg(feature = "world")]
+    particle_time_override: Cell<Option<f32>>,
     /// One bind group per baked lightmap page, in page order; empty without the `world`
     /// feature or when the input carried no lightmaps.
     lightmap_groups: Vec<wgpu::BindGroup>,
@@ -6661,6 +7193,35 @@ impl GpuScene {
         if let Some(history) = self.trail_histories.borrow_mut().get_mut(index) {
             *history = points;
         }
+    }
+
+    /// How many ParticleSystems this scene carries.
+    #[cfg(feature = "world")]
+    pub fn particle_system_count(&self) -> usize {
+        self.particles.len()
+    }
+
+    /// Pin the particle simulation time, or release it back to the frame
+    /// clock with `None`. By default particles simulate at the time
+    /// `Renderer::prepare` was last given (the animation clock), so a
+    /// still render at time `t` shows the particles alive at `t` and a
+    /// window advancing time animates them. Pinning is the runtime half
+    /// for a caller with its own particle clock — the analogue of
+    /// [`Self::set_trail_history`] for trails. The simulation is
+    /// deterministic, so the same pinned time always draws the same
+    /// particles.
+    #[cfg(feature = "world")]
+    pub fn set_particle_time(&self, time: Option<f32>) {
+        self.particle_time_override.set(time);
+    }
+
+    /// The time particles currently simulate at (the pinned time, else the
+    /// frame clock).
+    #[cfg(feature = "world")]
+    pub fn particle_time(&self) -> f32 {
+        self.particle_time_override
+            .get()
+            .unwrap_or_else(|| self.particle_clock.get())
     }
 
     /// How many baked lightmap pages this scene carries (usable or not).
@@ -8697,5 +9258,178 @@ mod tests {
                 "{tier}: right splat should be green-dominant, got {right:?}"
             );
         }
+    }
+    /// ParticleSystems simulate deterministically at the frame time and
+    /// draw as instanced billboards (alpha and additive), the quality tier
+    /// caps the per-system count, a pinned particle time overrides the
+    /// clock, and mesh mode instances the authored mesh.
+    #[cfg(feature = "world")]
+    #[test]
+    fn particle_systems_draw_billboards_and_respect_the_tier_cap() {
+        use unity_render_core::model::Texture;
+        use unity_render_core::world::{
+            MinMaxCurve, MinMaxGradient, ParticleBlend, ParticleBurst, ParticleMesh,
+            ParticleRenderMode, ParticleSystem,
+        };
+        let Ok(renderer) = Renderer::new() else {
+            return; // skip if no GPU adapter on CI
+        };
+        let camera = Camera {
+            target: [0.0; 3],
+            yaw: 0.0,
+            pitch: 0.0,
+            distance: 5.0,
+            fov: std::f32::consts::FRAC_PI_4,
+            near: 0.1,
+            far: 500.0,
+            ..Default::default()
+        };
+        let burst_system = |blend: ParticleBlend, color: [f32; 4]| {
+            let mut system = ParticleSystem {
+                duration: 5.0,
+                looping: false,
+                start_lifetime: MinMaxCurve::constant(2.0),
+                start_speed: MinMaxCurve::constant(0.0),
+                start_size: MinMaxCurve::constant(1.0),
+                start_color: MinMaxGradient::color(color),
+                max_particles: 1000,
+                seed: 7,
+                blend,
+                ..Default::default()
+            };
+            system.emission.rate_over_time = MinMaxCurve::constant(0.0);
+            system.emission.bursts = vec![ParticleBurst {
+                count: MinMaxCurve::constant(20.0),
+                ..Default::default()
+            }];
+            system.shape.enabled = false;
+            system
+        };
+        let centre = |pixels: &[u8]| -> [u8; 3] {
+            let i = (32 * 64 + 32) * 4;
+            [pixels[i], pixels[i + 1], pixels[i + 2]]
+        };
+
+        // Alpha-blended red burst at the origin: the centre pixel is red.
+        let mut scene = RenderScene {
+            name: "particles".into(),
+            materials: vec![Material {
+                color: [1.0; 4],
+                surface: unity_render_core::model::Surface::Transparent,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        scene
+            .world
+            .particles
+            .push(burst_system(ParticleBlend::Alpha, [1.0, 0.0, 0.0, 0.8]));
+        let gpu = renderer.upload(&scene).unwrap();
+        assert_eq!(gpu.particle_system_count(), 1);
+        let pixels = renderer.render(&gpu, &camera, 0.5, 64, 64).unwrap();
+        let stats = renderer.last_stats();
+        assert_eq!(stats.particle_draws, 1);
+        assert_eq!(stats.particles, 20);
+        let px = centre(&pixels);
+        assert!(
+            px[0] > 100 && px[0] > px[1] + 40,
+            "centre should be red, got {px:?}"
+        );
+
+        // After the burst dies (non-looping, lifetime 2s) nothing draws;
+        // pinning the particle time brings the same particles back.
+        renderer.render(&gpu, &camera, 10.0, 64, 64).unwrap();
+        assert_eq!(renderer.last_stats().particles, 0);
+        gpu.set_particle_time(Some(0.5));
+        let pinned = renderer.render(&gpu, &camera, 10.0, 64, 64).unwrap();
+        assert_eq!(renderer.last_stats().particles, 20);
+        assert_eq!(centre(&pinned), px, "pinned time is deterministic");
+        gpu.set_particle_time(None);
+
+        // Additive green over the dark clear colour: green dominates.
+        let mut scene = RenderScene {
+            name: "particles additive".into(),
+            materials: vec![Material {
+                color: [1.0; 4],
+                surface: unity_render_core::model::Surface::Transparent,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        scene
+            .world
+            .particles
+            .push(burst_system(ParticleBlend::Additive, [0.0, 0.5, 0.0, 1.0]));
+        let gpu = renderer.upload(&scene).unwrap();
+        let pixels = renderer.render(&gpu, &camera, 0.5, 64, 64).unwrap();
+        let px = centre(&pixels);
+        assert!(
+            px[1] > 100 && px[1] > px[0] + 40,
+            "centre should be green, got {px:?}"
+        );
+
+        // The tier cap: a huge rate is bounded at Low, larger at High.
+        let mut scene = RenderScene {
+            name: "particles cap".into(),
+            materials: vec![Material::default()],
+            ..Default::default()
+        };
+        let mut system = burst_system(ParticleBlend::Alpha, [1.0; 4]);
+        system.looping = true;
+        system.max_particles = 100_000;
+        system.emission.bursts.clear();
+        system.emission.rate_over_time = MinMaxCurve::constant(100_000.0);
+        scene.world.particles.push(system);
+        let gpu = renderer.upload(&scene).unwrap();
+        renderer.set_quality(QualityTier::Low);
+        renderer.render(&gpu, &camera, 1.0, 64, 64).unwrap();
+        let low = renderer.last_stats().particles;
+        assert!(low > 0 && low <= 256, "Low caps at 256, got {low}");
+        renderer.set_quality(QualityTier::High);
+        renderer.render(&gpu, &camera, 1.0, 64, 64).unwrap();
+        let high = renderer.last_stats().particles;
+        assert!(high > low, "High draws more ({high}) than Low ({low})");
+        renderer.set_quality(QualityTier::Low);
+
+        // Mesh mode instances the authored mesh (a quad here), textured.
+        let mut scene = RenderScene {
+            name: "particles mesh".into(),
+            materials: vec![Material {
+                color: [1.0; 4],
+                main_texture: Some(0),
+                surface: unity_render_core::model::Surface::Transparent,
+                ..Default::default()
+            }],
+            textures: vec![Texture {
+                width: 4,
+                height: 4,
+                data: [0u8, 0, 255, 255].repeat(16),
+                name: String::new(),
+                srgb: true,
+            }],
+            ..Default::default()
+        };
+        let mut system = burst_system(ParticleBlend::Alpha, [1.0; 4]);
+        system.render_mode = ParticleRenderMode::Mesh;
+        system.texture = Some(0);
+        system.mesh = Some(ParticleMesh {
+            positions: vec![
+                [-0.5, -0.5, 0.0],
+                [0.5, -0.5, 0.0],
+                [0.5, 0.5, 0.0],
+                [-0.5, 0.5, 0.0],
+            ],
+            uvs: vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+            indices: vec![0, 1, 2, 0, 2, 3],
+        });
+        scene.world.particles.push(system);
+        let gpu = renderer.upload(&scene).unwrap();
+        let pixels = renderer.render(&gpu, &camera, 0.5, 64, 64).unwrap();
+        assert_eq!(renderer.last_stats().particles, 20);
+        let px = centre(&pixels);
+        assert!(
+            px[2] > 100 && px[2] > px[0] + 40,
+            "centre should be blue, got {px:?}"
+        );
     }
 }

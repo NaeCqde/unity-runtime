@@ -602,6 +602,8 @@ pub struct WorldLights {
     pub sprites: Vec<Sprite>,
     /// `Terrain`s (heightmap surface, splat layers, trees).
     pub terrains: Vec<Terrain>,
+    /// `ParticleSystem`s (settings; the simulation is evaluated per frame).
+    pub particles: Vec<ParticleSystem>,
 }
 
 impl WorldLights {
@@ -641,12 +643,14 @@ impl WorldLights {
             .or_else(|| contributing.clone().next())
     }
 
-    /// Whether the scene carries any line/trail/sprite/terrain component to draw.
+    /// Whether the scene carries any line/trail/sprite/terrain/particle
+    /// component to draw.
     pub fn has_components(&self) -> bool {
         !self.lines.is_empty()
             || !self.trails.is_empty()
             || !self.sprites.is_empty()
             || !self.terrains.is_empty()
+            || !self.particles.is_empty()
     }
 
     /// Whether any terrain surface can draw.
@@ -1439,6 +1443,698 @@ impl Terrain {
             self.heightmap.sample_uv(u, v) * size[1],
             v.clamp(0.0, 1.0) * size[2],
         ]
+    }
+}
+
+/// How a [`MinMaxCurve`] picks its value (Unity `ParticleSystemCurveMode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CurveMode {
+    /// One constant.
+    #[default]
+    Constant,
+    /// One curve, scaled by the scalar.
+    Curve,
+    /// A random blend of two curves, scaled by the scalar.
+    TwoCurves,
+    /// A random value between two constants.
+    TwoConstants,
+}
+
+impl CurveMode {
+    /// Map Unity's serialized `minMaxState`.
+    pub fn from_unity(value: i32) -> CurveMode {
+        use unity_asset_model::classes::particle_system::curve_mode;
+        match value {
+            curve_mode::CURVE => CurveMode::Curve,
+            curve_mode::TWO_CURVES => CurveMode::TwoCurves,
+            curve_mode::TWO_CONSTANTS => CurveMode::TwoConstants,
+            _ => CurveMode::Constant,
+        }
+    }
+}
+
+/// A particle value that may be constant, curved over time, or random
+/// between two constants/curves: the render-scene form of Unity's
+/// `MinMaxCurve`. `scalar` is the constant, or the curve multiplier in the
+/// curve modes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MinMaxCurve {
+    /// How the value is picked.
+    pub mode: CurveMode,
+    /// The constant / curve multiplier.
+    pub scalar: f32,
+    /// The lower constant (two-constants mode).
+    pub min_scalar: f32,
+    /// The (upper) curve.
+    pub max_curve: Curve,
+    /// The lower curve (two-curves mode).
+    pub min_curve: Curve,
+}
+
+impl Default for MinMaxCurve {
+    fn default() -> MinMaxCurve {
+        MinMaxCurve::constant(0.0)
+    }
+}
+
+impl MinMaxCurve {
+    /// A constant value.
+    pub fn constant(value: f32) -> MinMaxCurve {
+        MinMaxCurve {
+            mode: CurveMode::Constant,
+            scalar: value,
+            min_scalar: value,
+            max_curve: Curve::constant(1.0),
+            min_curve: Curve::constant(1.0),
+        }
+    }
+
+    /// Evaluate at normalized `time`; `random01` is the per-particle draw
+    /// the two-value modes blend with (ignored otherwise, so a fixed draw
+    /// is deterministic).
+    pub fn evaluate(&self, time: f32, random01: f32) -> f32 {
+        let r = random01.clamp(0.0, 1.0);
+        match self.mode {
+            CurveMode::Curve => self.max_curve.evaluate(time) * self.scalar,
+            CurveMode::TwoCurves => {
+                let lo = self.min_curve.evaluate(time);
+                let hi = self.max_curve.evaluate(time);
+                (lo + (hi - lo) * r) * self.scalar
+            }
+            CurveMode::TwoConstants => self.min_scalar + (self.scalar - self.min_scalar) * r,
+            CurveMode::Constant => self.scalar,
+        }
+    }
+}
+
+/// How a [`MinMaxGradient`] picks its colour (Unity
+/// `ParticleSystemGradientMode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GradientMode {
+    /// One colour.
+    #[default]
+    Color,
+    /// One gradient over the lifetime.
+    Gradient,
+    /// A random colour between two colours.
+    TwoColors,
+    /// A random blend of two gradients over the lifetime.
+    TwoGradients,
+    /// A random point of one gradient, fixed for the particle's life.
+    RandomColor,
+}
+
+impl GradientMode {
+    /// Map Unity's serialized `minMaxState`.
+    pub fn from_unity(value: i32) -> GradientMode {
+        use unity_asset_model::classes::particle_system::gradient_mode;
+        match value {
+            gradient_mode::GRADIENT => GradientMode::Gradient,
+            gradient_mode::TWO_COLORS => GradientMode::TwoColors,
+            gradient_mode::TWO_GRADIENTS => GradientMode::TwoGradients,
+            gradient_mode::RANDOM_COLOR => GradientMode::RandomColor,
+            _ => GradientMode::Color,
+        }
+    }
+}
+
+/// A particle colour that may be constant, graded over the lifetime, or
+/// random between two colours/gradients: the render-scene form of Unity's
+/// `MinMaxGradient`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MinMaxGradient {
+    /// How the colour is picked.
+    pub mode: GradientMode,
+    /// The lower colour (two-colours mode).
+    pub min_color: [f32; 4],
+    /// The colour itself / the upper colour.
+    pub max_color: [f32; 4],
+    /// The lower gradient (two-gradients mode).
+    pub min_gradient: Gradient,
+    /// The gradient itself / the upper gradient.
+    pub max_gradient: Gradient,
+}
+
+impl Default for MinMaxGradient {
+    fn default() -> MinMaxGradient {
+        MinMaxGradient::color([1.0; 4])
+    }
+}
+
+impl MinMaxGradient {
+    /// A single colour.
+    pub fn color(color: [f32; 4]) -> MinMaxGradient {
+        MinMaxGradient {
+            mode: GradientMode::Color,
+            min_color: color,
+            max_color: color,
+            min_gradient: Gradient::default(),
+            max_gradient: Gradient::default(),
+        }
+    }
+
+    /// Evaluate at normalized lifetime `time`; `random01` is the
+    /// per-particle draw the two-value modes blend with.
+    pub fn evaluate(&self, time: f32, random01: f32) -> [f32; 4] {
+        let r = random01.clamp(0.0, 1.0);
+        let lerp = |lo: [f32; 4], hi: [f32; 4]| {
+            [
+                lo[0] + (hi[0] - lo[0]) * r,
+                lo[1] + (hi[1] - lo[1]) * r,
+                lo[2] + (hi[2] - lo[2]) * r,
+                lo[3] + (hi[3] - lo[3]) * r,
+            ]
+        };
+        match self.mode {
+            GradientMode::Gradient => self.max_gradient.evaluate(time),
+            GradientMode::TwoColors => lerp(self.min_color, self.max_color),
+            GradientMode::TwoGradients => lerp(
+                self.min_gradient.evaluate(time),
+                self.max_gradient.evaluate(time),
+            ),
+            GradientMode::RandomColor => self.max_gradient.evaluate(r),
+            GradientMode::Color => self.max_color,
+        }
+    }
+}
+
+/// One emission burst.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParticleBurst {
+    /// Seconds into the cycle the burst fires.
+    pub time: f32,
+    /// Particles per firing.
+    pub count: MinMaxCurve,
+    /// Firings per cycle (0 = every cycle, forever when looping).
+    pub cycle_count: i32,
+    /// Seconds between firings within a cycle.
+    pub repeat_interval: f32,
+    /// Chance a firing happens at all.
+    pub probability: f32,
+}
+
+impl Default for ParticleBurst {
+    fn default() -> ParticleBurst {
+        ParticleBurst {
+            time: 0.0,
+            count: MinMaxCurve::constant(30.0),
+            cycle_count: 1,
+            repeat_interval: 0.01,
+            probability: 1.0,
+        }
+    }
+}
+
+/// The emission module: continuous rate plus bursts.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParticleEmission {
+    /// Whether emission is on.
+    pub enabled: bool,
+    /// Particles per second (curve time is the cycle fraction).
+    pub rate_over_time: MinMaxCurve,
+    /// Particles per world unit travelled (needs emitter motion; a static
+    /// evaluation emits none of these).
+    pub rate_over_distance: MinMaxCurve,
+    /// Bursts.
+    pub bursts: Vec<ParticleBurst>,
+}
+
+impl Default for ParticleEmission {
+    fn default() -> ParticleEmission {
+        ParticleEmission {
+            enabled: true,
+            rate_over_time: MinMaxCurve::constant(10.0),
+            rate_over_distance: MinMaxCurve::constant(0.0),
+            bursts: Vec::new(),
+        }
+    }
+}
+
+/// The emitter shape kind (Unity's shape types, shells folded into
+/// [`ParticleShape::shell`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ParticleShapeKind {
+    /// Inside/on a sphere.
+    Sphere,
+    /// Inside/on a hemisphere.
+    Hemisphere,
+    /// A cone (the Unity default).
+    #[default]
+    Cone,
+    /// Inside/on a box.
+    Box,
+    /// Inside/on a circle.
+    Circle,
+    /// A donut (torus).
+    Donut,
+    /// Inside a rectangle.
+    Rectangle,
+    /// Along one edge.
+    Edge,
+    /// From a mesh/sprite surface (approximated as a sphere here: the
+    /// surface sampling data is not carried).
+    Mesh,
+}
+
+impl ParticleShapeKind {
+    /// Map Unity's serialized shape `type`, returning the kind and whether
+    /// it is the shell (surface-only) variant.
+    pub fn from_unity(value: i32) -> (ParticleShapeKind, bool) {
+        use unity_asset_model::classes::particle_system::shape_type as t;
+        match value {
+            t::SPHERE => (ParticleShapeKind::Sphere, false),
+            t::SPHERE_SHELL => (ParticleShapeKind::Sphere, true),
+            t::HEMISPHERE => (ParticleShapeKind::Hemisphere, false),
+            t::HEMISPHERE_SHELL => (ParticleShapeKind::Hemisphere, true),
+            t::CONE | t::CONE_VOLUME => (ParticleShapeKind::Cone, false),
+            t::CONE_SHELL | t::CONE_VOLUME_SHELL => (ParticleShapeKind::Cone, true),
+            t::BOX => (ParticleShapeKind::Box, false),
+            t::BOX_SHELL | t::BOX_EDGE => (ParticleShapeKind::Box, true),
+            t::CIRCLE => (ParticleShapeKind::Circle, false),
+            t::CIRCLE_EDGE => (ParticleShapeKind::Circle, true),
+            t::SINGLE_SIDED_EDGE => (ParticleShapeKind::Edge, false),
+            t::DONUT => (ParticleShapeKind::Donut, false),
+            t::RECTANGLE => (ParticleShapeKind::Rectangle, false),
+            _ => (ParticleShapeKind::Mesh, false),
+        }
+    }
+}
+
+/// The shape module: where particles spawn and which way they head.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParticleShape {
+    /// Whether the shape is on (off = spawn at the emitter point, forward).
+    pub enabled: bool,
+    /// Shape kind.
+    pub kind: ParticleShapeKind,
+    /// Surface-only variant.
+    pub shell: bool,
+    /// Cone half-angle in degrees.
+    pub angle_deg: f32,
+    /// Sphere/cone/circle/donut radius.
+    pub radius: f32,
+    /// 0 = surface only, 1 = full volume.
+    pub radius_thickness: f32,
+    /// Emission arc in degrees.
+    pub arc_deg: f32,
+    /// Arc mode (0 random, 1 loop, 2 ping-pong, 3 burst spread).
+    pub arc_mode: i32,
+    /// Arc quantization step as a fraction.
+    pub arc_spread: f32,
+    /// Cone length.
+    pub length: f32,
+    /// Box shell thickness per axis (0..=1).
+    pub box_thickness: [f32; 3],
+    /// Donut tube radius.
+    pub donut_radius: f32,
+    /// Shape offset in emitter space.
+    pub position: [f32; 3],
+    /// Shape rotation in emitter space, Euler degrees.
+    pub rotation_deg: [f32; 3],
+    /// Shape scale (box/rectangle extents ride on this).
+    pub scale: [f32; 3],
+    /// Orient particles along their initial velocity.
+    pub align_to_direction: bool,
+    /// 0..=1 blend toward a random direction.
+    pub random_direction_amount: f32,
+    /// 0..=1 blend toward the spherical direction.
+    pub spherical_direction_amount: f32,
+    /// Spawn position jitter amount.
+    pub random_position_amount: f32,
+    /// Spawn offset along the shape normal.
+    pub normal_offset: f32,
+}
+
+impl Default for ParticleShape {
+    fn default() -> ParticleShape {
+        ParticleShape {
+            enabled: true,
+            kind: ParticleShapeKind::Cone,
+            shell: false,
+            angle_deg: 25.0,
+            radius: 1.0,
+            radius_thickness: 1.0,
+            arc_deg: 360.0,
+            arc_mode: 0,
+            arc_spread: 0.0,
+            length: 5.0,
+            box_thickness: [0.0; 3],
+            donut_radius: 0.2,
+            position: [0.0; 3],
+            rotation_deg: [0.0; 3],
+            scale: [1.0; 3],
+            align_to_direction: false,
+            random_direction_amount: 0.0,
+            spherical_direction_amount: 0.0,
+            random_position_amount: 0.0,
+            normal_offset: 0.0,
+        }
+    }
+}
+
+/// Which space particles live in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ParticleSimulationSpace {
+    /// The emitter's local space (particles follow the emitter).
+    #[default]
+    Local,
+    /// World space (particles stay behind when the emitter moves; a static
+    /// evaluation cannot tell the two apart and treats both as world).
+    World,
+}
+
+impl ParticleSimulationSpace {
+    /// Map Unity's serialized `simulationSpace` (custom folds into world).
+    pub fn from_unity(value: i32) -> ParticleSimulationSpace {
+        use unity_asset_model::classes::particle_system::simulation_space;
+        match value {
+            simulation_space::WORLD | simulation_space::CUSTOM => ParticleSimulationSpace::World,
+            _ => ParticleSimulationSpace::Local,
+        }
+    }
+}
+
+/// How particles are drawn (Unity `ParticleSystemRenderMode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ParticleRenderMode {
+    /// Camera-facing quads.
+    #[default]
+    Billboard,
+    /// Quads stretched along the particle velocity.
+    Stretch,
+    /// Quads lying in the XZ plane.
+    HorizontalBillboard,
+    /// Upright quads facing the camera horizontally.
+    VerticalBillboard,
+    /// A mesh instanced per particle (billboard when no mesh was loaded).
+    Mesh,
+    /// Nothing drawn.
+    None,
+}
+
+impl ParticleRenderMode {
+    /// Map Unity's serialized `m_RenderMode`.
+    pub fn from_unity(value: i32) -> ParticleRenderMode {
+        use unity_asset_model::classes::particle_system::render_mode as m;
+        match value {
+            m::STRETCH => ParticleRenderMode::Stretch,
+            m::HORIZONTAL_BILLBOARD => ParticleRenderMode::HorizontalBillboard,
+            m::VERTICAL_BILLBOARD => ParticleRenderMode::VerticalBillboard,
+            m::MESH => ParticleRenderMode::Mesh,
+            m::NONE => ParticleRenderMode::None,
+            _ => ParticleRenderMode::Billboard,
+        }
+    }
+}
+
+/// How particles sort within a system (Unity `ParticleSystemSortMode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ParticleSortMode {
+    /// Emission order.
+    #[default]
+    None,
+    /// Back to front by camera distance.
+    Distance,
+    /// Oldest in front.
+    OldestInFront,
+    /// Youngest in front.
+    YoungestInFront,
+}
+
+impl ParticleSortMode {
+    /// Map Unity's serialized `m_SortMode`.
+    pub fn from_unity(value: i32) -> ParticleSortMode {
+        use unity_asset_model::classes::particle_system::sort_mode as m;
+        match value {
+            m::DISTANCE => ParticleSortMode::Distance,
+            m::OLDEST_IN_FRONT => ParticleSortMode::OldestInFront,
+            m::YOUNGEST_IN_FRONT => ParticleSortMode::YoungestInFront,
+            _ => ParticleSortMode::None,
+        }
+    }
+}
+
+/// How a particle system's fragments blend, decided from its material at
+/// load time (additive particle shaders, transparent alpha, or opaque).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ParticleBlend {
+    /// Normal alpha blending, no depth write.
+    #[default]
+    Alpha,
+    /// Additive blending (source alpha, one), no depth write.
+    Additive,
+    /// No blending, depth write.
+    Opaque,
+}
+
+impl ParticleBlend {
+    /// Whether this blend draws in the transparent phase.
+    pub fn is_transparent(self) -> bool {
+        !matches!(self, ParticleBlend::Opaque)
+    }
+}
+
+/// The velocity-over-lifetime module (curve time is the lifetime fraction).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParticleVelocity {
+    /// Linear velocity per axis.
+    pub linear: [MinMaxCurve; 3],
+    /// Orbital velocity per axis (radians/sec).
+    pub orbital: [MinMaxCurve; 3],
+    /// Velocity away from the emitter centre.
+    pub radial: MinMaxCurve,
+    /// Multiplier on the particle's current speed.
+    pub speed_modifier: MinMaxCurve,
+    /// Evaluate in world axes instead of emitter axes.
+    pub in_world_space: bool,
+}
+
+impl Default for ParticleVelocity {
+    fn default() -> ParticleVelocity {
+        ParticleVelocity {
+            linear: Default::default(),
+            orbital: Default::default(),
+            radial: MinMaxCurve::default(),
+            speed_modifier: MinMaxCurve::constant(1.0),
+            in_world_space: false,
+        }
+    }
+}
+
+/// The size-over-lifetime module: a size multiplier over the lifetime.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParticleSizeOverLifetime {
+    /// Uniform multiplier (when not separate-axes).
+    pub size: MinMaxCurve,
+    /// Per-axis multipliers (separate-axes mode).
+    pub axes: [MinMaxCurve; 3],
+    /// Separate-axes mode.
+    pub separate_axes: bool,
+}
+
+impl Default for ParticleSizeOverLifetime {
+    fn default() -> ParticleSizeOverLifetime {
+        ParticleSizeOverLifetime {
+            size: MinMaxCurve::constant(1.0),
+            axes: [
+                MinMaxCurve::constant(1.0),
+                MinMaxCurve::constant(1.0),
+                MinMaxCurve::constant(1.0),
+            ],
+            separate_axes: false,
+        }
+    }
+}
+
+/// The rotation-over-lifetime module: angular velocity (radians/sec).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ParticleRotationOverLifetime {
+    /// Per-axis angular velocity; `x` is the billboard roll when not
+    /// separate-axes (Unity stores the roll there).
+    pub axes: [MinMaxCurve; 3],
+    /// Separate-axes mode.
+    pub separate_axes: bool,
+}
+
+/// The force-over-lifetime module: a constant acceleration.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ParticleForce {
+    /// Acceleration per axis.
+    pub axes: [MinMaxCurve; 3],
+    /// Evaluate in world axes instead of emitter axes.
+    pub in_world_space: bool,
+}
+
+/// The mesh a [`ParticleRenderMode::Mesh`] system instances per particle.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ParticleMesh {
+    /// Vertex positions in mesh-local space.
+    pub positions: Vec<[f32; 3]>,
+    /// Vertex UVs (same length as `positions`, or empty).
+    pub uvs: Vec<[f32; 2]>,
+    /// Triangle indices.
+    pub indices: Vec<u32>,
+}
+
+impl ParticleMesh {
+    /// Whether there is geometry to instance.
+    pub fn is_usable(&self) -> bool {
+        !self.positions.is_empty() && self.indices.len() >= 3
+    }
+}
+
+/// A `ParticleSystem` plus its `ParticleSystemRenderer`: the settings a
+/// deterministic simulation (`unity-scene`) evaluates at a given time.
+/// The emitter transform is baked at load; a caller that moves the emitter
+/// re-evaluates with a new transform through the scene API.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParticleSystem {
+    /// Local-to-world matrix of the emitter transform.
+    pub transform: crate::math::Mat4,
+    /// One emission cycle's duration in seconds.
+    pub duration: f32,
+    /// Whether emission cycles repeat.
+    pub looping: bool,
+    /// Start as if one cycle had already run (looping only).
+    pub prewarm: bool,
+    /// Delay before emission starts.
+    pub start_delay: MinMaxCurve,
+    /// Particle lifetime in seconds.
+    pub start_lifetime: MinMaxCurve,
+    /// Initial speed along the shape direction.
+    pub start_speed: MinMaxCurve,
+    /// Initial uniform size.
+    pub start_size: MinMaxCurve,
+    /// Initial per-axis size (3D mode).
+    pub start_size_axes: [MinMaxCurve; 3],
+    /// 3D size mode.
+    pub start_size_3d: bool,
+    /// Initial billboard roll, radians.
+    pub start_rotation: MinMaxCurve,
+    /// Initial per-axis rotation, radians (3D mode).
+    pub start_rotation_axes: [MinMaxCurve; 3],
+    /// 3D rotation mode.
+    pub start_rotation_3d: bool,
+    /// Chance a particle's rotation direction is flipped.
+    pub randomize_rotation_direction: f32,
+    /// Initial colour.
+    pub start_color: MinMaxGradient,
+    /// Multiplier on scene gravity (9.81 down).
+    pub gravity_modifier: MinMaxCurve,
+    /// Simulation space.
+    pub simulation_space: ParticleSimulationSpace,
+    /// Simulation speed multiplier.
+    pub simulation_speed: f32,
+    /// Hard particle cap authored on the system.
+    pub max_particles: usize,
+    /// Whether the system plays on load (a non-playing system draws nothing
+    /// until a caller evaluates it explicitly).
+    pub play_on_awake: bool,
+    /// Deterministic simulation seed (the authored seed, or a stable hash
+    /// of the component when Unity would randomize it).
+    pub seed: u32,
+    /// Emission module.
+    pub emission: ParticleEmission,
+    /// Shape module.
+    pub shape: ParticleShape,
+    /// Velocity-over-lifetime module, when enabled.
+    pub velocity_over_lifetime: Option<ParticleVelocity>,
+    /// Colour-over-lifetime module, when enabled.
+    pub color_over_lifetime: Option<MinMaxGradient>,
+    /// Size-over-lifetime module, when enabled.
+    pub size_over_lifetime: Option<ParticleSizeOverLifetime>,
+    /// Rotation-over-lifetime module, when enabled.
+    pub rotation_over_lifetime: Option<ParticleRotationOverLifetime>,
+    /// Force-over-lifetime module, when enabled.
+    pub force_over_lifetime: Option<ParticleForce>,
+    /// How particles are drawn.
+    pub render_mode: ParticleRenderMode,
+    /// How particles sort within the system.
+    pub sort_mode: ParticleSortMode,
+    /// Sorting order within the transparent pass.
+    pub sorting_order: i32,
+    /// Sorting fudge (added to the sort distance).
+    pub sorting_fudge: f32,
+    /// Stretched-billboard velocity scale.
+    pub velocity_scale: f32,
+    /// Stretched-billboard length scale.
+    pub length_scale: f32,
+    /// Stretched-billboard camera-velocity scale (unused: the camera is
+    /// static within one evaluation).
+    pub camera_velocity_scale: f32,
+    /// Minimum particle size as a viewport-height fraction.
+    pub min_particle_size: f32,
+    /// Maximum particle size as a viewport-height fraction.
+    pub max_particle_size: f32,
+    /// Per-axis flip chance.
+    pub flip: [f32; 3],
+    /// Billboard pivot offset.
+    pub pivot: [f32; 3],
+    /// The instanced mesh (mesh render mode).
+    pub mesh: Option<ParticleMesh>,
+    /// Blend mode from the material.
+    pub blend: ParticleBlend,
+    /// Index into [`crate::RenderScene::materials`].
+    pub material: usize,
+    /// Material tint, multiplied into the particle colour.
+    pub tint: [f32; 4],
+    /// Index into [`crate::RenderScene::textures`] (the material's main
+    /// texture), when decoded.
+    pub texture: Option<usize>,
+}
+
+impl Default for ParticleSystem {
+    fn default() -> ParticleSystem {
+        ParticleSystem {
+            transform: crate::math::Mat4::identity(),
+            duration: 5.0,
+            looping: true,
+            prewarm: false,
+            start_delay: MinMaxCurve::constant(0.0),
+            start_lifetime: MinMaxCurve::constant(5.0),
+            start_speed: MinMaxCurve::constant(5.0),
+            start_size: MinMaxCurve::constant(1.0),
+            start_size_axes: [
+                MinMaxCurve::constant(1.0),
+                MinMaxCurve::constant(1.0),
+                MinMaxCurve::constant(1.0),
+            ],
+            start_size_3d: false,
+            start_rotation: MinMaxCurve::constant(0.0),
+            start_rotation_axes: Default::default(),
+            start_rotation_3d: false,
+            randomize_rotation_direction: 0.0,
+            start_color: MinMaxGradient::default(),
+            gravity_modifier: MinMaxCurve::constant(0.0),
+            simulation_space: ParticleSimulationSpace::Local,
+            simulation_speed: 1.0,
+            max_particles: 1000,
+            play_on_awake: true,
+            seed: 0,
+            emission: ParticleEmission::default(),
+            shape: ParticleShape::default(),
+            velocity_over_lifetime: None,
+            color_over_lifetime: None,
+            size_over_lifetime: None,
+            rotation_over_lifetime: None,
+            force_over_lifetime: None,
+            render_mode: ParticleRenderMode::Billboard,
+            sort_mode: ParticleSortMode::None,
+            sorting_order: 0,
+            sorting_fudge: 0.0,
+            velocity_scale: 0.0,
+            length_scale: 2.0,
+            camera_velocity_scale: 0.0,
+            min_particle_size: 0.0,
+            max_particle_size: 0.5,
+            flip: [0.0; 3],
+            pivot: [0.0; 3],
+            mesh: None,
+            blend: ParticleBlend::Alpha,
+            material: 0,
+            tint: [1.0; 4],
+            texture: None,
+        }
     }
 }
 

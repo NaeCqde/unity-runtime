@@ -86,6 +86,12 @@ pub const TERRAIN: &str = include_str!("terrain.wgsl");
 #[cfg(feature = "world")]
 pub const TERRAIN_LITE: &str = include_str!("terrain_lite.wgsl");
 
+/// The particle billboard/instanced-mesh shader (`particle.wgsl`):
+/// `ParticleSystem` particles simulated by `unity-scene`. Only compiled
+/// with the `world` feature.
+#[cfg(feature = "world")]
+pub const PARTICLE: &str = include_str!("particle.wgsl");
+
 /// The terrain vertex entry point (shared by both terrain shaders).
 #[cfg(feature = "world")]
 pub const TERRAIN_VERTEX: &str = "vs_terrain";
@@ -238,6 +244,19 @@ impl QualityTier {
         }
     }
 
+    /// The per-system particle cap: how many particles of one
+    /// `ParticleSystem` a frame may simulate and draw. Low is strict — a
+    /// world authored with 10k-particle systems still costs a low-spec
+    /// machine only a few hundred billboards per system. The system's own
+    /// authored cap applies too; the smaller wins.
+    pub fn max_particles(self) -> usize {
+        match self {
+            QualityTier::Low => 256,
+            QualityTier::Medium => 2000,
+            QualityTier::High => 10000,
+        }
+    }
+
     /// The fragment shader this tier reproduces with by default: lite at Low and Medium, PBR at High.
     pub fn default_shader_mode(self) -> ShaderMode {
         match self {
@@ -292,6 +311,9 @@ mod quality_tier_tests {
         assert_eq!(QualityTier::Low.terrain_max_resolution(), 129);
         assert_eq!(QualityTier::Medium.terrain_max_resolution(), 257);
         assert_eq!(QualityTier::High.terrain_max_resolution(), 1025);
+        assert_eq!(QualityTier::Low.max_particles(), 256);
+        assert_eq!(QualityTier::Medium.max_particles(), 2000);
+        assert_eq!(QualityTier::High.max_particles(), 10000);
     }
 
     #[test]

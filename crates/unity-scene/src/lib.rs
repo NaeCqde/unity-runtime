@@ -6,7 +6,9 @@
 //! running Unity's uGUI stack — layout solving, mesh tessellation into draw lists or world-space meshes,
 //! hit-testing and glyph atlas building ([`ugui`]) — so the renderer only has to upload and draw.
 //!
-//! Probe evaluation ([`probes`], behind the `world` feature) also lives here: which reflection
+//! Particle simulation ([`particles`], behind the `world` feature) is a
+//! deterministic function of system and time. Probe evaluation ([`probes`],
+//! also `world`) lives here: which reflection
 //! probe an object samples and what light-probe SH a dynamic object carries are per-object
 //! CPU answers the renderer uploads, not shader work. Terrain evaluation ([`terrain`], also
 //! `world`) turns a heightmap into chunked LOD meshes and places tree instances on it.
@@ -19,6 +21,8 @@ pub mod anim;
 #[cfg(feature = "world")]
 pub mod components;
 pub mod framing;
+#[cfg(feature = "world")]
+pub mod particles;
 #[cfg(feature = "world")]
 pub mod probes;
 pub mod skin;

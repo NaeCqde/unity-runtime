@@ -1620,7 +1620,8 @@ fn resolve_sprite_texture(
 }
 
 /// Extract the world renderer components: `LODGroup`s (tagging their member
-/// meshes), `LineRenderer`s, `TrailRenderer`s and `SpriteRenderer`s.
+/// meshes), `LineRenderer`s, `TrailRenderer`s, `SpriteRenderer`s,
+/// `ParticleSystem`s and `Terrain`s.
 /// `renderer_meshes` maps a renderer object `(file, path id)` to the index of
 /// the mesh it produced, which is how a group's renderer references find
 /// their meshes. A malformed component is skipped, never fatal.
@@ -1864,8 +1865,362 @@ fn add_components(
         });
     }
 
+    // ParticleSystems, paired with their renderers.
+    add_particles(resolver, out, cache);
+
     // Terrains: heightmap surface, splat layers, trees and detail prototypes.
     add_terrains(resolver, out, cache);
+}
+
+/// Extract every `ParticleSystem` in the bundle, paired with the
+/// `ParticleSystemRenderer` on the same GameObject (material, render mode,
+/// sorting). A system without a renderer draws as a default billboard; a
+/// malformed component is skipped, never fatal.
+#[cfg(feature = "world")]
+fn add_particles(resolver: &Resolver<'_>, out: &mut RenderScene, cache: &mut LoadCache) {
+    use crate::world as w;
+    use unity_asset_model::classes::curves::{AnimationCurve, Gradient};
+    use unity_asset_model::classes::material::SurfaceMode;
+    use unity_asset_model::classes::mesh::Mesh as UnityMesh;
+    use unity_asset_model::classes::particle_system::{
+        MinMaxCurve as UnityMinMaxCurve, MinMaxGradient as UnityMinMaxGradient, ParticleSystem,
+        ParticleSystemRenderer,
+    };
+
+    fn curve(c: &AnimationCurve) -> w::Curve {
+        w::Curve {
+            keys: c
+                .keys
+                .iter()
+                .map(|k| [k.time, k.value, k.in_slope, k.out_slope])
+                .collect(),
+        }
+    }
+    fn gradient(g: &Gradient) -> w::Gradient {
+        w::Gradient {
+            color_keys: g
+                .color_keys
+                .iter()
+                .map(|(t, c)| (*t, [c.r, c.g, c.b]))
+                .collect(),
+            alpha_keys: g.alpha_keys.clone(),
+            fixed: g.mode == unity_asset_model::classes::curves::gradient_mode::FIXED,
+        }
+    }
+    fn min_max_curve(c: &UnityMinMaxCurve) -> w::MinMaxCurve {
+        w::MinMaxCurve {
+            mode: w::CurveMode::from_unity(c.state),
+            scalar: c.scalar,
+            min_scalar: c.min_scalar,
+            max_curve: curve(&c.max_curve),
+            min_curve: curve(&c.min_curve),
+        }
+    }
+    fn min_max_gradient(g: &UnityMinMaxGradient) -> w::MinMaxGradient {
+        w::MinMaxGradient {
+            mode: w::GradientMode::from_unity(g.state),
+            min_color: [g.min_color.r, g.min_color.g, g.min_color.b, g.min_color.a],
+            max_color: [g.max_color.r, g.max_color.g, g.max_color.b, g.max_color.a],
+            min_gradient: gradient(&g.min_gradient),
+            max_gradient: gradient(&g.max_gradient),
+        }
+    }
+
+    // Renderers by owning GameObject, so a system finds its renderer.
+    let mut renderers: HashMap<(usize, i64), (usize, ParticleSystemRenderer)> = HashMap::new();
+    for obj in resolver.of_class(ids::PARTICLE_SYSTEM_RENDERER) {
+        if let Ok(renderer) = obj.typed::<ParticleSystemRenderer>() {
+            if renderer.enabled {
+                renderers.insert(
+                    (obj.file_index, renderer.game_object.path_id),
+                    (obj.file_index, renderer),
+                );
+            }
+        }
+    }
+
+    for obj in resolver.of_class(ids::PARTICLE_SYSTEM) {
+        let system = match obj.typed::<ParticleSystem>() {
+            Ok(s) if s.enabled => s,
+            _ => continue,
+        };
+        let renderer = renderers
+            .get(&(obj.file_index, system.game_object.path_id))
+            .map(|(_, r)| r.clone());
+        let renderer_file = renderers
+            .get(&(obj.file_index, system.game_object.path_id))
+            .map(|(f, _)| *f)
+            .unwrap_or(obj.file_index);
+
+        // Material, tint and blend mode. The blend is decided here, where
+        // the material's blend factors are still visible: an additive
+        // destination factor (Unity BlendMode.One) is the additive
+        // particle shader family; a transparent surface is alpha; anything
+        // else is opaque. A missing material is Unity's default particle
+        // material, which alpha-blends.
+        let (material, tint, blend) = match renderer
+            .as_ref()
+            .and_then(|r| r.materials.first())
+            .filter(|p| !p.is_null())
+        {
+            Some(ptr) => {
+                let blend = resolver
+                    .typed::<Material>(renderer_file, *ptr)
+                    .map(|mat| {
+                        let dst = mat.saved.int("_DstBlend").unwrap_or(-1);
+                        if dst == 1 {
+                            w::ParticleBlend::Additive
+                        } else if mat.surface_mode() == SurfaceMode::Transparent
+                            || mat.render_queue() >= 3000
+                        {
+                            w::ParticleBlend::Alpha
+                        } else {
+                            w::ParticleBlend::Opaque
+                        }
+                    })
+                    .unwrap_or(w::ParticleBlend::Alpha);
+                match add_material(resolver, out, cache, ptr, renderer_file) {
+                    Ok(index) => {
+                        let tint = out
+                            .materials
+                            .get(index)
+                            .map(|m| m.color)
+                            .unwrap_or([1.0; 4]);
+                        (index, tint, blend)
+                    }
+                    Err(_) => (out.materials.len(), [1.0; 4], w::ParticleBlend::Alpha),
+                }
+            }
+            None => (out.materials.len(), [1.0; 4], w::ParticleBlend::Alpha),
+        };
+        let texture = out.materials.get(material).and_then(|m| m.main_texture);
+
+        // The instanced mesh for mesh render mode.
+        let mesh = renderer
+            .as_ref()
+            .and_then(|r| r.mesh)
+            .and_then(|ptr| resolver.typed::<UnityMesh>(renderer_file, ptr).ok())
+            .and_then(|mesh| {
+                let positions = mesh.positions().ok()?;
+                if positions.is_empty() || positions.len() > 100_000 {
+                    return None;
+                }
+                let stream = mesh.vertex_stream().unwrap_or_default();
+                let uvs = (0..positions.len())
+                    .map(|v| {
+                        [
+                            stream.get(v * 11 + 9).copied().unwrap_or(0.0),
+                            stream.get(v * 11 + 10).copied().unwrap_or(0.0),
+                        ]
+                    })
+                    .collect();
+                let indices = mesh
+                    .sub_meshes
+                    .first()
+                    .and_then(|sub| mesh.submesh_indices(sub).ok())
+                    .unwrap_or_else(|| mesh.indices().unwrap_or_default());
+                let particle_mesh = w::ParticleMesh {
+                    positions: positions.iter().map(|p| [p.x, p.y, p.z]).collect(),
+                    uvs,
+                    indices,
+                };
+                particle_mesh.is_usable().then_some(particle_mesh)
+            });
+
+        let (shape_kind, shape_shell) = w::ParticleShapeKind::from_unity(system.shape.shape_type);
+        // A stable seed when Unity would randomize: the component's own
+        // identity, so the same bundle renders the same particles.
+        let seed = if system.auto_random_seed {
+            let mut h = (obj.path_id() as u64) ^ ((obj.file_index as u64) << 32);
+            h ^= h >> 33;
+            h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+            h ^= h >> 33;
+            h as u32
+        } else {
+            system.random_seed
+        };
+
+        out.world.particles.push(w::ParticleSystem {
+            transform: world_matrix(resolver, system.game_object, obj.file_index)
+                .unwrap_or_else(|_| Mat4::identity()),
+            duration: system.duration,
+            looping: system.looping,
+            prewarm: system.prewarm,
+            start_delay: min_max_curve(&system.start_delay),
+            start_lifetime: min_max_curve(&system.start_lifetime),
+            start_speed: min_max_curve(&system.start_speed),
+            start_size: min_max_curve(&system.start_size),
+            start_size_axes: [
+                min_max_curve(&system.start_size_x),
+                min_max_curve(&system.start_size_y),
+                min_max_curve(&system.start_size_z),
+            ],
+            start_size_3d: system.start_size_3d,
+            start_rotation: min_max_curve(&system.start_rotation),
+            start_rotation_axes: [
+                min_max_curve(&system.start_rotation_x),
+                min_max_curve(&system.start_rotation_y),
+                min_max_curve(&system.start_rotation_z),
+            ],
+            start_rotation_3d: system.start_rotation_3d,
+            randomize_rotation_direction: system.randomize_rotation_direction,
+            start_color: min_max_gradient(&system.start_color),
+            gravity_modifier: min_max_curve(&system.gravity_modifier),
+            simulation_space: w::ParticleSimulationSpace::from_unity(system.simulation_space),
+            simulation_speed: system.simulation_speed,
+            max_particles: system.max_particles.max(0) as usize,
+            play_on_awake: system.play_on_awake,
+            seed,
+            emission: w::ParticleEmission {
+                enabled: system.emission.enabled,
+                rate_over_time: min_max_curve(&system.emission.rate_over_time),
+                rate_over_distance: min_max_curve(&system.emission.rate_over_distance),
+                bursts: system
+                    .emission
+                    .bursts
+                    .iter()
+                    .map(|b| w::ParticleBurst {
+                        time: b.time,
+                        count: min_max_curve(&b.count),
+                        cycle_count: b.cycle_count,
+                        repeat_interval: b.repeat_interval,
+                        probability: b.probability,
+                    })
+                    .collect(),
+            },
+            shape: w::ParticleShape {
+                enabled: system.shape.enabled,
+                kind: shape_kind,
+                shell: shape_shell,
+                angle_deg: system.shape.angle,
+                radius: system.shape.radius,
+                radius_thickness: system.shape.radius_thickness,
+                arc_deg: system.shape.arc,
+                arc_mode: system.shape.arc_mode,
+                arc_spread: system.shape.arc_spread,
+                length: system.shape.length,
+                box_thickness: [
+                    system.shape.box_thickness.x,
+                    system.shape.box_thickness.y,
+                    system.shape.box_thickness.z,
+                ],
+                donut_radius: system.shape.donut_radius,
+                position: [
+                    system.shape.position.x,
+                    system.shape.position.y,
+                    system.shape.position.z,
+                ],
+                rotation_deg: [
+                    system.shape.rotation.x,
+                    system.shape.rotation.y,
+                    system.shape.rotation.z,
+                ],
+                scale: [
+                    system.shape.scale.x,
+                    system.shape.scale.y,
+                    system.shape.scale.z,
+                ],
+                align_to_direction: system.shape.align_to_direction,
+                random_direction_amount: system.shape.random_direction_amount,
+                spherical_direction_amount: system.shape.spherical_direction_amount,
+                random_position_amount: system.shape.random_position_amount,
+                normal_offset: system.shape.normal_offset,
+            },
+            velocity_over_lifetime: system.velocity_over_lifetime.enabled.then(|| {
+                let v = &system.velocity_over_lifetime;
+                w::ParticleVelocity {
+                    linear: [
+                        min_max_curve(&v.x),
+                        min_max_curve(&v.y),
+                        min_max_curve(&v.z),
+                    ],
+                    orbital: [
+                        min_max_curve(&v.orbital_x),
+                        min_max_curve(&v.orbital_y),
+                        min_max_curve(&v.orbital_z),
+                    ],
+                    radial: min_max_curve(&v.radial),
+                    speed_modifier: min_max_curve(&v.speed_modifier),
+                    in_world_space: v.in_world_space,
+                }
+            }),
+            color_over_lifetime: system
+                .color_over_lifetime
+                .enabled
+                .then(|| min_max_gradient(&system.color_over_lifetime.color)),
+            size_over_lifetime: system.size_over_lifetime.enabled.then(|| {
+                let s = &system.size_over_lifetime;
+                w::ParticleSizeOverLifetime {
+                    size: min_max_curve(&s.size),
+                    axes: [
+                        min_max_curve(&s.x),
+                        min_max_curve(&s.y),
+                        min_max_curve(&s.z),
+                    ],
+                    separate_axes: s.separate_axes,
+                }
+            }),
+            rotation_over_lifetime: system.rotation_over_lifetime.enabled.then(|| {
+                let r = &system.rotation_over_lifetime;
+                w::ParticleRotationOverLifetime {
+                    axes: [
+                        min_max_curve(&r.x),
+                        min_max_curve(&r.y),
+                        min_max_curve(&r.z),
+                    ],
+                    separate_axes: r.separate_axes,
+                }
+            }),
+            force_over_lifetime: system.force_over_lifetime.enabled.then(|| {
+                let f = &system.force_over_lifetime;
+                w::ParticleForce {
+                    axes: [
+                        min_max_curve(&f.x),
+                        min_max_curve(&f.y),
+                        min_max_curve(&f.z),
+                    ],
+                    in_world_space: f.in_world_space,
+                }
+            }),
+            render_mode: renderer
+                .as_ref()
+                .map(|r| w::ParticleRenderMode::from_unity(r.render_mode))
+                .unwrap_or_default(),
+            sort_mode: renderer
+                .as_ref()
+                .map(|r| w::ParticleSortMode::from_unity(r.sort_mode))
+                .unwrap_or_default(),
+            sorting_order: renderer.as_ref().map(|r| r.sorting_order).unwrap_or(0),
+            sorting_fudge: renderer.as_ref().map(|r| r.sorting_fudge).unwrap_or(0.0),
+            velocity_scale: renderer.as_ref().map(|r| r.velocity_scale).unwrap_or(0.0),
+            length_scale: renderer.as_ref().map(|r| r.length_scale).unwrap_or(2.0),
+            camera_velocity_scale: renderer
+                .as_ref()
+                .map(|r| r.camera_velocity_scale)
+                .unwrap_or(0.0),
+            min_particle_size: renderer
+                .as_ref()
+                .map(|r| r.min_particle_size)
+                .unwrap_or(0.0),
+            max_particle_size: renderer
+                .as_ref()
+                .map(|r| r.max_particle_size)
+                .unwrap_or(0.5),
+            flip: renderer
+                .as_ref()
+                .map(|r| [r.flip.x, r.flip.y, r.flip.z])
+                .unwrap_or([0.0; 3]),
+            pivot: renderer
+                .as_ref()
+                .map(|r| [r.pivot.x, r.pivot.y, r.pivot.z])
+                .unwrap_or([0.0; 3]),
+            mesh,
+            blend,
+            material,
+            tint,
+            texture,
+        });
+    }
 }
 
 #[cfg(feature = "world")]

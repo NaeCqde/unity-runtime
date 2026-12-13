@@ -247,6 +247,14 @@ impl RenderScene {
                 sprite.transform = placement.mul(&sprite.transform);
             }
             self.world.sprites.append(&mut other.world.sprites);
+            for particle in &mut other.world.particles {
+                particle.material += material_offset;
+                if let Some(texture) = &mut particle.texture {
+                    *texture += texture_offset;
+                }
+                particle.transform = placement.mul(&particle.transform);
+            }
+            self.world.particles.append(&mut other.world.particles);
             // Terrains merge like the other components: layer/alpha/detail
             // texture indices and tree-part material indices renumber, the
             // lightmap page shifts, and the placement folds into the
