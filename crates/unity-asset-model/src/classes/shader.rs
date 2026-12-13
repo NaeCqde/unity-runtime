@@ -290,6 +290,259 @@ impl PassInfo {
     }
 }
 
+/// A `BlendMode` factor of a pass's render state, raw Unity enum values kept
+/// recognisable: `Zero`, `One`, `DstColor`, `SrcColor`, `OneMinusDstColor`,
+/// `SrcAlpha`, `OneMinusSrcAlpha`, `DstAlpha`, `OneMinusDstAlpha`,
+/// `SrcAlphaSaturate`, `OneMinusSrcColor`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlendFactor {
+    Zero,
+    One,
+    DstColor,
+    SrcColor,
+    OneMinusDstColor,
+    SrcAlpha,
+    OneMinusSrcAlpha,
+    DstAlpha,
+    OneMinusDstAlpha,
+    SrcAlphaSaturate,
+    OneMinusSrcColor,
+}
+
+impl BlendFactor {
+    fn from_unity(value: i64) -> Option<BlendFactor> {
+        Some(match value {
+            0 => BlendFactor::Zero,
+            1 => BlendFactor::One,
+            2 => BlendFactor::DstColor,
+            3 => BlendFactor::SrcColor,
+            4 => BlendFactor::OneMinusDstColor,
+            5 => BlendFactor::SrcAlpha,
+            6 => BlendFactor::OneMinusSrcAlpha,
+            7 => BlendFactor::DstAlpha,
+            8 => BlendFactor::OneMinusDstAlpha,
+            9 => BlendFactor::SrcAlphaSaturate,
+            10 => BlendFactor::OneMinusSrcColor,
+            _ => return None,
+        })
+    }
+}
+
+/// A `BlendOp` of a pass's render state (the arithmetic/logical operations a
+/// renderer can express; Unity's logical ops past `Max` come back as `None`
+/// from [`PassInfo::render_state`] fields that carry them).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlendOp {
+    Add,
+    Sub,
+    RevSub,
+    Min,
+    Max,
+}
+
+impl BlendOp {
+    fn from_unity(value: i64) -> Option<BlendOp> {
+        Some(match value {
+            0 => BlendOp::Add,
+            1 => BlendOp::Sub,
+            2 => BlendOp::RevSub,
+            3 => BlendOp::Min,
+            4 => BlendOp::Max,
+            _ => return None,
+        })
+    }
+}
+
+/// Which faces a pass culls (`CullMode`: `Off`, `Front`, `Back`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CullMode {
+    Off,
+    Front,
+    Back,
+}
+
+/// A depth comparison (`CompareFunction`): `Disabled` is Unity's "no depth
+/// test" spelling for `ZTest`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompareFunction {
+    Disabled,
+    Never,
+    Less,
+    Equal,
+    LessEqual,
+    Greater,
+    NotEqual,
+    GreaterEqual,
+    Always,
+}
+
+impl CompareFunction {
+    fn from_unity(value: i64) -> Option<CompareFunction> {
+        Some(match value {
+            0 => CompareFunction::Disabled,
+            1 => CompareFunction::Never,
+            2 => CompareFunction::Less,
+            3 => CompareFunction::Equal,
+            4 => CompareFunction::LessEqual,
+            5 => CompareFunction::Greater,
+            6 => CompareFunction::NotEqual,
+            7 => CompareFunction::GreaterEqual,
+            8 => CompareFunction::Always,
+            _ => return None,
+        })
+    }
+}
+
+/// One render target's blend state (`m_RtBlend[i]`). A field the file does
+/// not carry (or carries as a dynamic `[ _Property ]` reference, whose
+/// `name` is set instead of a constant) is `None`: the caller keeps its own
+/// default for that field rather than guessing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RtBlendState {
+    pub blend_op: Option<BlendOp>,
+    pub src_blend: Option<BlendFactor>,
+    pub dst_blend: Option<BlendFactor>,
+    pub blend_op_alpha: Option<BlendOp>,
+    pub src_blend_alpha: Option<BlendFactor>,
+    pub dst_blend_alpha: Option<BlendFactor>,
+    /// `colMask` bitmask (RGBA = `0b1111`), when present.
+    pub color_mask: Option<u32>,
+}
+
+impl RtBlendState {
+    /// Whether this state replaces the destination outright (`Blend One Zero`,
+    /// or no blend fields at all): the opaque case.
+    pub fn is_replace(&self) -> bool {
+        matches!(
+            (self.src_blend, self.dst_blend),
+            (None, None) | (Some(BlendFactor::One), Some(BlendFactor::Zero))
+        ) && matches!(self.blend_op, None | Some(BlendOp::Add))
+    }
+}
+
+/// The render state of one pass (`SerializedPass.m_State`), read tolerantly
+/// like [`PassInfo`] itself: every field is optional, because Unity versions
+/// differ in what they write and a dynamic `[ _Property ]` value has no
+/// constant to read here (its material property decides at draw time, which
+/// is the renderer's business). Stencil state stays in [`PassInfo::raw`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PassRenderState {
+    /// `m_RtBlend[0]`, the first (usually only) render target.
+    pub blend: RtBlendState,
+    /// Whether `m_RtSeparateBlend` asks for per-target blend states.
+    pub separate_blend: bool,
+    /// `m_ZTest`.
+    pub depth_test: Option<CompareFunction>,
+    /// `m_ZWrite` (`None` when absent or dynamic; Unity's `-1` "default"
+    /// also reads as `None`).
+    pub depth_write: Option<bool>,
+    /// `m_Culling`.
+    pub cull: Option<CullMode>,
+    /// `m_Offset` `(factor, units)` polygon offset.
+    pub offset: Option<(f32, f32)>,
+    /// `m_AlphaToMask`.
+    pub alpha_to_mask: Option<bool>,
+    /// `m_Lighting` (fixed-function lighting, legacy passes).
+    pub lighting: Option<bool>,
+    /// `m_LOD` of the pass state.
+    pub lod: Option<i64>,
+    /// `m_Tags`: the pass tags (`LightMode`, `RenderType`, ...).
+    pub tags: Vec<(String, String)>,
+}
+
+/// Read one `ShaderFloatValue`-shaped field: a plain number, or a struct
+/// `{val, name}` whose constant counts only when `name` is empty (a named
+/// value is a dynamic material-property reference, not a constant).
+fn state_number(v: Option<&Val>) -> Option<f32> {
+    let v = v?;
+    if let Some(n) = v.as_f32() {
+        return Some(n);
+    }
+    let name = v.get("name").and_then(Val::as_str).unwrap_or("");
+    if !name.is_empty() {
+        return None;
+    }
+    v.get("val").and_then(Val::as_f32)
+}
+
+fn state_int(v: Option<&Val>) -> Option<i64> {
+    state_number(v).map(|n| n.round() as i64)
+}
+
+impl PassInfo {
+    /// The pass's render state, parsed from `m_State` in [`Self::raw`].
+    pub fn render_state(&self) -> PassRenderState {
+        let Some(state) = self.raw.get("m_State") else {
+            return PassRenderState::default();
+        };
+        let blend_of = |rt: &Val| RtBlendState {
+            blend_op: state_int(rt.get("blendOp")).and_then(BlendOp::from_unity),
+            src_blend: state_int(rt.get("srcBlend")).and_then(BlendFactor::from_unity),
+            dst_blend: state_int(rt.get("destBlend")).and_then(BlendFactor::from_unity),
+            blend_op_alpha: state_int(rt.get("blendOpAlpha")).and_then(BlendOp::from_unity),
+            src_blend_alpha: state_int(rt.get("srcBlendAlpha")).and_then(BlendFactor::from_unity),
+            dst_blend_alpha: state_int(rt.get("destBlendAlpha")).and_then(BlendFactor::from_unity),
+            color_mask: state_int(rt.get("colMask")).map(|m| m as u32 & 0xf),
+        };
+        let blend = state
+            .get("m_RtBlend")
+            .and_then(Val::as_arr)
+            .and_then(|rts| rts.first())
+            .map(blend_of)
+            .unwrap_or_default();
+        let tags = state
+            .dig(&["m_Tags", "m_Tags"])
+            .or_else(|| state.get("m_Tags"))
+            .and_then(Val::as_arr)
+            .unwrap_or(&[])
+            .iter()
+            .filter_map(|tag| {
+                let first = tag.get("first").and_then(Val::as_str)?;
+                let second = tag.get("second").and_then(Val::as_str).unwrap_or("");
+                Some((first.to_owned(), second.to_owned()))
+            })
+            .collect();
+        PassRenderState {
+            blend,
+            separate_blend: state
+                .get("m_RtSeparateBlend")
+                .and_then(Val::as_bool)
+                .unwrap_or(false),
+            depth_test: state_int(state.get("m_ZTest")).and_then(CompareFunction::from_unity),
+            depth_write: match state_int(state.get("m_ZWrite")) {
+                Some(0) => Some(false),
+                Some(1) => Some(true),
+                _ => None,
+            },
+            cull: match state_int(state.get("m_Culling")) {
+                Some(0) => Some(CullMode::Off),
+                Some(1) => Some(CullMode::Front),
+                Some(2) => Some(CullMode::Back),
+                _ => None,
+            },
+            offset: state.get("m_Offset").and_then(|o| {
+                Some((
+                    state_number(o.get("factor"))?,
+                    state_number(o.get("units"))?,
+                ))
+            }),
+            alpha_to_mask: state_int(state.get("m_AlphaToMask")).map(|v| v != 0),
+            lighting: state.get("m_Lighting").and_then(Val::as_bool),
+            lod: state.get("m_LOD").and_then(Val::as_i64),
+            tags,
+        }
+    }
+
+    /// One pass tag by name (`LightMode`, `RenderType`, ...), when present.
+    pub fn tag(&self, name: &str) -> Option<String> {
+        self.render_state()
+            .tags
+            .into_iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, v)| v)
+    }
+}
+
 impl SubShader {
     /// The passes of this sub-shader with their program variants typed
     /// ([`PassInfo`]); render state stays in each pass's raw value.
@@ -1157,5 +1410,80 @@ mod tests {
         assert!(select_variant(only.iter(), &names, &[]).is_none());
         // Out-of-table keyword indices stay distinguishable.
         assert_eq!(mk(4, &[7]).keywords(&names), vec!["#7".to_owned()]);
+    }
+
+    #[test]
+    fn pass_render_state_reads_blend_depth_cull_and_tags() {
+        let float_value = |val: f32, name: &str| {
+            obj(vec![
+                ("val", Val::F32(val)),
+                ("name", Val::Str(name.into())),
+            ])
+        };
+        let pass = obj(vec![(
+            "m_State",
+            obj(vec![
+                ("m_Name", Val::Str("ForwardAdd".into())),
+                (
+                    "m_RtBlend",
+                    Val::Arr(vec![obj(vec![
+                        ("blendOp", float_value(0.0, "")),
+                        ("srcBlend", float_value(5.0, "")), // SrcAlpha
+                        ("destBlend", float_value(6.0, "")), // OneMinusSrcAlpha
+                        ("blendOpAlpha", float_value(0.0, "")),
+                        ("srcBlendAlpha", float_value(1.0, "")),
+                        ("destBlendAlpha", float_value(6.0, "")),
+                        ("colMask", float_value(15.0, "")),
+                    ])]),
+                ),
+                ("m_RtSeparateBlend", Val::Bool(false)),
+                ("m_ZTest", float_value(4.0, "")), // LessEqual
+                ("m_ZWrite", float_value(0.0, "")),
+                ("m_Culling", float_value(0.0, "")), // Off
+                (
+                    "m_Offset",
+                    obj(vec![
+                        ("factor", float_value(-1.0, "")),
+                        ("units", float_value(-2.0, "")),
+                    ]),
+                ),
+                ("m_AlphaToMask", float_value(1.0, "")),
+                (
+                    "m_Tags",
+                    obj(vec![(
+                        "m_Tags",
+                        Val::Arr(vec![obj(vec![
+                            ("first", Val::Str("LightMode".into())),
+                            ("second", Val::Str("ForwardAdd".into())),
+                        ])]),
+                    )]),
+                ),
+            ]),
+        )]);
+        let info = PassInfo::from_val(&pass);
+        let state = info.render_state();
+        assert_eq!(state.blend.src_blend, Some(BlendFactor::SrcAlpha));
+        assert_eq!(state.blend.dst_blend, Some(BlendFactor::OneMinusSrcAlpha));
+        assert_eq!(state.blend.color_mask, Some(0xf));
+        assert!(!state.blend.is_replace());
+        assert_eq!(state.depth_test, Some(CompareFunction::LessEqual));
+        assert_eq!(state.depth_write, Some(false));
+        assert_eq!(state.cull, Some(CullMode::Off));
+        assert_eq!(state.offset, Some((-1.0, -2.0)));
+        assert_eq!(state.alpha_to_mask, Some(true));
+        assert_eq!(info.tag("LightMode").as_deref(), Some("ForwardAdd"));
+
+        // A dynamic `[ _Cull ]` value and Unity's `-1` ZWrite default have no
+        // constant to read: both come back `None`, never a guessed state.
+        let dynamic = PassInfo::from_val(&obj(vec![(
+            "m_State",
+            obj(vec![
+                ("m_Culling", float_value(2.0, "_Cull")),
+                ("m_ZWrite", float_value(-1.0, "")),
+            ]),
+        )]));
+        assert_eq!(dynamic.render_state().cull, None);
+        assert_eq!(dynamic.render_state().depth_write, None);
+        assert!(dynamic.render_state().blend.is_replace());
     }
 }
