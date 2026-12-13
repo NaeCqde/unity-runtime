@@ -86,6 +86,29 @@ pub const TERRAIN: &str = include_str!("terrain.wgsl");
 #[cfg(feature = "world")]
 pub const TERRAIN_LITE: &str = include_str!("terrain_lite.wgsl");
 
+/// The post-processing shader (`post_process.wgsl`): bloom prefilter /
+/// downsample / upsample plus the final composite (bloom add, exposure,
+/// colour adjustments, tonemapping, vignette) over the linear HDR target.
+/// Only compiled with the `world` feature.
+#[cfg(feature = "world")]
+pub const POST_PROCESS: &str = include_str!("post_process.wgsl");
+
+/// Fullscreen triangle vertex entry point for post-processing.
+#[cfg(feature = "world")]
+pub const POST_VERTEX: &str = "vs_fullscreen";
+/// Bloom soft-threshold prefilter entry point.
+#[cfg(feature = "world")]
+pub const POST_BLOOM_PREFILTER: &str = "fs_bloom_prefilter";
+/// Bloom 13-tap downsample entry point.
+#[cfg(feature = "world")]
+pub const POST_BLOOM_DOWN: &str = "fs_bloom_down";
+/// Bloom tent upsample entry point (additive blend).
+#[cfg(feature = "world")]
+pub const POST_BLOOM_UP: &str = "fs_bloom_up";
+/// Final post-processing composite entry point.
+#[cfg(feature = "world")]
+pub const POST_COMPOSITE: &str = "fs_composite";
+
 /// The particle billboard/instanced-mesh shader (`particle.wgsl`):
 /// `ParticleSystem` particles simulated by `unity-scene`. Only compiled
 /// with the `world` feature.
@@ -224,10 +247,38 @@ impl QualityTier {
         }
     }
 
-    /// Whether post-process passes run. Nothing implements them yet; the knob exists so the call
-    /// sites are in place when bloom and tone mapping land, and it is off at every tier today.
+    /// Whether post-process passes run (bloom, tonemapping, vignette over
+    /// an HDR intermediate). At [`QualityTier::Low`] the reproduction path
+    /// spends nothing on them: a world that authored a profile renders
+    /// through the direct path exactly as if it had not. Medium and High
+    /// run the passes, capped by [`QualityTier::bloom_levels`] and
+    /// [`QualityTier::bloom_divisor`].
     pub fn post_process(self) -> bool {
-        false
+        match self {
+            QualityTier::Low => false,
+            QualityTier::Medium | QualityTier::High => true,
+        }
+    }
+
+    /// The most bloom mip levels one frame may build. The authored
+    /// diffusion asks for a count; this caps it. Zero at Low, where no
+    /// post-process runs at all.
+    pub fn bloom_levels(self) -> usize {
+        match self {
+            QualityTier::Low => 0,
+            QualityTier::Medium => 4,
+            QualityTier::High => 6,
+        }
+    }
+
+    /// The divisor of the first bloom mip relative to the frame: Medium
+    /// starts the chain at quarter resolution, High at half. (An authored
+    /// `fastMode` bloom starts at quarter resolution at any tier.)
+    pub fn bloom_divisor(self) -> u32 {
+        match self {
+            QualityTier::Low | QualityTier::Medium => 4,
+            QualityTier::High => 2,
+        }
     }
 
     /// The heightmap resolution ceiling a terrain mesh is sampled at on
@@ -303,8 +354,13 @@ mod quality_tier_tests {
         assert!(QualityTier::Medium.lightmaps());
         assert!(QualityTier::High.lightmaps());
         assert!(!QualityTier::Low.post_process());
-        assert!(!QualityTier::Medium.post_process());
-        assert!(!QualityTier::High.post_process());
+        assert!(QualityTier::Medium.post_process());
+        assert!(QualityTier::High.post_process());
+        assert_eq!(QualityTier::Low.bloom_levels(), 0);
+        assert_eq!(QualityTier::Medium.bloom_levels(), 4);
+        assert_eq!(QualityTier::High.bloom_levels(), 6);
+        assert_eq!(QualityTier::Medium.bloom_divisor(), 4);
+        assert_eq!(QualityTier::High.bloom_divisor(), 2);
         assert_eq!(QualityTier::Low.default_shader_mode(), ShaderMode::Lite);
         assert_eq!(QualityTier::Medium.default_shader_mode(), ShaderMode::Lite);
         assert_eq!(QualityTier::High.default_shader_mode(), ShaderMode::Pbr);

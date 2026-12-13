@@ -29,6 +29,12 @@
 //!   shaders, with box projection, and dynamic objects carry their light-probe SH as seven
 //!   packed per-instance `vec4`s for indirect diffuse. The tier gates both: off at
 //!   [`QualityTier::Low`] (disabled dummy group, zero SH record), on at Medium and High.
+//! - **Post-processing** (`world` feature): when the scene carries an effective authored
+//!   profile (bloom / tonemapping / vignette from a PPv2 or URP global volume) and the quality
+//!   tier is Medium or High, world + 3D UI render into a linear RGBA16F HDR target and a bloom
+//!   mip chain plus final composite (exposure, colour adjustments, ACES/Neutral tonemapping,
+//!   vignette) produce the frame; screen-space UI draws after, unprocessed. No profile, an empty
+//!   profile, or Low tier keeps the direct-to-target path pixel-identical.
 //! - **Frustum culling & distance LOD**: each static instance (and skinned mesh) is tested against
 //!   the view frustum every frame, and large static meshes automatically generate spatial-clustered
 //!   LOD1/LOD2 index ranges sharing the original vertex buffer.
@@ -215,6 +221,9 @@ pub struct FrameStats {
     pub particle_draws: u32,
     /// Particles drawn this frame, across all systems.
     pub particles: u32,
+    /// Post-processing fullscreen draws this frame (bloom chain plus the
+    /// composite); zero when no profile applied or the tier is Low.
+    pub post_process_draws: u32,
 }
 
 /// The per-frame constants: the view, the key light and its shadow cascades. The layout
@@ -467,6 +476,67 @@ impl WorldGlobals {
 
 /// The most lights one frame carries into the shader; extras are dropped with a warning at upload.
 pub(crate) const MAX_LIGHTS: usize = 8;
+
+/// The linear HDR format the world pass renders into when post-processing
+/// is active (`world` feature). Half float keeps emission and bright
+/// speculars above 1.0 for the bloom threshold and the tonemapper, and is
+/// filterable without an optional device feature.
+#[cfg(feature = "world")]
+const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+
+/// Uniform parameters for the post-processing passes (`post_process.wgsl`),
+/// mirroring `PostParams` there field for field.
+#[cfg(feature = "world")]
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct PostParams {
+    bloom: [f32; 4],
+    bloom_color: [f32; 4],
+    grade: [f32; 4],
+    grade2: [f32; 4],
+    color_filter: [f32; 4],
+    vignette: [f32; 4],
+    vignette_color: [f32; 4],
+    vignette_center: [f32; 4],
+    texel: [f32; 4],
+}
+
+/// Cached HDR + bloom-mip intermediate targets for post-processing, with
+/// the bind group of every pass prebuilt (they only change with the frame
+/// size or the bloom plan).
+#[cfg(feature = "world")]
+struct PostTargets {
+    size: (u32, u32),
+    bloom_divisor: u32,
+    _hdr: wgpu::Texture,
+    hdr_view: wgpu::TextureView,
+    _bloom: Vec<wgpu::Texture>,
+    bloom_views: Vec<wgpu::TextureView>,
+    bloom_sizes: Vec<(u32, u32)>,
+    prefilter_group: wgpu::BindGroup,
+    down_groups: Vec<wgpu::BindGroup>,
+    up_groups: Vec<wgpu::BindGroup>,
+    composite_group: wgpu::BindGroup,
+}
+
+/// The bloom mip plan for one profile at one tier: `(levels, first-mip
+/// divisor)`. No effective bloom means no mips at all (the composite still
+/// runs for tonemapping / vignette). The authored `diffusion` asks for a
+/// level count, the tier caps it, and `fastMode` (or the Medium tier)
+/// starts the chain at quarter resolution instead of half.
+#[cfg(feature = "world")]
+fn bloom_plan(post: &unity_render_core::world::PostProcess, tier: QualityTier) -> (usize, u32) {
+    let Some(bloom) = post.bloom.filter(|b| b.is_effective()) else {
+        return (0, 2);
+    };
+    let divisor = if bloom.fast_mode {
+        4
+    } else {
+        tier.bloom_divisor()
+    };
+    let wanted = bloom.diffusion.round().clamp(1.0, 8.0) as usize;
+    (wanted.min(tier.bloom_levels()).max(1), divisor)
+}
 
 /// Uniform parameters for the foveated composite pass (`foveate_composite.wgsl`).
 #[cfg(feature = "vr")]
@@ -816,6 +886,23 @@ pub struct Renderer {
     particle_quad_vertex: wgpu::Buffer,
     #[cfg(feature = "world")]
     particle_quad_index: wgpu::Buffer,
+    // --- Post-processing resources (`world` feature only) ---
+    #[cfg(feature = "world")]
+    post_layout: wgpu::BindGroupLayout,
+    #[cfg(feature = "world")]
+    post_pipeline_layout: wgpu::PipelineLayout,
+    #[cfg(feature = "world")]
+    post_module: wgpu::ShaderModule,
+    /// Post pipelines keyed by `(entry point, target format)`.
+    #[cfg(feature = "world")]
+    post_pipelines: RefCell<HashMap<(&'static str, wgpu::TextureFormat), wgpu::RenderPipeline>>,
+    #[cfg(feature = "world")]
+    post_params_buffer: wgpu::Buffer,
+    #[cfg(feature = "world")]
+    post_targets: RefCell<Option<PostTargets>>,
+    /// 1x1 black view bound in the bloom slot of passes that do not read it.
+    #[cfg(feature = "world")]
+    _post_dummy_view: wgpu::TextureView,
 }
 
 impl Renderer {
@@ -1245,6 +1332,8 @@ impl Renderer {
         let ribbon_module = compile_shader("ribbon", shaders::RIBBON)?;
         #[cfg(feature = "world")]
         let particle_module = compile_shader("particle", shaders::PARTICLE)?;
+        #[cfg(feature = "world")]
+        let post_module = compile_shader("post_process", shaders::POST_PROCESS)?;
 
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("unity-render"),
@@ -1923,6 +2012,38 @@ impl Renderer {
         #[cfg(feature = "world")]
         let terrain_lite_module = compile_shader("terrain lite", shaders::TERRAIN_LITE)?;
 
+        // --- Post-processing resources (`world` feature only) ---
+        #[cfg(feature = "world")]
+        let post_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("post process"),
+            entries: &[
+                uniform_entry(0, wgpu::ShaderStages::FRAGMENT),
+                texture_entry(1),
+                texture_entry(2),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        #[cfg(feature = "world")]
+        let post_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("post process"),
+            bind_group_layouts: &[Some(&post_layout)],
+            immediate_size: 0,
+        });
+        #[cfg(feature = "world")]
+        let post_params_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("post params"),
+            size: std::mem::size_of::<PostParams>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        #[cfg(feature = "world")]
+        let post_dummy_view = flat_view(&device, &queue, [0, 0, 0, 255]);
+
         Ok(Self {
             device,
             queue,
@@ -2041,6 +2162,20 @@ impl Renderer {
             particle_quad_vertex,
             #[cfg(feature = "world")]
             particle_quad_index,
+            #[cfg(feature = "world")]
+            post_layout,
+            #[cfg(feature = "world")]
+            post_pipeline_layout,
+            #[cfg(feature = "world")]
+            post_module,
+            #[cfg(feature = "world")]
+            post_pipelines: RefCell::new(HashMap::new()),
+            #[cfg(feature = "world")]
+            post_params_buffer,
+            #[cfg(feature = "world")]
+            post_targets: RefCell::new(None),
+            #[cfg(feature = "world")]
+            _post_dummy_view: post_dummy_view,
         })
     }
 
@@ -2940,6 +3075,8 @@ impl Renderer {
             particle_clock: Cell::new(0.0),
             #[cfg(feature = "world")]
             particle_time_override: Cell::new(None),
+            #[cfg(feature = "world")]
+            post_process: scene.world.post_process,
             lightmap_groups,
             probe_groups,
             _probe_cube_views: probe_cube_views,
@@ -3538,10 +3675,7 @@ impl Renderer {
         width: u32,
         height: u32,
     ) -> Result<()> {
-        self.draw_world_into(scene, view, color, format, depth, width, height)?;
-        if scene.has_ui_layer {
-            self.draw_ui_3d_into(scene, view, color, format, depth, width, height)?;
-        }
+        self.draw_world_and_ui_3d(scene, view, color, format, depth, width, height)?;
         if self.ugui_enabled.get() && scene.has_screen_ugui() {
             self.draw_ugui_into(
                 scene,
@@ -3619,10 +3753,7 @@ impl Renderer {
         width: u32,
         height: u32,
     ) -> Result<()> {
-        self.draw_world_into(scene, view, color, format, depth, width, height)?;
-        if scene.has_ui_layer {
-            self.draw_ui_3d_into(scene, view, color, format, depth, width, height)?;
-        }
+        self.draw_world_and_ui_3d(scene, view, color, format, depth, width, height)?;
         if self.ugui_enabled.get() && scene.has_screen_ugui() {
             self.draw_ugui_into(scene, ugui_state, color, format, width, height, None)?;
         }
@@ -5106,6 +5237,409 @@ impl Renderer {
             _inner_depth: inner_depth,
             inner_depth_view,
             bind_group,
+        });
+    }
+
+    /// Draw the world pass plus the 3D world-space UI layer, applying the
+    /// scene's authored post-processing when it has an effective profile
+    /// and the quality tier allows it (Phase 4-1).
+    ///
+    /// With post-processing, world + 3D UI render into a linear RGBA16F HDR
+    /// target (the caller's depth is used as-is, so depth occlusion and the
+    /// depth the caller gets back are unchanged; foveation, when active,
+    /// composites into the HDR target the same way), then bloom /
+    /// exposure / tonemapping / vignette composite into `color`.
+    /// Screen-space UI is drawn by the callers *after* this, so it is never
+    /// bloomed or tonemapped — Unity's ScreenSpace-Overlay behaviour.
+    ///
+    /// Without an effective profile (or at [`QualityTier::Low`], where the
+    /// reproduction path spends nothing on post-process) this is exactly
+    /// the traditional direct-to-target path: no intermediate target, no
+    /// extra pass, pixel-identical output.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_world_and_ui_3d(
+        &self,
+        scene: &GpuScene,
+        view: &View,
+        color: &wgpu::TextureView,
+        format: wgpu::TextureFormat,
+        depth: &wgpu::TextureView,
+        width: u32,
+        height: u32,
+    ) -> Result<()> {
+        #[cfg(feature = "world")]
+        if let Some(post) = scene
+            .post_process
+            .filter(|post| post.is_effective() && self.quality.get().post_process())
+        {
+            return self.draw_world_post(scene, view, color, format, depth, width, height, post);
+        }
+        self.draw_world_into(scene, view, color, format, depth, width, height)?;
+        if scene.has_ui_layer {
+            self.draw_ui_3d_into(scene, view, color, format, depth, width, height)?;
+        }
+        Ok(())
+    }
+
+    /// The post-processing path of [`Self::draw_world_and_ui_3d`]: world +
+    /// 3D UI into the HDR target, then the bloom chain and composite.
+    #[cfg(feature = "world")]
+    #[allow(clippy::too_many_arguments)]
+    fn draw_world_post(
+        &self,
+        scene: &GpuScene,
+        view: &View,
+        color: &wgpu::TextureView,
+        format: wgpu::TextureFormat,
+        depth: &wgpu::TextureView,
+        width: u32,
+        height: u32,
+        post: unity_render_core::world::PostProcess,
+    ) -> Result<()> {
+        let tier = self.quality.get();
+        let (levels, divisor) = bloom_plan(&post, tier);
+        self.ensure_post_targets(width, height, levels, divisor);
+        let hdr_view = self
+            .post_targets
+            .borrow()
+            .as_ref()
+            .expect("post targets just ensured")
+            .hdr_view
+            .clone();
+        self.draw_world_into(scene, view, &hdr_view, HDR_FORMAT, depth, width, height)?;
+        if scene.has_ui_layer {
+            self.draw_ui_3d_into(scene, view, &hdr_view, HDR_FORMAT, depth, width, height)?;
+        }
+        self.run_post_process(&post, color, format, width, height);
+        Ok(())
+    }
+
+    /// Run the bloom mip chain (when the profile blooms) and the final
+    /// composite into `color`, over the HDR target the world pass filled.
+    #[cfg(feature = "world")]
+    fn run_post_process(
+        &self,
+        post: &unity_render_core::world::PostProcess,
+        color: &wgpu::TextureView,
+        format: wgpu::TextureFormat,
+        width: u32,
+        height: u32,
+    ) {
+        use unity_render_core::world::Tonemapper;
+        let bloom = post.bloom.filter(|b| b.is_effective());
+        let vignette = post.vignette.filter(|v| v.is_effective());
+        let base = PostParams {
+            bloom: bloom.map_or([0.0, 1.0, 0.5, 65472.0], |b| {
+                [b.intensity, b.threshold, b.soft_knee, b.clamp]
+            }),
+            bloom_color: bloom.map_or([1.0, 1.0, 1.0, 1.0], |b| b.color),
+            grade: [
+                post.exposure,
+                match post.tonemapper {
+                    Tonemapper::None => 0.0,
+                    Tonemapper::Neutral => 1.0,
+                    Tonemapper::Aces => 2.0,
+                },
+                post.contrast,
+                post.saturation,
+            ],
+            grade2: [
+                post.temperature,
+                post.tint,
+                post.hue_shift,
+                width as f32 / height.max(1) as f32,
+            ],
+            color_filter: post.color_filter,
+            vignette: vignette.map_or([0.0, 0.2, 1.0, 0.0], |v| {
+                [
+                    v.intensity,
+                    v.smoothness,
+                    v.roundness,
+                    if v.rounded { 1.0 } else { 0.0 },
+                ]
+            }),
+            vignette_color: vignette.map_or([0.0, 0.0, 0.0, 1.0], |v| v.color),
+            vignette_center: vignette.map_or([0.5, 0.5, 0.0, 0.0], |v| {
+                [
+                    v.center[0],
+                    v.center[1],
+                    if bloom.is_some() { 1.0 } else { 0.0 },
+                    0.0,
+                ]
+            }),
+            texel: [
+                1.0 / width.max(1) as f32,
+                1.0 / height.max(1) as f32,
+                0.0,
+                0.0,
+            ],
+        };
+        // The has-bloom flag rides in vignette_center.z even with no
+        // vignette; set it from the bloom alone.
+        let mut base = base;
+        base.vignette_center[2] = if bloom.is_some() { 1.0 } else { 0.0 };
+
+        let targets = self.post_targets.borrow();
+        let targets = targets.as_ref().expect("post targets ensured by caller");
+        let levels = targets.bloom_views.len();
+        let mut draws = 0u32;
+
+        // One fullscreen pass: write the params (only the texel size
+        // changes between passes), then submit. Submissions and buffer
+        // writes queue in order, so each pass sees its own params.
+        let mut pass = |label: &str,
+                        entry: &'static str,
+                        target_format: wgpu::TextureFormat,
+                        target: &wgpu::TextureView,
+                        group: &wgpu::BindGroup,
+                        load: wgpu::LoadOp<wgpu::Color>,
+                        texel: [f32; 2]| {
+            let mut params = base;
+            params.texel = [texel[0], texel[1], 0.0, 0.0];
+            self.queue
+                .write_buffer(&self.post_params_buffer, 0, bytemuck::bytes_of(&params));
+            let pipeline = self.post_pipeline(entry, target_format);
+            let mut encoder = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) });
+            {
+                let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some(label),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: target,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                render_pass.set_pipeline(&pipeline);
+                render_pass.set_bind_group(0, group, &[]);
+                render_pass.draw(0..3, 0..1);
+            }
+            self.queue.submit(Some(encoder.finish()));
+            draws += 1;
+        };
+
+        if levels > 0 {
+            let clear = wgpu::LoadOp::Clear(wgpu::Color::BLACK);
+            // Prefilter the HDR frame into the first bloom mip.
+            pass(
+                "bloom prefilter",
+                shaders::POST_BLOOM_PREFILTER,
+                HDR_FORMAT,
+                &targets.bloom_views[0],
+                &targets.prefilter_group,
+                clear,
+                base.texel[..2].try_into().unwrap(),
+            );
+            // Downsample chain.
+            for level in 0..levels - 1 {
+                let (sw, sh) = targets.bloom_sizes[level];
+                pass(
+                    "bloom downsample",
+                    shaders::POST_BLOOM_DOWN,
+                    HDR_FORMAT,
+                    &targets.bloom_views[level + 1],
+                    &targets.down_groups[level],
+                    clear,
+                    [1.0 / sw.max(1) as f32, 1.0 / sh.max(1) as f32],
+                );
+            }
+            // Upsample chain, additively accumulating into each larger mip.
+            for level in (0..levels - 1).rev() {
+                let (sw, sh) = targets.bloom_sizes[level + 1];
+                pass(
+                    "bloom upsample",
+                    shaders::POST_BLOOM_UP,
+                    HDR_FORMAT,
+                    &targets.bloom_views[level],
+                    &targets.up_groups[level],
+                    wgpu::LoadOp::Load,
+                    [1.0 / sw.max(1) as f32, 1.0 / sh.max(1) as f32],
+                );
+            }
+        }
+        // Final composite: HDR + bloom, grading, tonemapping, vignette.
+        pass(
+            "post composite",
+            shaders::POST_COMPOSITE,
+            format,
+            color,
+            &targets.composite_group,
+            wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+            base.texel[..2].try_into().unwrap(),
+        );
+
+        let mut stats = self.last_stats.get();
+        stats.draw_calls += draws;
+        stats.post_process_draws = draws;
+        self.last_stats.set(stats);
+    }
+
+    /// Cached post-processing pipeline for one entry point and target
+    /// format. The upsample entry blends additively; the rest replace.
+    #[cfg(feature = "world")]
+    fn post_pipeline(
+        &self,
+        entry: &'static str,
+        format: wgpu::TextureFormat,
+    ) -> std::cell::Ref<'_, wgpu::RenderPipeline> {
+        let key = (entry, format);
+        if !self.post_pipelines.borrow().contains_key(&key) {
+            let blend = if entry == shaders::POST_BLOOM_UP {
+                wgpu::BlendState {
+                    color: wgpu::BlendComponent {
+                        src_factor: wgpu::BlendFactor::One,
+                        dst_factor: wgpu::BlendFactor::One,
+                        operation: wgpu::BlendOperation::Add,
+                    },
+                    alpha: wgpu::BlendComponent::REPLACE,
+                }
+            } else {
+                wgpu::BlendState::REPLACE
+            };
+            let targets = [Some(wgpu::ColorTargetState {
+                format,
+                blend: Some(blend),
+                write_mask: wgpu::ColorWrites::ALL,
+            })];
+            let pipe = self
+                .device
+                .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some("post process"),
+                    layout: Some(&self.post_pipeline_layout),
+                    vertex: wgpu::VertexState {
+                        module: &self.post_module,
+                        entry_point: Some(shaders::POST_VERTEX),
+                        compilation_options: Default::default(),
+                        buffers: &[],
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &self.post_module,
+                        entry_point: Some(entry),
+                        compilation_options: Default::default(),
+                        targets: &targets,
+                    }),
+                    primitive: wgpu::PrimitiveState {
+                        topology: wgpu::PrimitiveTopology::TriangleList,
+                        cull_mode: None,
+                        ..Default::default()
+                    },
+                    depth_stencil: None,
+                    multisample: wgpu::MultisampleState::default(),
+                    multiview_mask: None,
+                    cache: None,
+                });
+            self.post_pipelines.borrow_mut().insert(key, pipe);
+        }
+        std::cell::Ref::map(self.post_pipelines.borrow(), |map| &map[&key])
+    }
+
+    /// Ensure the cached HDR + bloom-mip targets match `(width, height,
+    /// levels, divisor)`, rebuilding (with their bind groups) when the
+    /// frame size or the bloom plan changes.
+    #[cfg(feature = "world")]
+    fn ensure_post_targets(&self, width: u32, height: u32, levels: usize, divisor: u32) {
+        let mut slot = self.post_targets.borrow_mut();
+        if let Some(existing) = slot.as_ref() {
+            if existing.size == (width, height)
+                && existing.bloom_views.len() == levels
+                && existing.bloom_divisor == divisor
+            {
+                return;
+            }
+        }
+        let make_hdr = |label: &str, w: u32, h: u32| {
+            let tex = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width: w.max(1),
+                    height: h.max(1),
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: HDR_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            });
+            let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+            (tex, view)
+        };
+        let make_group = |scene_view: &wgpu::TextureView, bloom_view: &wgpu::TextureView| {
+            self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("post process"),
+                layout: &self.post_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: self.post_params_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(scene_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(bloom_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::Sampler(&self.clamp_sampler),
+                    },
+                ],
+            })
+        };
+
+        let (hdr, hdr_view) = make_hdr("post hdr", width, height);
+        let mut bloom_textures = Vec::with_capacity(levels);
+        let mut bloom_views = Vec::with_capacity(levels);
+        let mut bloom_sizes = Vec::with_capacity(levels);
+        let mut size = (
+            (width / divisor.max(1)).max(1),
+            (height / divisor.max(1)).max(1),
+        );
+        for _ in 0..levels {
+            let (tex, view) = make_hdr("bloom mip", size.0, size.1);
+            bloom_textures.push(tex);
+            bloom_views.push(view);
+            bloom_sizes.push(size);
+            size = ((size.0 / 2).max(1), (size.1 / 2).max(1));
+        }
+        let prefilter_group = make_group(&hdr_view, &self._post_dummy_view);
+        let down_groups = (0..levels.saturating_sub(1))
+            .map(|level| make_group(&bloom_views[level], &self._post_dummy_view))
+            .collect();
+        let up_groups = (0..levels.saturating_sub(1))
+            .map(|level| make_group(&bloom_views[level + 1], &self._post_dummy_view))
+            .collect();
+        let composite_group = make_group(
+            &hdr_view,
+            bloom_views.first().unwrap_or(&self._post_dummy_view),
+        );
+
+        *slot = Some(PostTargets {
+            size: (width, height),
+            bloom_divisor: divisor,
+            _hdr: hdr,
+            hdr_view,
+            _bloom: bloom_textures,
+            bloom_views,
+            bloom_sizes,
+            prefilter_group,
+            down_groups,
+            up_groups,
+            composite_group,
         });
     }
 
@@ -7073,6 +7607,10 @@ pub struct GpuScene {
     /// A pinned particle time, when the caller set one; wins over the clock.
     #[cfg(feature = "world")]
     particle_time_override: Cell<Option<f32>>,
+    /// The authored post-processing captured at upload, when the world
+    /// carried an effective global volume profile.
+    #[cfg(feature = "world")]
+    post_process: Option<unity_render_core::world::PostProcess>,
     /// One bind group per baked lightmap page, in page order; empty without the `world`
     /// feature or when the input carried no lightmaps.
     lightmap_groups: Vec<wgpu::BindGroup>,
@@ -7139,6 +7677,13 @@ impl GpuScene {
     #[cfg(feature = "world")]
     pub fn sprite_count(&self) -> usize {
         self.sprites.len()
+    }
+
+    /// The authored post-processing captured at upload, when the world
+    /// carried one. It applies at Medium/High quality; Low ignores it.
+    #[cfg(feature = "world")]
+    pub fn post_process(&self) -> Option<unity_render_core::world::PostProcess> {
+        self.post_process
     }
 
     /// Number of uploaded terrains.
@@ -9431,5 +9976,140 @@ mod tests {
             px[2] > 100 && px[2] > px[0] + 40,
             "centre should be blue, got {px:?}"
         );
+    }
+
+    /// Phase 4-1: an authored post-process profile blooms / tonemaps /
+    /// vignettes at Medium/High, is completely off at Low, and a scene
+    /// without one (or with an empty one) renders pixel-identically to the
+    /// direct path.
+    #[cfg(feature = "world")]
+    #[test]
+    fn post_process_blooms_tonemaps_and_vignettes_only_above_low() {
+        use unity_render_core::world::{BloomSettings, PostProcess, Tonemapper, VignetteSettings};
+        let Ok(renderer) = Renderer::new() else {
+            return; // skip if no GPU adapter on CI
+        };
+        let camera = Camera {
+            target: [0.0; 3],
+            yaw: 0.0,
+            pitch: 0.0,
+            distance: 3.0,
+            fov: std::f32::consts::FRAC_PI_4,
+            near: 0.1,
+            far: 500.0,
+            ..Default::default()
+        };
+        // One bright unlit cube: HDR red well above the bloom threshold.
+        let bright_scene = |post: Option<PostProcess>| {
+            let mut scene = primitive_grid_scene(1, Primitive::Cube);
+            scene.meshes[0].transform = Mat4::identity();
+            scene.materials[0].unlit = true;
+            scene.materials[0].color = [3.0, 0.3, 0.3, 1.0];
+            scene.world.post_process = post;
+            scene
+        };
+        let render = |renderer: &Renderer, post: Option<PostProcess>| {
+            let gpu = renderer.upload(&bright_scene(post)).unwrap();
+            renderer.render(&gpu, &camera, 0.0, 64, 64).unwrap()
+        };
+        let mean =
+            |pixels: &[u8]| pixels.iter().map(|&b| f64::from(b)).sum::<f64>() / pixels.len() as f64;
+        let at = |pixels: &[u8], x: usize, y: usize| {
+            let i = (y * 64 + x) * 4;
+            [pixels[i], pixels[i + 1], pixels[i + 2]]
+        };
+
+        // No profile at High: the direct path, no post draws.
+        renderer.set_quality(QualityTier::High);
+        let base = render(&renderer, None);
+        assert_eq!(renderer.last_stats().post_process_draws, 0);
+        assert_eq!(
+            at(&base, 32, 32)[0],
+            255,
+            "HDR red clips without tonemapping"
+        );
+
+        // An empty (ineffective) profile is pixel-identical to none.
+        let empty = render(&renderer, Some(PostProcess::default()));
+        assert_eq!(empty, base, "empty profile must not change a pixel");
+        assert_eq!(renderer.last_stats().post_process_draws, 0);
+
+        // Bloom: the frame brightens overall (halo around the cube) and
+        // the chain + composite draws are recorded.
+        let bloom = PostProcess {
+            bloom: Some(BloomSettings {
+                intensity: 1.0,
+                threshold: 1.0,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let bloomed = render(&renderer, Some(bloom));
+        assert!(
+            mean(&bloomed) > mean(&base) + 1.0,
+            "bloom brightens the frame: {} vs {}",
+            mean(&bloomed),
+            mean(&base)
+        );
+        assert!(renderer.last_stats().post_process_draws > 1);
+
+        // The same profile at Low is pixel-identical to no profile at Low:
+        // the reproduction path spends nothing on post-process there.
+        renderer.set_quality(QualityTier::Low);
+        let low_base = render(&renderer, None);
+        let low_bloom = render(&renderer, Some(bloom));
+        assert_eq!(low_bloom, low_base, "Low must ignore the profile entirely");
+        assert_eq!(renderer.last_stats().post_process_draws, 0);
+
+        // ACES tonemapping pulls the clipped red back under 255.
+        renderer.set_quality(QualityTier::High);
+        let aces = render(
+            &renderer,
+            Some(PostProcess {
+                tonemapper: Tonemapper::Aces,
+                ..Default::default()
+            }),
+        );
+        assert!(
+            at(&aces, 32, 32)[0] < 255,
+            "ACES un-clips the centre: {:?}",
+            at(&aces, 32, 32)
+        );
+        assert_eq!(
+            renderer.last_stats().post_process_draws,
+            1,
+            "composite only"
+        );
+
+        // Vignette darkens the corners and leaves the centre alone.
+        let vignette = render(
+            &renderer,
+            Some(PostProcess {
+                vignette: Some(VignetteSettings {
+                    intensity: 0.9,
+                    smoothness: 0.5,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+        );
+        assert!(
+            at(&vignette, 2, 2)[0] < at(&base, 2, 2)[0],
+            "corner darkens: {:?} vs {:?}",
+            at(&vignette, 2, 2),
+            at(&base, 2, 2)
+        );
+        assert!(
+            (i32::from(at(&vignette, 32, 32)[0]) - i32::from(at(&base, 32, 32)[0])).abs() <= 2,
+            "centre is untouched: {:?} vs {:?}",
+            at(&vignette, 32, 32),
+            at(&base, 32, 32)
+        );
+
+        // Medium runs the chain too, with its own (smaller) plan.
+        renderer.set_quality(QualityTier::Medium);
+        let medium = render(&renderer, Some(bloom));
+        assert!(renderer.last_stats().post_process_draws > 1);
+        assert!(mean(&medium) > mean(&base));
     }
 }
