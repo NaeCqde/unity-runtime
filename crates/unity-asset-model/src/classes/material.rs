@@ -595,6 +595,141 @@ impl Material {
     }
 }
 
+/// Which built-in skybox family a material's property sheet describes, as
+/// far as the saved property names can tell. The shader asset itself is
+/// usually external (a built-in `Skybox/*` shader), so — like
+/// [`Material::shader_family`] — this reads the property names Unity's
+/// skybox shaders serialize, which are stable across versions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SkyboxKind {
+    /// `Skybox/Cubemap`: one cubemap in `_Tex` (or `_Cubemap`).
+    Cubemap,
+    /// `Skybox/6 Sided`: six 2D textures (`_FrontTex` and friends).
+    SixSided,
+    /// `Skybox/Panoramic`: one equirectangular texture in `_MainTex`,
+    /// with `_Rotation` / `_Mapping`.
+    Panoramic,
+    /// `Skybox/Procedural`: the analytic sky (`_SkyTint`, `_GroundColor`,
+    /// `_AtmosphereThickness`, sun disc from the directional light).
+    Procedural,
+    /// No texture and no procedural parameters: a flat/gradient sky from
+    /// the tint colours alone (custom gradient skybox shaders spell the
+    /// stops `_TopColor` / `_HorizonColor` / `_BottomColor` and similar).
+    Gradient,
+}
+
+/// A skybox material interpreted from its property sheet: everything a
+/// renderer needs to draw the background, with texture references still
+/// unresolved [`PPtr`]s. Produced by [`Material::skybox`]; only meaningful
+/// for the material `RenderSettings` names as the skybox.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SkyboxMaterial {
+    /// The family the property names describe.
+    pub kind: SkyboxKind,
+    /// The cubemap reference for [`SkyboxKind::Cubemap`].
+    pub cubemap: Option<PPtr>,
+    /// The six face references for [`SkyboxKind::SixSided`], in cubemap
+    /// face order `+X, -X, +Y, -Y, +Z, -Z` (right, left, up, down, front,
+    /// back).
+    pub faces: [Option<PPtr>; 6],
+    /// The equirectangular texture for [`SkyboxKind::Panoramic`].
+    pub texture: Option<PPtr>,
+    /// `_Tint` (or `_Color`): multiplied over the sampled sky.
+    pub tint: [f32; 4],
+    /// `_Exposure` (1 = unchanged).
+    pub exposure: f32,
+    /// `_Rotation` in degrees around the vertical axis (panoramic /
+    /// cubemap skyboxes).
+    pub rotation_degrees: f32,
+    /// `_SkyTint` of the procedural sky (the zenith colour), or the top
+    /// stop of a gradient sky.
+    pub sky_color: [f32; 4],
+    /// The horizon stop of a gradient sky (`_HorizonColor` and friends);
+    /// the procedural sky derives its horizon from `sky_color` instead.
+    pub horizon_color: [f32; 4],
+    /// `_GroundColor` of the procedural sky, or the bottom stop of a
+    /// gradient sky.
+    pub ground_color: [f32; 4],
+    /// `_AtmosphereThickness` of the procedural sky (0..5, default 1).
+    pub atmosphere_thickness: f32,
+    /// `_SunSize` of the procedural sky's sun disc (default 0.04).
+    pub sun_size: f32,
+    /// `_SunSizeConvergence` (default 5).
+    pub sun_size_convergence: f32,
+}
+
+impl Material {
+    /// Interpret this material as a skybox, from its saved property names.
+    ///
+    /// The classification is by the most specific property present: any
+    /// `_FrontTex`-family face makes it six-sided, a `_Tex` cubemap slot
+    /// makes it a cubemap sky, the procedural parameters make it
+    /// procedural, a `_MainTex` makes it panoramic, and anything else is a
+    /// gradient from the tint colours. A custom skybox shader whose
+    /// properties match none of these still lands in the gradient case, so
+    /// the background is at least the material's own colours rather than a
+    /// clear colour.
+    pub fn skybox(&self) -> SkyboxMaterial {
+        let tex = |name: &str| {
+            self.saved
+                .tex_env(name)
+                .map(|t| t.texture)
+                .filter(|t| !t.is_null())
+        };
+        let color = |names: &[&str]| {
+            names
+                .iter()
+                .find_map(|name| self.saved.color(name))
+                .map(|c| [c.r, c.g, c.b, c.a])
+        };
+        let tint = color(&["_Tint", "_Color"]).unwrap_or([1.0; 4]);
+        // Cubemap face order +X, -X, +Y, -Y, +Z, -Z.
+        let faces = [
+            tex("_RightTex"),
+            tex("_LeftTex"),
+            tex("_UpTex"),
+            tex("_DownTex"),
+            tex("_FrontTex"),
+            tex("_BackTex"),
+        ];
+        let cubemap = tex("_Tex")
+            .or_else(|| tex("_Cubemap"))
+            .or_else(|| tex("_Cube"));
+        let texture = tex("_MainTex");
+        let procedural = self.saved.color("_SkyTint").is_some()
+            || self.saved.color("_GroundColor").is_some()
+            || self.saved.float("_AtmosphereThickness").is_some();
+        let kind = if faces.iter().any(Option::is_some) {
+            SkyboxKind::SixSided
+        } else if cubemap.is_some() {
+            SkyboxKind::Cubemap
+        } else if procedural {
+            SkyboxKind::Procedural
+        } else if texture.is_some() {
+            SkyboxKind::Panoramic
+        } else {
+            SkyboxKind::Gradient
+        };
+        SkyboxMaterial {
+            kind,
+            cubemap,
+            faces,
+            texture,
+            tint,
+            exposure: self.saved.float("_Exposure").unwrap_or(1.0),
+            rotation_degrees: self.saved.float("_Rotation").unwrap_or(0.0),
+            sky_color: color(&["_SkyTint", "_TopColor", "_SkyColor", "_ZenithColor"])
+                .unwrap_or(tint),
+            horizon_color: color(&["_HorizonColor", "_MiddleColor", "_EquatorColor"])
+                .unwrap_or(tint),
+            ground_color: color(&["_GroundColor", "_BottomColor", "_NadirColor"]).unwrap_or(tint),
+            atmosphere_thickness: self.saved.float("_AtmosphereThickness").unwrap_or(1.0),
+            sun_size: self.saved.float("_SunSize").unwrap_or(0.04),
+            sun_size_convergence: self.saved.float("_SunSizeConvergence").unwrap_or(5.0),
+        }
+    }
+}
+
 #[cfg(test)]
 mod policy_tests {
     use super::*;
@@ -728,5 +863,93 @@ mod policy_tests {
             material(sheet, &[], -1).shader_family(),
             "Universal Render Pipeline/Lit"
         );
+    }
+
+    #[test]
+    fn skybox_kind_reads_the_property_names() {
+        let tex = |sheet: &mut PropertySheet, name: &str, path_id: i64| {
+            sheet.tex_envs.push((
+                name.to_string(),
+                TexEnv {
+                    texture: PPtr {
+                        file_id: 0,
+                        path_id,
+                    },
+                    scale: Vec2 { x: 1.0, y: 1.0 },
+                    offset: Vec2 { x: 0.0, y: 0.0 },
+                },
+            ));
+        };
+        // Cubemap sky: `_Tex` plus tint/exposure/rotation.
+        let mut sheet = PropertySheet::default();
+        tex(&mut sheet, "_Tex", 11);
+        sheet.floats.push(("_Exposure".to_string(), 1.3));
+        sheet.floats.push(("_Rotation".to_string(), 45.0));
+        let sky = material(sheet, &[], -1).skybox();
+        assert_eq!(sky.kind, SkyboxKind::Cubemap);
+        assert_eq!(sky.cubemap.map(|p| p.path_id), Some(11));
+        assert_eq!(sky.exposure, 1.3);
+        assert_eq!(sky.rotation_degrees, 45.0);
+
+        // Six-sided sky: faces land in cubemap order (+X right first,
+        // +Z front fifth).
+        let mut sheet = PropertySheet::default();
+        tex(&mut sheet, "_FrontTex", 1);
+        tex(&mut sheet, "_RightTex", 2);
+        tex(&mut sheet, "_UpTex", 3);
+        let sky = material(sheet, &[], -1).skybox();
+        assert_eq!(sky.kind, SkyboxKind::SixSided);
+        assert_eq!(sky.faces[0].map(|p| p.path_id), Some(2));
+        assert_eq!(sky.faces[2].map(|p| p.path_id), Some(3));
+        assert_eq!(sky.faces[4].map(|p| p.path_id), Some(1));
+        assert_eq!(sky.faces[1], None);
+
+        // Procedural sky: colours and atmosphere, no texture.
+        let mut sheet = PropertySheet::default();
+        sheet.colors.push((
+            "_SkyTint".to_string(),
+            Color {
+                r: 0.5,
+                g: 0.5,
+                b: 0.5,
+                a: 1.0,
+            },
+        ));
+        sheet.colors.push((
+            "_GroundColor".to_string(),
+            Color {
+                r: 0.37,
+                g: 0.35,
+                b: 0.34,
+                a: 1.0,
+            },
+        ));
+        sheet.floats.push(("_AtmosphereThickness".to_string(), 1.0));
+        let sky = material(sheet, &[], -1).skybox();
+        assert_eq!(sky.kind, SkyboxKind::Procedural);
+        assert_eq!(sky.sky_color, [0.5, 0.5, 0.5, 1.0]);
+        assert_eq!(sky.ground_color[0], 0.37);
+
+        // Panoramic sky: `_MainTex` alone.
+        let mut sheet = PropertySheet::default();
+        tex(&mut sheet, "_MainTex", 21);
+        let sky = material(sheet, &[], -1).skybox();
+        assert_eq!(sky.kind, SkyboxKind::Panoramic);
+        assert_eq!(sky.texture.map(|p| p.path_id), Some(21));
+
+        // Nothing recognisable: a gradient from the tint.
+        let mut sheet = PropertySheet::default();
+        sheet.colors.push((
+            "_TopColor".to_string(),
+            Color {
+                r: 0.1,
+                g: 0.2,
+                b: 0.9,
+                a: 1.0,
+            },
+        ));
+        let sky = material(sheet, &[], -1).skybox();
+        assert_eq!(sky.kind, SkyboxKind::Gradient);
+        assert_eq!(sky.sky_color, [0.1, 0.2, 0.9, 1.0]);
     }
 }
