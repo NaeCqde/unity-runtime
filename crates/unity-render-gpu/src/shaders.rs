@@ -64,6 +64,7 @@ pub const PBR: &str = include_str!("sample.wgsl");
 pub const LITE: &str = include_str!("sample_lite.wgsl");
 
 /// The foveated world composite shader (`foveate_composite.wgsl`).
+#[cfg(feature = "vr")]
 pub const FOVEATE_COMPOSITE: &str = include_str!("foveate_composite.wgsl");
 
 /// The native-resolution 2D UI overlay shader (`ui_2d.wgsl`).
@@ -82,9 +83,11 @@ pub const SKINNED_VERTEX: &str = "vs_skinned";
 pub const FRAGMENT: &str = "fs";
 
 /// Fullscreen triangle vertex entry point for foveated compositing.
+#[cfg(feature = "vr")]
 pub const FOVEATE_VERTEX: &str = "vs_fullscreen";
 
 /// Foveated colour+depth composite fragment entry point.
+#[cfg(feature = "vr")]
 pub const FOVEATE_FRAGMENT: &str = "fs_composite";
 
 /// 2D UI vertex entry point.

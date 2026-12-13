@@ -127,3 +127,60 @@ pub fn skin_cpu(mesh: &RenderMesh, palette: &[[f32; 16]]) -> Vec<[f32; 3]> {
     }
     out
 }
+
+/// Skin a whole interleaved vertex stream (`position, normal, tangent, uv`, stride 11) on the
+/// CPU into `out`, reusing its allocation. This is the CPU evaluation path paired with the GPU
+/// vertex-shader path: the renderer uploads `out` as-is and gives the shader an identity palette
+/// with a single unit weight per vertex, so both paths draw through the same pipeline.
+pub fn skin_cpu_stream_into(
+    vertex_data: &[f32],
+    indices: &[u32],
+    weights: &[f32],
+    palette: &[[f32; 16]],
+    out: &mut Vec<f32>,
+) {
+    out.clear();
+    out.extend_from_slice(vertex_data);
+    let count = vertex_data.len() / 11;
+    for v in 0..count {
+        let base = v * 11;
+        let mut pos = [0.0f32; 3];
+        let mut normal = [0.0f32; 3];
+        let mut tangent = [0.0f32; 3];
+        for k in 0..4 {
+            let wi = v * 4 + k;
+            if wi >= indices.len() || wi >= weights.len() {
+                break;
+            }
+            let w = weights[wi];
+            let bi = indices[wi] as usize;
+            if w == 0.0 || bi >= palette.len() {
+                continue;
+            }
+            let m = Mat4(palette[bi]);
+            let sp = m.transform_point([
+                vertex_data[base],
+                vertex_data[base + 1],
+                vertex_data[base + 2],
+            ]);
+            let sn = m.transform_vec3([
+                vertex_data[base + 3],
+                vertex_data[base + 4],
+                vertex_data[base + 5],
+            ]);
+            let st = m.transform_vec3([
+                vertex_data[base + 6],
+                vertex_data[base + 7],
+                vertex_data[base + 8],
+            ]);
+            for i in 0..3 {
+                pos[i] += w * sp[i];
+                normal[i] += w * sn[i];
+                tangent[i] += w * st[i];
+            }
+        }
+        out[base..base + 3].copy_from_slice(&pos);
+        out[base + 3..base + 6].copy_from_slice(&normal);
+        out[base + 6..base + 9].copy_from_slice(&tangent);
+    }
+}

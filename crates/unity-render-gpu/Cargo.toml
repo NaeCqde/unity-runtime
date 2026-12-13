@@ -7,6 +7,11 @@ license.workspace = true
 publish.workspace = true
 
 [features]
+# VR view: foveated rendering (fixed or gaze-centred) and the stereo/multi-view draw
+# surface. On by default so existing consumers keep it; a desktop-only build turns it
+# off and the foveation composite pass, its shader and its targets leave the binary.
+default = ["vr"]
+vr = []
 # PNG and GIF output from `Renderer::render_to_png` / `render_to_gif`. The CLI turns them on;
 # anything that only draws to a window (or to its own image buffer) does not need the encoders.
 # Scene lighting and fog from the input (lights, fog, ambient, skybox material index). Turns on the

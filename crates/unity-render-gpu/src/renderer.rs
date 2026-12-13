@@ -50,6 +50,7 @@ const LOD_MIN_TRIANGLES: usize = 192;
 /// The key light's direction, pointing at the surface.
 const LIGHT_DIR: [f32; 3] = [-0.4, -0.9, -0.3];
 
+#[cfg(feature = "vr")]
 /// Foveated rendering configuration applied exclusively to [`RenderLayer::World`].
 ///
 /// 3D world-space UI ([`RenderLayer::Ui`]) and 2D screen-space overlays ([`UiDrawList`]) are
@@ -73,12 +74,14 @@ pub struct FoveationConfig {
     pub center: [f32; 2],
 }
 
+#[cfg(feature = "vr")]
 impl Default for FoveationConfig {
     fn default() -> Self {
         Self::disabled()
     }
 }
 
+#[cfg(feature = "vr")]
 impl FoveationConfig {
     /// Disabled: the 3D world renders directly at native resolution in a single pass.
     pub const fn disabled() -> Self {
@@ -144,6 +147,18 @@ impl FoveationConfig {
     pub fn is_active(&self) -> bool {
         self.enabled && self.outer_scale < 0.999
     }
+}
+
+/// Where skinned vertices are evaluated: the GPU vertex shader (the default, and what a
+/// performance-capable environment wants) or the CPU (unity-scene transforms the vertex
+/// stream and the renderer uploads it with an identity palette). Switchable at runtime;
+/// the same framework is meant to carry later evaluation work (e.g. PhysBone) so a
+/// low-spec environment can keep work off a weak GPU and vice versa.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SkinningMode {
+    #[default]
+    Gpu,
+    Cpu,
 }
 
 /// Per-frame culling, instancing, LOD and UI counters recorded by [`Renderer`].
@@ -231,6 +246,7 @@ impl WorldGlobals {
 pub(crate) const MAX_LIGHTS: usize = 8;
 
 /// Uniform parameters for the foveated composite pass (`foveate_composite.wgsl`).
+#[cfg(feature = "vr")]
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct FoveateParams {
@@ -256,6 +272,7 @@ struct Ui2dVertexGpu {
 }
 
 /// Cached offscreen intermediate targets used by foveated rendering of [`RenderLayer::World`].
+#[cfg(feature = "vr")]
 struct FoveateTargets {
     format: wgpu::TextureFormat,
     outer_size: (u32, u32),
@@ -319,6 +336,12 @@ pub struct Renderer {
     instance_scratch: RefCell<Vec<[f32; 16]>>,
     palette: RefCell<Vec<[f32; 16]>>,
     palette_flat: RefCell<Vec<f32>>,
+    /// CPU/GPU evaluation switch for skinning (see [`SkinningMode`]).
+    skinning_mode: Cell<SkinningMode>,
+    /// The mode the uploaded skinned buffers currently reflect; a change forces re-upload.
+    skinning_applied: Cell<Option<SkinningMode>>,
+    /// CPU scratch for the CPU skinning path's transformed vertex stream.
+    skin_scratch: RefCell<Vec<f32>>,
     /// Runtime-switchable shading model (`Pbr` or `Lite`).
     shader_mode: Cell<ShaderMode>,
     /// The reproduction-path quality tier: light cap, shadow gating and the default shader mode.
@@ -329,18 +352,25 @@ pub struct Renderer {
     /// Runtime-switchable frustum culling and distance LOD settings.
     lod_settings: Cell<LodSettings>,
     /// Runtime-switchable foveated rendering config (applied to `RenderLayer::World` only).
+    #[cfg(feature = "vr")]
     foveation: Cell<FoveationConfig>,
     /// Whether ScreenSpace uGUI canvases are rendered automatically during draw passes.
     ugui_enabled: Cell<bool>,
     /// Stats recorded by the most recent draw call(s).
     last_stats: Cell<FrameStats>,
-    // --- Foveated composite resources ---
+    // --- Foveated composite resources (VR view only) ---
     clamp_sampler: wgpu::Sampler,
+    #[cfg(feature = "vr")]
     foveate_layout: wgpu::BindGroupLayout,
+    #[cfg(feature = "vr")]
     foveate_pipeline_layout: wgpu::PipelineLayout,
+    #[cfg(feature = "vr")]
     foveate_module: wgpu::ShaderModule,
+    #[cfg(feature = "vr")]
     foveate_pipelines: RefCell<HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>>,
+    #[cfg(feature = "vr")]
     foveate_params_buffer: wgpu::Buffer,
+    #[cfg(feature = "vr")]
     foveate_targets: RefCell<Option<FoveateTargets>>,
     // --- Full-resolution 2D UI overlay resources ---
     ui_2d_tex_layout: wgpu::BindGroupLayout,
@@ -462,6 +492,16 @@ impl Renderer {
         }
     }
 
+    /// Current CPU/GPU skinning evaluation mode.
+    pub fn skinning_mode(&self) -> SkinningMode {
+        self.skinning_mode.get()
+    }
+
+    /// Switch skinning evaluation between CPU and GPU at runtime (takes effect next frame).
+    pub fn set_skinning_mode(&self, mode: SkinningMode) {
+        self.skinning_mode.set(mode);
+    }
+
     /// Current frustum culling and distance LOD settings.
     pub fn lod_settings(&self) -> LodSettings {
         self.lod_settings.get()
@@ -473,11 +513,13 @@ impl Renderer {
     }
 
     /// Current foveated rendering configuration (applied to [`RenderLayer::World`] only).
+    #[cfg(feature = "vr")]
     pub fn foveation(&self) -> FoveationConfig {
         self.foveation.get()
     }
 
     /// Update foveated rendering settings at runtime (zero re-upload; takes effect next frame).
+    #[cfg(feature = "vr")]
     pub fn set_foveation(&self, config: FoveationConfig) {
         self.foveation.set(config);
     }
@@ -723,6 +765,7 @@ impl Renderer {
         };
         let pbr_module = compile_shader("pbr", shaders::PBR)?;
         let lite_module = compile_shader("lite", shaders::LITE)?;
+        #[cfg(feature = "vr")]
         let foveate_module = compile_shader("foveate_composite", shaders::FOVEATE_COMPOSITE)?;
         let ui_2d_module = compile_shader("ui_2d", shaders::UI_2D)?;
 
@@ -958,6 +1001,7 @@ impl Renderer {
             mipmap_filter: wgpu::MipmapFilterMode::Linear,
             ..Default::default()
         });
+        #[cfg(feature = "vr")]
         let depth_tex_entry = |binding: u32| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::FRAGMENT,
@@ -968,6 +1012,7 @@ impl Renderer {
             },
             count: None,
         };
+        #[cfg(feature = "vr")]
         let foveate_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("foveate composite"),
             entries: &[
@@ -984,12 +1029,14 @@ impl Renderer {
                 },
             ],
         });
+        #[cfg(feature = "vr")]
         let foveate_pipeline_layout =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("foveate composite"),
                 bind_group_layouts: &[Some(&foveate_layout)],
                 immediate_size: 0,
             });
+        #[cfg(feature = "vr")]
         let foveate_params_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("foveate params"),
             size: std::mem::size_of::<FoveateParams>() as u64,
@@ -1125,19 +1172,29 @@ impl Renderer {
             instance_scratch: RefCell::new(Vec::with_capacity(initial_cap)),
             palette: RefCell::new(Vec::new()),
             palette_flat: RefCell::new(Vec::new()),
+            skinning_mode: Cell::new(SkinningMode::default()),
+            skinning_applied: Cell::new(None),
+            skin_scratch: RefCell::new(Vec::new()),
             shader_mode: Cell::new(QualityTier::default().default_shader_mode()),
             quality: Cell::new(QualityTier::default()),
             shader_override: Cell::new(None),
             lod_settings: Cell::new(LodSettings::default()),
+            #[cfg(feature = "vr")]
             foveation: Cell::new(FoveationConfig::disabled()),
             ugui_enabled: Cell::new(true),
             last_stats: Cell::new(FrameStats::default()),
             clamp_sampler,
+            #[cfg(feature = "vr")]
             foveate_layout,
+            #[cfg(feature = "vr")]
             foveate_pipeline_layout,
+            #[cfg(feature = "vr")]
             foveate_module,
+            #[cfg(feature = "vr")]
             foveate_pipelines: RefCell::new(HashMap::new()),
+            #[cfg(feature = "vr")]
             foveate_params_buffer,
+            #[cfg(feature = "vr")]
             foveate_targets: RefCell::new(None),
             ui_2d_tex_layout,
             ui_2d_pipeline_layout,
@@ -1298,7 +1355,7 @@ impl Renderer {
                     .create_buffer_init(&wgpu::util::BufferInitDescriptor {
                         label: Some("skinned vertices"),
                         contents: bytemuck::cast_slice(&mesh.vertex_data),
-                        usage: wgpu::BufferUsages::VERTEX,
+                        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
                     });
                 let index = self
                     .device
@@ -1320,7 +1377,7 @@ impl Renderer {
                         .create_buffer_init(&wgpu::util::BufferInitDescriptor {
                             label: Some("bone weights"),
                             contents: bytemuck::cast_slice(&skin_data.weights),
-                            usage: wgpu::BufferUsages::VERTEX,
+                            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
                         });
 
                 let count = mesh.bones.len().max(1);
@@ -1358,6 +1415,9 @@ impl Renderer {
                 let world_bounds = local_bounds.transformed(&mesh.transform).expanded(2.0);
                 skinned_meshes.push(GpuSkinnedMesh {
                     vertex,
+                    vertex_data: mesh.vertex_data.clone(),
+                    skin_indices: skin_data.indices.clone(),
+                    skin_weights: skin_data.weights.clone(),
                     index,
                     bone_attrs: (bone_indices, bone_weights),
                     layer: mesh.layer,
@@ -1597,14 +1657,31 @@ impl Renderer {
         if width == 0 || height == 0 {
             bail!("the frame size is empty");
         }
-        let fov = self.foveation.get();
-        if !fov.is_active() {
-            let stats =
-                self.draw_layer_pass(scene, view, RenderLayer::World, color, format, depth, true);
-            self.last_stats.set(stats);
-            return Ok(());
+        #[cfg(feature = "vr")]
+        if self.foveation.get().is_active() {
+            return self.draw_world_foveated(scene, view, color, format, depth, width, height);
         }
+        let stats =
+            self.draw_layer_pass(scene, view, RenderLayer::World, color, format, depth, true);
+        self.last_stats.set(stats);
+        Ok(())
+    }
 
+    /// The foveated world pass (VR view): downscaled periphery plus an optional
+    /// native-resolution inner fovea, composited into `color` and `depth`.
+    #[cfg(feature = "vr")]
+    #[allow(clippy::too_many_arguments)]
+    fn draw_world_foveated(
+        &self,
+        scene: &GpuScene,
+        view: &View,
+        color: &wgpu::TextureView,
+        format: wgpu::TextureFormat,
+        depth: &wgpu::TextureView,
+        width: u32,
+        height: u32,
+    ) -> Result<()> {
+        let fov = self.foveation.get();
         let outer_scale = fov.outer_scale.clamp(0.2, 1.0);
         let outer_w = ((width as f32 * outer_scale).round() as u32).max(1);
         let outer_h = ((height as f32 * outer_scale).round() as u32).max(1);
@@ -2897,6 +2974,7 @@ impl Renderer {
     }
 
     /// Cached fullscreen foveation composite pipeline for `format` (writes both colour and depth).
+    #[cfg(feature = "vr")]
     fn foveate_pipeline(
         &self,
         format: wgpu::TextureFormat,
@@ -3010,6 +3088,7 @@ impl Renderer {
     }
 
     /// Ensure cached foveated intermediate colour+depth targets match `(format, outer_size, inner_size)`.
+    #[cfg(feature = "vr")]
     fn ensure_foveate_targets(
         &self,
         format: wgpu::TextureFormat,
@@ -3185,11 +3264,13 @@ impl Renderer {
 
     /// Recompute the bone palette of every skinned mesh, if the time changed.
     fn update_bones(&self, scene: &GpuScene, time: f32) {
+        let mode = self.skinning_mode.get();
+        let mode_changed = self.skinning_applied.get() != Some(mode);
         let mut palette = self.palette.borrow_mut();
         let mut flat = self.palette_flat.borrow_mut();
         for mesh in &scene.skinned_meshes {
             let prev = mesh.time.get();
-            if prev >= 0.0 && (prev - time).abs() <= f32::EPSILON {
+            if !mode_changed && prev >= 0.0 && (prev - time).abs() <= f32::EPSILON {
                 continue;
             }
             let poses: Vec<anim::BonePose> = mesh.animations.first().map_or_else(
@@ -3202,19 +3283,69 @@ impl Renderer {
                 |clip| anim::sample_bones(clip, time, &mesh.bones_data),
             );
             skin::palette_into(&mesh.bones_data, &mesh.bind_poses, &poses, &mut palette);
-            flat.clear();
-            flat.reserve(palette.len() * 16);
-            for m in palette.iter() {
-                flat.extend_from_slice(m);
-            }
-            if !flat.is_empty() {
-                let bytes = bytemuck::cast_slice(&flat);
-                let size = mesh.bones.buffer.size() as usize;
-                self.queue
-                    .write_buffer(&mesh.bones.buffer, 0, &bytes[..bytes.len().min(size)]);
+            match mode {
+                SkinningMode::Gpu => {
+                    if mode_changed {
+                        // Restore the source stream and weights the CPU path overwrote.
+                        self.queue.write_buffer(
+                            &mesh.vertex,
+                            0,
+                            bytemuck::cast_slice(&mesh.vertex_data),
+                        );
+                        self.queue.write_buffer(
+                            &mesh.bone_attrs.1,
+                            0,
+                            bytemuck::cast_slice(&mesh.skin_weights),
+                        );
+                    }
+                    flat.clear();
+                    flat.reserve(palette.len() * 16);
+                    for m in palette.iter() {
+                        flat.extend_from_slice(m);
+                    }
+                    if !flat.is_empty() {
+                        let bytes = bytemuck::cast_slice(&flat);
+                        let size = mesh.bones.buffer.size() as usize;
+                        self.queue.write_buffer(
+                            &mesh.bones.buffer,
+                            0,
+                            &bytes[..bytes.len().min(size)],
+                        );
+                    }
+                }
+                SkinningMode::Cpu => {
+                    // unity-scene evaluates the stream; the shader then sees an identity
+                    // palette and one unit weight per vertex, drawing it unchanged.
+                    let mut scratch = self.skin_scratch.borrow_mut();
+                    skin::skin_cpu_stream_into(
+                        &mesh.vertex_data,
+                        &mesh.skin_indices,
+                        &mesh.skin_weights,
+                        &palette,
+                        &mut scratch,
+                    );
+                    self.queue
+                        .write_buffer(&mesh.vertex, 0, bytemuck::cast_slice(&scratch));
+                    drop(scratch);
+                    if mode_changed {
+                        let unit: Vec<f32> = mesh
+                            .skin_weights
+                            .chunks(4)
+                            .flat_map(|_| [1.0, 0.0, 0.0, 0.0])
+                            .collect();
+                        self.queue
+                            .write_buffer(&mesh.bone_attrs.1, 0, bytemuck::cast_slice(&unit));
+                        self.queue.write_buffer(
+                            &mesh.bones.buffer,
+                            0,
+                            bytemuck::cast_slice(&IDENTITY),
+                        );
+                    }
+                }
             }
             mesh.time.set(time);
         }
+        self.skinning_applied.set(Some(mode));
     }
 
     /// Draw the shadow map using GPU instancing for static batches.
@@ -3945,6 +4076,11 @@ struct GpuMaterial {
 
 struct GpuSkinnedMesh {
     vertex: wgpu::Buffer,
+    /// Source interleaved vertex stream, kept for the CPU skinning path.
+    vertex_data: Vec<f32>,
+    /// Source bone indices/weights, kept for the CPU path and for restoring GPU weights.
+    skin_indices: Vec<u32>,
+    skin_weights: Vec<f32>,
     index: wgpu::Buffer,
     bone_attrs: (wgpu::Buffer, wgpu::Buffer),
     layer: RenderLayer,
@@ -3978,6 +4114,7 @@ const IDENTITY: [f32; 16] = [
 
 /// Build a sub-frustum [`View`] whose NDC `[-1, 1] x [-1, 1]` maps exactly onto screen UV
 /// `[u0, u1] x [v0, v1]` (`v = 0` top, `v = 1` bottom) while keeping depth `z` identical.
+#[cfg(feature = "vr")]
 fn crop_view_for_uv_rect(view: &View, u0: f32, v0: f32, u1: f32, v1: f32) -> View {
     let x0 = u0 * 2.0 - 1.0;
     let x1 = u1 * 2.0 - 1.0;

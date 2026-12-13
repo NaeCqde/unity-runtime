@@ -18,7 +18,9 @@
 pub mod renderer;
 pub mod shaders;
 
-pub use renderer::{FoveationConfig, FrameStats, Renderer};
+#[cfg(feature = "vr")]
+pub use renderer::FoveationConfig;
+pub use renderer::{FrameStats, Renderer, SkinningMode};
 pub use shaders::{QualityTier, ShaderMode};
 /// The wgpu version this renderer was built against, re-exported so an application can name the
 /// surface types ([`wgpu::Surface`], [`wgpu::SurfaceConfiguration`]) and the frame format without

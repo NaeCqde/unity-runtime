@@ -17,4 +17,4 @@ pub mod ugui;
 
 pub use anim::{sample, sample_bones, sample_track, BonePose};
 pub use framing::{frame_scene, frame_scene_at};
-pub use skin::{palette, palette_from, palette_into, skin_cpu};
+pub use skin::{palette, palette_from, palette_into, skin_cpu, skin_cpu_stream_into};
