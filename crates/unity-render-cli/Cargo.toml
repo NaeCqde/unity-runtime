@@ -50,3 +50,7 @@ world = ["unity-render-core/world", "unity-render-gpu/world"]
 # evaluation over them lives in unity-scene and needs no feature of its own (it links no extra
 # dependencies), so enabling this only decides whether clip data is parsed at all.
 animation = ["unity-render-core/animation"]
+
+# Forwarded to unity-render-gpu: the real-shader path (SPIR-V -> WGSL via naga). Off by
+# default; the reproduction path needs no naga and stays the fallback either way.
+real-shaders = ["unity-render-gpu/real-shaders"]

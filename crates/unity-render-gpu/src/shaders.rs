@@ -14,11 +14,11 @@
 //!   lite shader, every family except a PBR-capable surface shader is approximated with lite, and
 //!   the heavy elements — extra lights, shadow maps, post-process — are gated by [`QualityTier`] and
 //!   off by default at [`QualityTier::Low`].
-//! - **The real-shader path** (Phase 5 equivalent) runs the asset's own shader: unity-asset parses
-//!   the Unity shader bytecode or SPIR-V and naga transpiles it to WGSL. naga 31.0.1 and the spirv
-//!   crate are already in the dependency tree through wgpu, so this needs no new dependency and no
-//!   C/C++ tool such as SPIRV-Cross. That path is for **machines with performance headroom**; until
-//!   it lands, [`QualityTier::High`] is what selects the heavier of the two reproduction shaders.
+//! - **The real-shader path** ([`crate::real_shaders`], the `real-shaders` feature) runs the
+//!   asset's own shader: unity-asset extracts the SPIR-V program and naga transpiles it to
+//!   WGSL — pure Rust, no C/C++ tool such as SPIRV-Cross. That path is for **machines with
+//!   performance headroom**; a material with no SPIR-V program, or one whose conversion
+//!   fails, falls back to the reproduction path above, per material.
 
 /// Which fragment shading model the renderer uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]

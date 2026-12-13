@@ -19,6 +19,11 @@ vr = []
 world = ["unity-render-core/world", "unity-scene/world"]
 png = ["dep:png"]
 gif = ["dep:gif"]
+# The real-shader path: transpile a Unity shader's own SPIR-V program to WGSL with naga
+# (see `real_shaders`). Off by default: a build without it links no naga of its own and
+# every material takes the reproduction path; a build with it still falls back per
+# material when a program has no SPIR-V or conversion fails.
+real-shaders = ["dep:naga"]
 
 [dependencies]
 anyhow.workspace = true
@@ -31,6 +36,7 @@ unity-scene = { path = "../unity-scene" }
 png = { workspace = true, optional = true }
 gif = { workspace = true, optional = true }
 wgpu.workspace = true
+naga = { workspace = true, optional = true }
 
 [dev-dependencies]
 unity-render-core = { path = "../unity-render-core" }

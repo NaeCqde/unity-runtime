@@ -14,10 +14,17 @@
 //!
 //! - [`renderer`] — the wgpu device, the pipeline, the per-frame draw and the offscreen PNG path.
 //! - [`shaders`] — the WGSL vertex and fragment shaders, embedded at compile time.
+//! - [`real_shaders`] — the real-shader path: a Unity program's SPIR-V transpiled to WGSL
+//!   (the `real-shaders` feature), the per-material route decision and its fallback.
 
+pub mod real_shaders;
 pub mod renderer;
 pub mod shaders;
 
+pub use real_shaders::{
+    convert_spirv_to_wgsl, decide_route, ConvertedShader, RealShaderError, RouteDecision,
+    ShaderRoute,
+};
 #[cfg(feature = "vr")]
 pub use renderer::FoveationConfig;
 pub use renderer::{FrameStats, Renderer, SkinningMode};
