@@ -508,6 +508,27 @@ impl Material {
             .map(|t| t.texture)
     }
 
+    /// The authored terrain-tree billboard texture, when the material
+    /// carries one under a billboard-specific property name. Tree
+    /// billboard shaders and some tree-creator materials serialize the
+    /// impostor image beside the mesh textures; the ordinary main texture
+    /// is deliberately not returned here, because on a mesh material it
+    /// is a leaf/bark atlas rather than a whole-tree impostor.
+    pub fn billboard_texture(&self) -> Option<PPtr> {
+        [
+            "_BillboardTex",
+            "_BillboardTexture",
+            "_TreeBillboardTex",
+            "_TreeBillboardTexture",
+            "_ImpostorTex",
+            "_ImpostorTexture",
+        ]
+        .iter()
+        .filter_map(|key| self.saved.tex_env(key))
+        .find(|t| !t.texture.is_null())
+        .map(|t| t.texture)
+    }
+
     /// Whether the shader stores an emission map at all: the `_EMISSION` keyword for Standard and
     /// URP, or the toon shaders' `_EnableEmission` / `_UseEmission` flag set to 1. Without this gate a
     /// material whose shader keeps a white `_EmissionColor` but leaves emission off would glow.
@@ -789,6 +810,31 @@ mod policy_tests {
             })
         );
         assert_eq!(m.texture_slot(TexSlot::Main), None);
+    }
+
+    #[test]
+    fn billboard_texture_reads_only_billboard_slots() {
+        let tex = |path_id| TexEnv {
+            texture: PPtr {
+                file_id: 0,
+                path_id,
+            },
+            scale: Vec2 { x: 1.0, y: 1.0 },
+            offset: Vec2 { x: 0.0, y: 0.0 },
+        };
+        let mut sheet = PropertySheet::default();
+        sheet.tex_envs.push(("_MainTex".to_string(), tex(3)));
+        assert_eq!(material(sheet.clone(), &[], -1).billboard_texture(), None);
+        sheet
+            .tex_envs
+            .push(("_BillboardTexture".to_string(), tex(9)));
+        assert_eq!(
+            material(sheet, &[], -1).billboard_texture(),
+            Some(PPtr {
+                file_id: 0,
+                path_id: 9
+            })
+        );
     }
 
     #[test]
