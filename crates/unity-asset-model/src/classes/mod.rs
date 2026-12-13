@@ -22,6 +22,7 @@ pub mod mesh_shapes;
 pub mod mono_behaviour;
 pub mod mono_script;
 pub mod particle_system;
+pub mod post_process;
 pub mod rect_transform;
 pub mod reflection_probe;
 pub mod render_settings;
