@@ -19,11 +19,17 @@ scene:
 
 ## The shape of it
 
-Three crates, so the GPU-free parts stay testable without a GPU:
+Five crates, split so that nothing but drawing needs a GPU and nothing but loading needs the Unity
+reader:
 
-- **`unity-render-core`** — the render-scene data model and everything that fills it: the loaders
-  for each input format, the animation-clip evaluation, the bone skinning maths and the orbit
-  camera. No GPU, no window; it runs and is tested anywhere.
+- **`unity-render-core`** — the render-scene data model and everything that *fills* it: the loaders
+  for each input format, the uGUI canvas data model, frustum culling and LOD settings, procedural
+  primitives and the orbit camera. It contains no Unity-format parsing of its own — every field read
+  out of a bundle or scene goes through typed-class accessors on [`unity-asset`](https://github.com/NaeCqde/unity-asset), which owns the formats. No GPU, no window; it runs and is tested anywhere.
+- **`unity-scene`** — the per-frame *evaluation* layer between a loaded scene and the renderer:
+  scene framing, animation-clip sampling into bone poses, bone skinning on the CPU, and the whole
+  uGUI runtime (layout solving, mesh tessellation from canvas batches, hit-testing, glyph atlases).
+  It depends on core's model and on `unity-asset`, never on the GPU crate.
 - **`unity-render-gpu`** — the wgpu renderer: a pipeline that draws a render scene with textures,
   bone skinning, animation and lighting, to a window surface or to an offscreen PNG. It prefers a
   hardware adapter and falls back to a CPU software adapter (Mesa's lavapipe, or SwiftShader), so it

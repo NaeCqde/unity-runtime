@@ -36,5 +36,7 @@ window = ["dep:winit"]
 # Forwarded to unity-render-core: decode the materials' textures to RGBA8.
 textures = ["unity-render-core/textures"]
 
-# Forwarded to unity-render-core: evaluate animation clips.
+# Forwarded to unity-render-core: extract animation clips from the input. The per-frame
+# evaluation over them lives in unity-scene and needs no feature of its own (it links no extra
+# dependencies), so enabling this only decides whether clip data is parsed at all.
 animation = ["unity-render-core/animation"]
