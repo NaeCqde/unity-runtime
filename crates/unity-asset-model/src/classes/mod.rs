@@ -21,6 +21,7 @@ pub mod mesh_data;
 pub mod mesh_shapes;
 pub mod mono_behaviour;
 pub mod mono_script;
+pub mod particle_system;
 pub mod rect_transform;
 pub mod reflection_probe;
 pub mod render_settings;
@@ -71,6 +72,10 @@ pub mod ids {
     pub const TRAIL_RENDERER: i32 = 96;
     /// `LineRenderer`.
     pub const LINE_RENDERER: i32 = 120;
+    /// `ParticleSystem`.
+    pub const PARTICLE_SYSTEM: i32 = 198;
+    /// `ParticleSystemRenderer`.
+    pub const PARTICLE_SYSTEM_RENDERER: i32 = 199;
     /// `LODGroup`.
     pub const LOD_GROUP: i32 = 205;
     /// `SpriteRenderer`.
