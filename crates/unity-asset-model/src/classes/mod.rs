@@ -6,9 +6,11 @@ pub mod animation_curves;
 pub mod animator;
 pub mod avatar;
 pub mod canvas;
+pub mod cubemap;
 pub mod font;
 pub mod game_object;
 pub mod light;
+pub mod light_probes;
 pub mod lightmap_settings;
 pub mod material;
 pub mod mesh;
@@ -46,6 +48,8 @@ pub mod ids {
     pub const SHADER: i32 = 48;
     /// `AnimationClip`.
     pub const ANIMATION_CLIP: i32 = 74;
+    /// `Cubemap`.
+    pub const CUBEMAP: i32 = 89;
     /// `Avatar`.
     pub const AVATAR: i32 = 90;
     /// `AnimatorController`.
@@ -70,6 +74,8 @@ pub mod ids {
     pub const SPRITE: i32 = 213;
     /// `ReflectionProbe`.
     pub const REFLECTION_PROBE: i32 = 215;
+    /// `LightProbeGroup`.
+    pub const LIGHT_PROBE_GROUP: i32 = 220;
     /// `CanvasRenderer`.
     pub const CANVAS_RENDERER: i32 = 222;
     /// `Canvas`.
@@ -78,4 +84,6 @@ pub mod ids {
     pub const RECT_TRANSFORM: i32 = 224;
     /// `CanvasGroup`.
     pub const CANVAS_GROUP: i32 = 225;
+    /// `LightProbes`.
+    pub const LIGHT_PROBES: i32 = 258;
 }
