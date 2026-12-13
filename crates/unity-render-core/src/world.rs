@@ -607,6 +607,17 @@ pub struct WorldLights {
     /// The authored post-processing (bloom / tonemapping / vignette) of the
     /// winning global volume, when the world carried one.
     pub post_process: Option<PostProcess>,
+    /// Planar mirrors (see [`Mirror`]). Unity has no built-in planar-mirror
+    /// component a generic loader could detect — realtime reflection probes
+    /// are cubemaps, and the mirrors worlds actually use are script
+    /// components (VRChat's `VRCMirrorReflection`, community mirror
+    /// scripts) whose meaning is application-specific — so the loader
+    /// never fills this in by guessing from material or component names.
+    /// A caller that understands those components (the future
+    /// `vrc-render` crate for VRChat) translates them into [`Mirror`]s
+    /// here, or adds them at runtime through the renderer's scene API;
+    /// everything downstream of this list is generic planar reflection.
+    pub mirrors: Vec<Mirror>,
 }
 
 impl WorldLights {
@@ -687,6 +698,11 @@ impl WorldLights {
     /// pixel (see [`PostProcess::is_effective`]).
     pub fn has_post_process(&self) -> bool {
         self.post_process.is_some_and(|post| post.is_effective())
+    }
+
+    /// Whether the scene carries any enabled, usable planar mirror.
+    pub fn has_mirrors(&self) -> bool {
+        self.mirrors.iter().any(|m| m.enabled && m.is_usable())
     }
 }
 
@@ -2147,6 +2163,277 @@ impl Default for ParticleSystem {
     }
 }
 
+/// A planar mirror: a rectangular reflective surface in world space.
+///
+/// This is the generic half of mirror support (Phase 4-3). The renderer
+/// draws the scene once more from the view reflected in this plane into a
+/// reflection texture and samples that texture projectively on the quad
+/// [`Mirror::corners`] describes, so the surface shows the scene in front
+/// of it the way a real mirror does. Which objects a world *calls* a
+/// mirror is application-specific (see [`WorldLights::mirrors`]); this
+/// type only carries the plane, the extent and the reflection settings
+/// such a translation produces.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Mirror {
+    /// Centre of the reflective rectangle, in world space.
+    pub center: [f32; 3],
+    /// Surface normal, pointing toward the side that sees the reflection
+    /// (the front). Need not be unit length; it is normalised on use.
+    pub normal: [f32; 3],
+    /// The rectangle's right axis, in world space. It is orthonormalised
+    /// against [`Mirror::normal`] on use, so it only has to point roughly
+    /// along the surface. The up axis is `normal × tangent`.
+    pub tangent: [f32; 3],
+    /// Half extents of the rectangle along the tangent and up axes.
+    pub half_extents: [f32; 2],
+    /// Reflection texture width in texels the mirror asks for; the height
+    /// follows the frame aspect so the projective mapping stays exact.
+    /// `0` asks for the quality tier's default. The tier's ceiling always
+    /// applies on top, so an authored 4096 cannot force a low-spec
+    /// machine into a 4096-texel reflection pass.
+    pub resolution: u32,
+    /// Which render layers the reflection pass draws, as a bit mask over
+    /// [`Mirror::LAYER_WORLD`] and [`Mirror::LAYER_UI`]. This is this
+    /// renderer's layer split, not Unity's 32 layers: a translator from
+    /// an authored reflect-layers mask (e.g. VRChat's) maps "the world"
+    /// and "UI" onto these bits; higher bits are reserved and ignored.
+    pub layer_mask: u32,
+    /// Reflection strength multiplier over [`Mirror::tint`]; `1` is a
+    /// perfect mirror, below that the surface darkens like smoked glass.
+    pub intensity: f32,
+    /// Reflection tint, multiplied into the reflected image.
+    pub tint: [f32; 3],
+    /// Whether the mirror exists at all: a disabled mirror draws neither
+    /// its surface nor a reflection (the runtime on/off switch).
+    pub enabled: bool,
+    /// How far in front of the plane the reflection pass starts clipping,
+    /// in world units. Geometry closer to the plane than this is clipped
+    /// out of the reflection, which keeps the mirror's own frame and
+    /// anything flush with the surface from smearing across it (Unity
+    /// mirror scripts expose the same knob as a clip-plane offset).
+    pub clip_offset: f32,
+    /// Beyond this eye distance the reflection is not rendered (the
+    /// surface falls back to a dark tint) — mirrors are one extra scene
+    /// draw each, so a world of them needs a range limit. `0` (or
+    /// negative) means unlimited.
+    pub max_distance: f32,
+}
+
+impl Default for Mirror {
+    fn default() -> Self {
+        Self {
+            center: [0.0; 3],
+            normal: [0.0, 0.0, 1.0],
+            tangent: [1.0, 0.0, 0.0],
+            half_extents: [0.5, 0.5],
+            resolution: 0,
+            layer_mask: Mirror::LAYER_ALL,
+            intensity: 1.0,
+            tint: [1.0; 3],
+            enabled: true,
+            clip_offset: 0.01,
+            max_distance: 0.0,
+        }
+    }
+}
+
+impl Mirror {
+    /// [`Mirror::layer_mask`] bit for the 3D world layer
+    /// ([`crate::model::RenderLayer::World`]).
+    pub const LAYER_WORLD: u32 = 1 << 0;
+    /// [`Mirror::layer_mask`] bit for the 3D world-space UI layer
+    /// ([`crate::model::RenderLayer::Ui`]).
+    pub const LAYER_UI: u32 = 1 << 1;
+    /// Every layer this renderer has.
+    pub const LAYER_ALL: u32 = Self::LAYER_WORLD | Self::LAYER_UI;
+
+    /// A mirror at `center` facing `normal`, `size` metres wide and tall
+    /// (full extents), with the tangent derived from the normal and world
+    /// up. Everything else takes the defaults; adjust fields afterwards.
+    pub fn new(center: [f32; 3], normal: [f32; 3], size: [f32; 2]) -> Mirror {
+        let n = crate::math::normalize(normal);
+        // Right = up × normal keeps the rectangle upright for the common
+        // vertical mirror; a floor/ceiling mirror falls back to +X.
+        let mut tangent = crate::math::cross([0.0, 1.0, 0.0], n);
+        if crate::math::length(tangent) < 1e-6 {
+            tangent = [1.0, 0.0, 0.0];
+        }
+        Mirror {
+            center,
+            normal,
+            tangent: crate::math::normalize(tangent),
+            half_extents: [size[0] * 0.5, size[1] * 0.5],
+            ..Default::default()
+        }
+    }
+
+    /// Whether this mirror can draw anything: a real normal and tangent,
+    /// a positive finite extent and finite settings.
+    pub fn is_usable(&self) -> bool {
+        crate::math::length(self.normal) > 1e-6
+            && crate::math::length(self.tangent) > 1e-6
+            && self.half_extents.iter().all(|v| v.is_finite() && *v > 0.0)
+            && self.center.iter().all(|v| v.is_finite())
+            && self.intensity.is_finite()
+    }
+
+    /// The unit normal.
+    pub fn unit_normal(&self) -> [f32; 3] {
+        crate::math::normalize(self.normal)
+    }
+
+    /// The orthonormal `(tangent, up)` pair spanning the surface:
+    /// the tangent with its normal component removed, and
+    /// `normal × tangent`.
+    pub fn axes(&self) -> ([f32; 3], [f32; 3]) {
+        let n = self.unit_normal();
+        let d = crate::math::dot(self.tangent, n);
+        let mut t = [
+            self.tangent[0] - n[0] * d,
+            self.tangent[1] - n[1] * d,
+            self.tangent[2] - n[2] * d,
+        ];
+        if crate::math::length(t) < 1e-6 {
+            // Tangent parallel to the normal: pick any perpendicular.
+            let seed = if n[1].abs() < 0.9 {
+                [0.0, 1.0, 0.0]
+            } else {
+                [1.0, 0.0, 0.0]
+            };
+            t = crate::math::cross(seed, n);
+        }
+        let t = crate::math::normalize(t);
+        (t, crate::math::cross(n, t))
+    }
+
+    /// The mirror plane as `(normal, d)` with `normal · p + d = 0` on the
+    /// surface and positive in front of it.
+    pub fn plane(&self) -> ([f32; 3], f32) {
+        let n = self.unit_normal();
+        (n, -crate::math::dot(n, self.center))
+    }
+
+    /// Signed distance of `p` from the plane: positive in front of the
+    /// mirror (the side that sees the reflection), negative behind it.
+    pub fn signed_distance(&self, p: [f32; 3]) -> f32 {
+        let (n, d) = self.plane();
+        crate::math::dot(n, p) + d
+    }
+
+    /// The point `p` reflected in the mirror plane.
+    pub fn reflect_point(&self, p: [f32; 3]) -> [f32; 3] {
+        let n = self.unit_normal();
+        let dist = self.signed_distance(p);
+        [
+            p[0] - 2.0 * dist * n[0],
+            p[1] - 2.0 * dist * n[1],
+            p[2] - 2.0 * dist * n[2],
+        ]
+    }
+
+    /// The direction `v` reflected in the mirror plane.
+    pub fn reflect_direction(&self, v: [f32; 3]) -> [f32; 3] {
+        let n = self.unit_normal();
+        let d = crate::math::dot(v, n);
+        [
+            v[0] - 2.0 * d * n[0],
+            v[1] - 2.0 * d * n[1],
+            v[2] - 2.0 * d * n[2],
+        ]
+    }
+
+    /// The reflection matrix `R` (column-major): `R · p` is `p` reflected
+    /// in the plane. Its determinant is -1 — it flips triangle winding,
+    /// which the reflection pass compensates by flipping its front-face
+    /// convention rather than culling the mirrored scene away.
+    pub fn reflection_matrix(&self) -> crate::math::Mat4 {
+        let (n, d) = self.plane();
+        // R = I - 2 n nᵀ with translation -2 d n, written column-major:
+        // column j is the image of basis vector e_j.
+        let mut m = [0.0f32; 16];
+        for col in 0..3 {
+            for row in 0..3 {
+                m[col * 4 + row] = (if col == row { 1.0 } else { 0.0 }) - 2.0 * n[row] * n[col];
+            }
+        }
+        m[12] = -2.0 * d * n[0];
+        m[13] = -2.0 * d * n[1];
+        m[14] = -2.0 * d * n[2];
+        m[15] = 1.0;
+        crate::math::Mat4(m)
+    }
+
+    /// The four surface corners, counter-clockwise seen from the front:
+    /// bottom-left, bottom-right, top-right, top-left.
+    pub fn corners(&self) -> [[f32; 3]; 4] {
+        let (t, up) = self.axes();
+        let (hx, hy) = (self.half_extents[0], self.half_extents[1]);
+        let corner = |sx: f32, sy: f32| {
+            [
+                self.center[0] + t[0] * hx * sx + up[0] * hy * sy,
+                self.center[1] + t[1] * hx * sx + up[1] * hy * sy,
+                self.center[2] + t[2] * hx * sx + up[2] * hy * sy,
+            ]
+        };
+        [
+            corner(-1.0, -1.0),
+            corner(1.0, -1.0),
+            corner(1.0, 1.0),
+            corner(-1.0, 1.0),
+        ]
+    }
+
+    /// The view the reflection pass renders with: the eye reflected in
+    /// the plane, and a view-projection of `view_proj · R` whose near
+    /// plane is replaced by the mirror plane itself (oblique frustum
+    /// clipping, Lengyel's method generalised to a combined
+    /// view-projection): geometry behind the mirror — and, with
+    /// [`Mirror::clip_offset`], geometry flush with it — is clipped by
+    /// the frustum instead of leaking into the reflection, while every
+    /// other frustum plane is untouched.
+    ///
+    /// The eye is the reflected one, so the shader's view direction and
+    /// fog distance follow the real light path eye → surface → object.
+    /// `None` when the eye is on or behind the plane (nothing to
+    /// reflect) or the mirror is unusable.
+    pub fn reflected_view(&self, view: &crate::camera::View) -> Option<crate::camera::View> {
+        if !self.is_usable() || self.signed_distance(view.eye) <= 1e-6 {
+            return None;
+        }
+        let (n, d) = self.plane();
+        // Keep the half-space n·p + d >= clip_offset.
+        let a = [n[0], n[1], n[2], d - self.clip_offset.max(0.0)];
+        let vp = crate::math::Mat4(view.view_projection);
+        let mut m = vp.mul(&self.reflection_matrix());
+        // The new clip-z row is alpha·a: z/w is then proportional to the
+        // signed distance in front of the plane, zero exactly on it.
+        // Alpha is chosen so z/w stays <= 1 over the whole frustum:
+        // a·p as a function of clip coordinates is b·clip with
+        // b = M⁻ᵀ·a, and over the NDC cube (x, y in -1..=1, z in 0..=1)
+        // its maximum per unit w is |b0| + |b1| + max(b2, 0) + b3.
+        let inv = m.inverse();
+        let b = [
+            inv.0[0] * a[0] + inv.0[1] * a[1] + inv.0[2] * a[2] + inv.0[3] * a[3],
+            inv.0[4] * a[0] + inv.0[5] * a[1] + inv.0[6] * a[2] + inv.0[7] * a[3],
+            inv.0[8] * a[0] + inv.0[9] * a[1] + inv.0[10] * a[2] + inv.0[11] * a[3],
+            inv.0[12] * a[0] + inv.0[13] * a[1] + inv.0[14] * a[2] + inv.0[15] * a[3],
+        ];
+        let max_ratio = b[0].abs() + b[1].abs() + b[2].max(0.0) + b[3];
+        if !max_ratio.is_finite() || max_ratio <= 1e-9 {
+            return None;
+        }
+        let alpha = 1.0 / max_ratio;
+        m.0[2] = alpha * a[0];
+        m.0[6] = alpha * a[1];
+        m.0[10] = alpha * a[2];
+        m.0[14] = alpha * a[3];
+        Some(crate::camera::View {
+            eye: self.reflect_point(view.eye),
+            view_projection: m.0,
+        })
+    }
+}
+
 /// The tonemapping operator a world's post-processing applies after bloom
 /// (PPv2 `ColorGrading.tonemapper`, URP `Tonemapping.mode`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -2603,5 +2890,129 @@ mod post_process_tests {
             ..Default::default()
         };
         assert!(exposed.is_effective());
+    }
+}
+
+#[cfg(test)]
+mod mirror_tests {
+    use super::{Mirror, WorldLights};
+    use crate::camera::{Camera, View};
+    use crate::math::Mat4;
+
+    fn clip(m: &[f32; 16], p: [f32; 3]) -> [f32; 4] {
+        [
+            m[0] * p[0] + m[4] * p[1] + m[8] * p[2] + m[12],
+            m[1] * p[0] + m[5] * p[1] + m[9] * p[2] + m[13],
+            m[2] * p[0] + m[6] * p[1] + m[10] * p[2] + m[14],
+            m[3] * p[0] + m[7] * p[1] + m[11] * p[2] + m[15],
+        ]
+    }
+
+    #[test]
+    fn reflection_math_round_trips() {
+        // A wall mirror at z = -2 facing +Z (toward a viewer at +Z).
+        let mirror = Mirror::new([0.0, 1.0, -2.0], [0.0, 0.0, 1.0], [2.0, 3.0]);
+        assert!(mirror.is_usable());
+        assert_eq!(mirror.signed_distance([0.0, 1.0, 1.0]), 3.0);
+        assert_eq!(mirror.reflect_point([0.5, 1.0, 1.0]), [0.5, 1.0, -5.0]);
+        assert_eq!(
+            mirror.reflect_direction([0.0, 0.0, -1.0]),
+            [0.0, 0.0, 1.0],
+            "a ray into the mirror comes straight back"
+        );
+        let r = mirror.reflection_matrix();
+        assert_eq!(r.transform_point([0.5, 2.0, 1.0]), [0.5, 2.0, -5.0]);
+        assert_eq!(
+            r.mul(&r).0,
+            Mat4::identity().0,
+            "reflecting twice is the identity"
+        );
+        let corners = mirror.corners();
+        assert_eq!(corners[0], [-1.0, -0.5, -2.0]);
+        assert_eq!(corners[2], [1.0, 2.5, -2.0]);
+        // A tilted mirror: points on the plane stay, distances flip sign.
+        let tilted = Mirror::new([1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [1.0, 1.0]);
+        let p = [3.0, 1.0, 0.5];
+        let q = tilted.reflect_point(p);
+        assert!((tilted.signed_distance(q) + tilted.signed_distance(p)).abs() < 1e-6);
+        assert_eq!(tilted.reflect_point([1.0, 0.0, 0.25]), [1.0, 0.0, 0.25]);
+    }
+
+    #[test]
+    fn reflected_view_clips_at_the_plane_and_keeps_the_image() {
+        let camera = Camera {
+            target: [0.0, 1.0, -2.0],
+            yaw: 0.0,
+            pitch: 0.0,
+            distance: 3.0,
+            ..Default::default()
+        };
+        let view = View::mono(&camera, 1.0);
+        assert_eq!(view.eye, [0.0, 1.0, 1.0]);
+        let mirror = Mirror {
+            clip_offset: 0.0,
+            ..Mirror::new([0.0, 1.0, -2.0], [0.0, 0.0, 1.0], [2.0, 2.0])
+        };
+        let reflected = mirror.reflected_view(&view).expect("eye in front");
+        assert_eq!(reflected.eye, [0.0, 1.0, -5.0], "eye mirrors through");
+
+        // A point on the plane projects to the same NDC x/y as in the main
+        // view (that identity is what makes the projective sampling of the
+        // reflection texture exact), with clip z exactly at the near plane.
+        let on_plane = [0.4, 1.3, -2.0];
+        let main = clip(&view.view_projection, on_plane);
+        let refl = clip(&reflected.view_projection, on_plane);
+        assert!((main[0] / main[3] - refl[0] / refl[3]).abs() < 1e-6);
+        assert!((main[1] / main[3] - refl[1] / refl[3]).abs() < 1e-6);
+        assert!(refl[2].abs() < 1e-6, "plane is the oblique near plane");
+
+        // In front of the mirror: inside the depth range. Behind it:
+        // clipped (negative z), however close to the plane.
+        let front = clip(&reflected.view_projection, [0.0, 1.0, 0.0]);
+        assert!(front[2] > 0.0 && front[2] / front[3] <= 1.0);
+        let behind = clip(&reflected.view_projection, [0.0, 1.0, -2.01]);
+        assert!(behind[2] < 0.0, "behind the mirror is clipped away");
+        // Far in front still fits under the far plane.
+        let far = clip(&reflected.view_projection, [0.0, 1.0, 90.0]);
+        assert!(far[2] / far[3] <= 1.0, "oblique scale keeps z/w <= 1");
+
+        // The clip offset moves the clipping plane in front of the surface.
+        let offset = Mirror {
+            clip_offset: 0.5,
+            ..mirror
+        };
+        let reflected = offset.reflected_view(&view).unwrap();
+        let flush = clip(&reflected.view_projection, [0.0, 1.0, -1.8]);
+        assert!(flush[2] < 0.0, "within the offset is clipped");
+
+        // An eye behind the mirror has no reflection.
+        let behind_camera = Camera {
+            target: [0.0, 1.0, -5.0],
+            yaw: 0.0,
+            pitch: 0.0,
+            distance: 1.0,
+            ..Default::default()
+        };
+        assert!(mirror
+            .reflected_view(&View::mono(&behind_camera, 1.0))
+            .is_none());
+    }
+
+    #[test]
+    fn world_reports_usable_mirrors() {
+        let mut world = WorldLights::default();
+        assert!(!world.has_mirrors());
+        world.mirrors.push(Mirror {
+            enabled: false,
+            ..Mirror::default()
+        });
+        assert!(!world.has_mirrors(), "disabled does not count");
+        world.mirrors.push(Mirror::default());
+        assert!(world.has_mirrors());
+        assert!(!Mirror {
+            half_extents: [0.0, 1.0],
+            ..Mirror::default()
+        }
+        .is_usable());
     }
 }
