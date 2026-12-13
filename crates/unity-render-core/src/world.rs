@@ -428,6 +428,100 @@ impl CubeTexture {
     }
 }
 
+/// How a [`Skybox`] gets its colour per view direction.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SkyboxKind {
+    /// Sample a cubemap from [`WorldLights::cubemaps`] by direction.
+    Cubemap {
+        /// Index into [`WorldLights::cubemaps`].
+        cubemap: usize,
+    },
+    /// Six 2D face textures, in cubemap face order `+X, -X, +Y, -Y, +Z,
+    /// -Z`; a missing face falls back to the tint. Indices are into
+    /// [`crate::RenderScene::textures`].
+    SixSided {
+        /// One texture index per face, when it decoded.
+        faces: [Option<usize>; 6],
+    },
+    /// Sample an equirectangular (panoramic) texture by direction.
+    Panoramic {
+        /// Index into [`crate::RenderScene::textures`].
+        texture: usize,
+    },
+    /// Unity's procedural sky: an analytic gradient from
+    /// [`Skybox::sky_color`] through the horizon to
+    /// [`Skybox::ground_color`], thickened by
+    /// [`Skybox::atmosphere_thickness`], with a sun disc toward the key
+    /// directional light.
+    Procedural,
+    /// A vertical gradient through sky / horizon / ground colours (the
+    /// fallback for custom skybox shaders this loader cannot reproduce).
+    Gradient,
+}
+
+/// The scene background: the skybox material `RenderSettings` named,
+/// resolved into the textures it samples and the parameters it shades
+/// with. The renderer draws it as a fullscreen background pass (one
+/// triangle, depth-write off) before the world geometry, so it appears in
+/// the main view, in planar-mirror reflections and under post-processing
+/// (it renders into the same HDR target the world does) at every quality
+/// tier — the pass is a single texture fetch or a few ALU ops per pixel.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Skybox {
+    /// How the background colour is produced.
+    pub kind: SkyboxKind,
+    /// Multiplied over the sampled/computed sky (linear RGBA).
+    pub tint: [f32; 4],
+    /// Exposure multiplier (1 = unchanged).
+    pub exposure: f32,
+    /// Rotation around the vertical axis, in radians.
+    pub rotation: f32,
+    /// Zenith colour (procedural / gradient skies), linear RGBA.
+    pub sky_color: [f32; 4],
+    /// Horizon colour (gradient skies), linear RGBA.
+    pub horizon_color: [f32; 4],
+    /// Ground / nadir colour (procedural / gradient skies), linear RGBA.
+    pub ground_color: [f32; 4],
+    /// Procedural atmosphere thickness (0..5, default 1).
+    pub atmosphere_thickness: f32,
+    /// Procedural sun-disc size (default 0.04).
+    pub sun_size: f32,
+    /// Procedural sun-disc convergence (default 5).
+    pub sun_size_convergence: f32,
+}
+
+impl Default for Skybox {
+    fn default() -> Skybox {
+        Skybox {
+            kind: SkyboxKind::Gradient,
+            tint: [1.0; 4],
+            exposure: 1.0,
+            rotation: 0.0,
+            sky_color: [0.5, 0.5, 0.5, 1.0],
+            horizon_color: [0.5, 0.5, 0.5, 1.0],
+            ground_color: [0.37, 0.35, 0.34, 1.0],
+            atmosphere_thickness: 1.0,
+            sun_size: 0.04,
+            sun_size_convergence: 5.0,
+        }
+    }
+}
+
+impl Skybox {
+    /// Whether this skybox can draw against `cubemaps`: a cubemap sky
+    /// needs its cubemap decoded; every other kind shades from its own
+    /// parameters (a six-sided sky with missing faces still draws, with
+    /// the tint on those faces).
+    pub fn is_usable(&self, cubemaps: &[CubeTexture]) -> bool {
+        match self.kind {
+            SkyboxKind::Cubemap { cubemap } => {
+                cubemaps.get(cubemap).is_some_and(CubeTexture::is_usable)
+            }
+            _ => true,
+        }
+    }
+}
+
 /// One reflection probe: an influence box plus the cubemap captured inside it.
 ///
 /// The renderer selects, per object, the usable probe whose box contains the object (highest
@@ -576,6 +670,9 @@ pub struct WorldLights {
     pub lights: Vec<Light>,
     /// Index of the skybox material in [`crate::RenderScene::materials`], when the settings named one.
     pub skybox_material: Option<usize>,
+    /// The resolved skybox background, when the settings named a skybox
+    /// material the loader could interpret (see [`Skybox`]).
+    pub skybox: Option<Skybox>,
     /// The scene fog.
     pub fog: Fog,
     /// The scene ambient light.
@@ -698,6 +795,13 @@ impl WorldLights {
     /// pixel (see [`PostProcess::is_effective`]).
     pub fn has_post_process(&self) -> bool {
         self.post_process.is_some_and(|post| post.is_effective())
+    }
+
+    /// Whether the scene carries a skybox background that can draw.
+    pub fn has_skybox(&self) -> bool {
+        self.skybox
+            .as_ref()
+            .is_some_and(|sky| sky.is_usable(&self.cubemaps))
     }
 
     /// Whether the scene carries any enabled, usable planar mirror.

@@ -108,7 +108,7 @@ impl RenderScene {
     /// `world` feature) no line/trail/sprite components.
     pub fn is_empty(&self) -> bool {
         #[cfg(feature = "world")]
-        let no_components = !self.world.has_components();
+        let no_components = !self.world.has_components() && !self.world.has_skybox();
         #[cfg(not(feature = "world"))]
         let no_components = true;
         self.meshes.is_empty() && self.ugui.is_empty() && no_components
@@ -172,8 +172,9 @@ impl RenderScene {
         // the placement's axis lengths (a rotated box stays axis-aligned here, which is
         // the approximation the box model itself makes).
         #[cfg(feature = "world")]
+        let cubemap_offset = self.world.cubemaps.len();
+        #[cfg(feature = "world")]
         {
-            let cubemap_offset = self.world.cubemaps.len();
             let axis_scale = [
                 crate::math::length([placement.0[0], placement.0[1], placement.0[2]]),
                 crate::math::length([placement.0[4], placement.0[5], placement.0[6]]),
@@ -311,6 +312,32 @@ impl RenderScene {
             // world's grading); an appended scene only fills the gap.
             if !self.world.has_post_process() && other.world.post_process.is_some() {
                 self.world.post_process = other.world.post_process;
+            }
+            // The skybox is scene-wide like the post-processing: the first
+            // scene that authored one keeps it, an appended scene only
+            // fills the gap (its texture/cubemap indices renumbered).
+            if self.world.skybox.is_none() {
+                if let Some(mut skybox) = other.world.skybox.take() {
+                    match &mut skybox.kind {
+                        crate::world::SkyboxKind::Cubemap { cubemap } => {
+                            *cubemap += cubemap_offset;
+                        }
+                        crate::world::SkyboxKind::SixSided { faces } => {
+                            for face in faces.iter_mut().flatten() {
+                                *face += texture_offset;
+                            }
+                        }
+                        crate::world::SkyboxKind::Panoramic { texture } => {
+                            *texture += texture_offset;
+                        }
+                        crate::world::SkyboxKind::Procedural
+                        | crate::world::SkyboxKind::Gradient => {}
+                    }
+                    self.world.skybox = Some(skybox);
+                    if let Some(material) = other.world.skybox_material {
+                        self.world.skybox_material = Some(material + material_offset);
+                    }
+                }
             }
         }
         for mesh in &mut other.meshes {

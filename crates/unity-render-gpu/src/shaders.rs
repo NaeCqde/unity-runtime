@@ -121,6 +121,12 @@ pub const MIRROR_VERTEX: &str = "vs_mirror";
 #[cfg(feature = "world")]
 pub const MIRROR_FRAGMENT: &str = "fs_mirror";
 
+/// The skybox background shader (`skybox.wgsl`): cubemap / panoramic /
+/// procedural / gradient background, one fullscreen triangle. Only
+/// compiled with the `world` feature.
+#[cfg(feature = "world")]
+pub const SKYBOX: &str = include_str!("skybox.wgsl");
+
 /// The particle billboard/instanced-mesh shader (`particle.wgsl`):
 /// `ParticleSystem` particles simulated by `unity-scene`. Only compiled
 /// with the `world` feature.

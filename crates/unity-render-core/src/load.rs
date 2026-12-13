@@ -2826,13 +2826,81 @@ fn add_world(resolver: &Resolver<'_>, out: &mut RenderScene, cache: &mut LoadCac
         mode: crate::world::AmbientMode::from_unity(settings.ambient_mode),
     };
     if !settings.skybox_material.is_null() {
-        // The skybox is drawn with the same material path as every other surface; reuse the scene's
-        // cache so a skybox that also appears on a mesh shares one entry.
+        // The skybox material also joins the scene's material list (reuse
+        // the cache so a skybox that also appears on a mesh shares one
+        // entry), and is resolved into the background the renderer draws.
         match add_material(resolver, out, cache, &settings.skybox_material, from_file) {
             Ok(index) => out.world.skybox_material = Some(index),
             Err(e) => eprintln!("unity-render: skipping skybox material: {e:#}"),
         }
+        add_skybox(resolver, out, cache, &settings.skybox_material, from_file);
     }
+}
+
+/// Resolve the skybox material into [`crate::world::WorldLights::skybox`]:
+/// the asset layer interprets the property sheet
+/// (`Material::skybox`), this side decodes the textures it names. A
+/// texture that fails to decode downgrades the sky to the gradient form
+/// (the material's own colours) rather than dropping the background.
+#[cfg(feature = "world")]
+fn add_skybox(
+    resolver: &Resolver<'_>,
+    out: &mut RenderScene,
+    cache: &mut LoadCache,
+    ptr: &unity_asset_model::types::PPtr,
+    from_file: usize,
+) {
+    use unity_asset_model::classes::material::SkyboxKind as AssetKind;
+
+    let material = match resolver.typed::<Material>(from_file, *ptr) {
+        Ok(material) => material,
+        Err(e) => {
+            eprintln!("unity-render: skipping skybox: {e:#}");
+            return;
+        }
+    };
+    let interpreted = material.skybox();
+    // A 2D sky texture, decoded sRGB; `None` when absent/undecodable or
+    // this build has no texture decoders.
+    let mut texture = |ptr: &Option<unity_asset_model::types::PPtr>| -> Option<usize> {
+        let ptr = (*ptr)?;
+        match add_texture(resolver, out, cache, &ptr, from_file, true) {
+            Ok(index) if index < out.textures.len() => Some(index),
+            _ => None,
+        }
+    };
+    let kind = match interpreted.kind {
+        AssetKind::Cubemap => interpreted
+            .cubemap
+            .and_then(|ptr| add_cubemap(resolver, out, from_file, &ptr).ok())
+            .map(|cubemap| crate::world::SkyboxKind::Cubemap { cubemap })
+            .unwrap_or(crate::world::SkyboxKind::Gradient),
+        AssetKind::SixSided => {
+            let faces = interpreted.faces.map(|face| texture(&face));
+            if faces.iter().any(Option::is_some) {
+                crate::world::SkyboxKind::SixSided { faces }
+            } else {
+                crate::world::SkyboxKind::Gradient
+            }
+        }
+        AssetKind::Panoramic => texture(&interpreted.texture)
+            .map(|texture| crate::world::SkyboxKind::Panoramic { texture })
+            .unwrap_or(crate::world::SkyboxKind::Gradient),
+        AssetKind::Procedural => crate::world::SkyboxKind::Procedural,
+        AssetKind::Gradient => crate::world::SkyboxKind::Gradient,
+    };
+    out.world.skybox = Some(crate::world::Skybox {
+        kind,
+        tint: interpreted.tint,
+        exposure: interpreted.exposure,
+        rotation: interpreted.rotation_degrees.to_radians(),
+        sky_color: interpreted.sky_color,
+        horizon_color: interpreted.horizon_color,
+        ground_color: interpreted.ground_color,
+        atmosphere_thickness: interpreted.atmosphere_thickness,
+        sun_size: interpreted.sun_size,
+        sun_size_convergence: interpreted.sun_size_convergence,
+    });
 }
 
 /// Extract the baked lightmap pages from the bundle's `LightmapSettings` object.

@@ -45,6 +45,10 @@
 //!   [`QualityTier::Low`] (dark fallback surface); mirror-in-mirror recursion is one
 //!   level deep. Mirrors are supplied through the scene model or the runtime
 //!   [`GpuScene`] API, never guessed from component names.
+//! - **Skybox** (`world` feature): the `RenderSettings` skybox (cubemap,
+//!   six-sided, panoramic, procedural or gradient) draws as one fullscreen
+//!   triangle at far depth before the world geometry, in the main view and
+//!   in mirror reflections alike, at every quality tier.
 //! - **Frustum culling & distance LOD**: each static instance (and skinned mesh) is tested against
 //!   the view frustum every frame, and large static meshes automatically generate spatial-clustered
 //!   LOD1/LOD2 index ranges sharing the original vertex buffer.
@@ -247,6 +251,9 @@ pub struct FrameStats {
     /// programs); zero when the path is inactive or every material fell
     /// back to reproduction. Included in `draw_calls`.
     pub real_draw_calls: u32,
+    /// Skybox background draws this frame (one per world pass that cleared
+    /// with a skybox present, mirror reflections included).
+    pub skybox_draws: u32,
 }
 
 /// The per-frame constants: the view, the key light and its shadow cascades. The layout
@@ -607,6 +614,42 @@ struct MirrorFrame {
     reflections: u32,
     draw_calls: u32,
     triangles: u32,
+}
+
+/// Uniform parameters for the skybox background (`skybox.wgsl`),
+/// mirroring `SkyboxUniform` there field for field.
+#[cfg(feature = "world")]
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct SkyboxUniform {
+    inv_view_proj: [f32; 16],
+    /// `xyz` eye position, `w` mode (0 cubemap, 1 panoramic, 2 procedural,
+    /// 3 gradient).
+    eye_mode: [f32; 4],
+    tint: [f32; 4],
+    sky_color: [f32; 4],
+    horizon_color: [f32; 4],
+    ground_color: [f32; 4],
+    /// `x` exposure, `y` rotation radians, `z` atmosphere thickness,
+    /// `w` sun size.
+    params: [f32; 4],
+    /// `xyz` direction toward the sun, `w` sun convergence.
+    sun_dir: [f32; 4],
+    /// `rgb` sun colour, `w` fog horizon blend enabled.
+    sun_color: [f32; 4],
+    fog_color: [f32; 4],
+}
+
+/// One uploaded skybox: its bind group (the renderer's shared skybox
+/// uniform buffer plus the cube / 2D texture it samples, dummies for the
+/// slots its mode does not read) and the mode/parameters snapshot.
+#[cfg(feature = "world")]
+struct GpuSkybox {
+    group: wgpu::BindGroup,
+    /// The kept-alive cube view, when the sky samples one.
+    _cube_view: Option<wgpu::TextureView>,
+    mode: f32,
+    sky: unity_render_core::world::Skybox,
 }
 
 /// Uniform parameters for the foveated composite pass (`foveate_composite.wgsl`).
@@ -1011,6 +1054,18 @@ pub struct Renderer {
     mirror_dummy_group: wgpu::BindGroup,
     #[cfg(feature = "world")]
     _mirror_dummy_view: wgpu::TextureView,
+    // --- Skybox resources (`world` feature only) ---
+    #[cfg(feature = "world")]
+    skybox_module: wgpu::ShaderModule,
+    #[cfg(feature = "world")]
+    skybox_layout: wgpu::BindGroupLayout,
+    #[cfg(feature = "world")]
+    skybox_pipeline_layout: wgpu::PipelineLayout,
+    /// Skybox pipelines keyed by target format.
+    #[cfg(feature = "world")]
+    skybox_pipelines: RefCell<HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>>,
+    #[cfg(feature = "world")]
+    skybox_uniform_buffer: wgpu::Buffer,
 }
 
 impl Renderer {
@@ -1505,6 +1560,8 @@ impl Renderer {
         let post_module = compile_shader("post_process", shaders::POST_PROCESS)?;
         #[cfg(feature = "world")]
         let mirror_module = compile_shader("mirror", shaders::MIRROR)?;
+        #[cfg(feature = "world")]
+        let skybox_module = compile_shader("skybox", shaders::SKYBOX)?;
 
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("unity-render"),
@@ -2279,6 +2336,46 @@ impl Renderer {
             ],
         });
 
+        // --- Skybox resources (`world` feature only) ---
+        #[cfg(feature = "world")]
+        let skybox_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("skybox"),
+            entries: &[
+                uniform_entry(0, wgpu::ShaderStages::FRAGMENT),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::Cube,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                texture_entry(2),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        #[cfg(feature = "world")]
+        let skybox_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("skybox"),
+                bind_group_layouts: &[Some(&skybox_layout)],
+                immediate_size: 0,
+            });
+        #[cfg(feature = "world")]
+        let skybox_uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("skybox uniform"),
+            size: std::mem::size_of::<SkyboxUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
         Ok(Self {
             device,
             queue,
@@ -2436,6 +2533,16 @@ impl Renderer {
             mirror_dummy_group,
             #[cfg(feature = "world")]
             _mirror_dummy_view: mirror_dummy_view,
+            #[cfg(feature = "world")]
+            skybox_module,
+            #[cfg(feature = "world")]
+            skybox_layout,
+            #[cfg(feature = "world")]
+            skybox_pipeline_layout,
+            #[cfg(feature = "world")]
+            skybox_pipelines: RefCell::new(HashMap::new()),
+            #[cfg(feature = "world")]
+            skybox_uniform_buffer,
         })
     }
 
@@ -2454,7 +2561,8 @@ impl Renderer {
     pub fn upload(&self, scene: &RenderScene) -> Result<GpuScene> {
         let has_screen_ugui = scene.ugui.has_screen_space_canvases();
         #[cfg(feature = "world")]
-        let has_components = scene.world.has_components() || scene.world.has_mirrors();
+        let has_components =
+            scene.world.has_components() || scene.world.has_mirrors() || scene.world.has_skybox();
         #[cfg(not(feature = "world"))]
         let has_components = false;
         if scene.meshes.is_empty() && !has_screen_ugui && !has_components {
@@ -2844,7 +2952,7 @@ impl Renderer {
         #[cfg(feature = "world")]
         let (probe_groups, probe_cube_views): (
             Vec<wgpu::BindGroup>,
-            Vec<wgpu::TextureView>,
+            Vec<Option<wgpu::TextureView>>,
         ) = {
             let cube_views: Vec<Option<wgpu::TextureView>> = scene
                 .world
@@ -2906,13 +3014,70 @@ impl Renderer {
                     }
                 })
                 .collect();
-            (groups, cube_views.into_iter().flatten().collect())
+            (groups, cube_views)
         };
         #[cfg(not(feature = "world"))]
         let (probe_groups, probe_cube_views): (
             Vec<wgpu::BindGroup>,
-            Vec<wgpu::TextureView>,
+            Vec<Option<wgpu::TextureView>>,
         ) = (Vec::new(), Vec::new());
+
+        // The skybox background, when the scene carries one: its bind
+        // group over the shared uniform buffer and the texture its mode
+        // samples (the probe cubemap upload is reused for a cubemap sky;
+        // six faces assemble into a cube here, resampled to one size).
+        #[cfg(feature = "world")]
+        let skybox: Option<GpuSkybox> = scene.world.skybox.as_ref().and_then(|sky| {
+            use unity_render_core::world::SkyboxKind;
+            if !sky.is_usable(&scene.world.cubemaps) {
+                return None;
+            }
+            let (mode, cube_view, tex_view) = match &sky.kind {
+                SkyboxKind::Cubemap { cubemap } => {
+                    let view = probe_cube_views.get(*cubemap).cloned().flatten()?;
+                    (0.0, Some(view), None)
+                }
+                SkyboxKind::SixSided { faces } => {
+                    let cube = assemble_skybox_cube(scene, faces, sky.tint);
+                    (0.0, Some(self.upload_cube_texture(&cube)), None)
+                }
+                SkyboxKind::Panoramic { texture } => (1.0, None, textures.get(*texture).cloned()),
+                SkyboxKind::Procedural => (2.0, None, None),
+                SkyboxKind::Gradient => (3.0, None, None),
+            };
+            let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("skybox"),
+                layout: &self.skybox_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: self.skybox_uniform_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(
+                            cube_view.as_ref().unwrap_or(&self._dummy_probe_view),
+                        ),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(
+                            tex_view.as_ref().unwrap_or(&self._ui_white_view),
+                        ),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::Sampler(&self.sampler),
+                    },
+                ],
+            });
+            Some(GpuSkybox {
+                group,
+                _cube_view: cube_view,
+                mode,
+                sky: sky.clone(),
+            })
+        });
 
         // Scene lighting snapshot for the shader's extra-light loop and fog mix.
         #[cfg(feature = "world")]
@@ -3374,9 +3539,11 @@ impl Renderer {
             post_process: scene.world.post_process,
             #[cfg(feature = "world")]
             mirrors: RefCell::new(scene.world.mirrors.clone()),
+            #[cfg(feature = "world")]
+            skybox,
             lightmap_groups,
             probe_groups,
-            _probe_cube_views: probe_cube_views,
+            _probe_cube_views: probe_cube_views.into_iter().flatten().collect(),
             _shadow_texture: shadow_texture,
         })
     }
@@ -4481,15 +4648,79 @@ impl Renderer {
         let particle_instance_buf = self.particle_instance_buffer.borrow();
 
         let color_load = if clear {
-            wgpu::LoadOp::Clear(wgpu::Color {
+            // With fog on, geometry fades to the fog colour; clearing to
+            // it (instead of the viewer's dark) keeps the background
+            // continuous where no skybox covers it — mirror reflections
+            // included. A skybox pass below covers the clear entirely.
+            #[cfg(feature = "world")]
+            let fog = world_globals_for(scene, 1);
+            #[cfg(feature = "world")]
+            let clear_color = if !is_ui && fog.fog_color[3] > 0.5 {
+                wgpu::Color {
+                    r: fog.fog_color[0] as f64,
+                    g: fog.fog_color[1] as f64,
+                    b: fog.fog_color[2] as f64,
+                    a: 1.0,
+                }
+            } else {
+                wgpu::Color {
+                    r: 0.05,
+                    g: 0.05,
+                    b: 0.06,
+                    a: 1.0,
+                }
+            };
+            #[cfg(not(feature = "world"))]
+            let clear_color = wgpu::Color {
                 r: 0.05,
                 g: 0.05,
                 b: 0.06,
                 a: 1.0,
-            })
+            };
+            wgpu::LoadOp::Clear(clear_color)
         } else {
             wgpu::LoadOp::Load
         };
+
+        // The skybox background for this pass: written now, drawn first
+        // inside the pass. Only a clearing world pass draws it (the UI
+        // layer loads over the world; a mirror reflection clears, so the
+        // sky reflects too).
+        #[cfg(feature = "world")]
+        let draw_skybox = clear && !is_ui && scene.skybox.is_some();
+        #[cfg(feature = "world")]
+        if draw_skybox {
+            let gpu_sky = scene.skybox.as_ref().unwrap();
+            let sky = &gpu_sky.sky;
+            let fog = world_globals_for(scene, 1);
+            let sun_dir = math::normalize([-key.dir[0], -key.dir[1], -key.dir[2]]);
+            self.queue.write_buffer(
+                &self.skybox_uniform_buffer,
+                0,
+                bytemuck::bytes_of(&SkyboxUniform {
+                    inv_view_proj: Mat4(view.view_projection).inverse().0,
+                    eye_mode: [view.eye[0], view.eye[1], view.eye[2], gpu_sky.mode],
+                    tint: sky.tint,
+                    sky_color: sky.sky_color,
+                    horizon_color: sky.horizon_color,
+                    ground_color: sky.ground_color,
+                    params: [
+                        sky.exposure,
+                        sky.rotation,
+                        sky.atmosphere_thickness,
+                        sky.sun_size,
+                    ],
+                    sun_dir: [sun_dir[0], sun_dir[1], sun_dir[2], sky.sun_size_convergence],
+                    sun_color: [
+                        key.color[0],
+                        key.color[1],
+                        key.color[2],
+                        if fog.fog_color[3] > 0.5 { 1.0 } else { 0.0 },
+                    ],
+                    fog_color: fog.fog_color,
+                }),
+            );
+        }
         let depth_load = if clear {
             wgpu::LoadOp::Clear(1.0)
         } else {
@@ -4543,6 +4774,21 @@ impl Renderer {
             let particle_additive = self.particle_pipeline(format, 1);
             #[cfg(feature = "world")]
             let particle_opaque = self.particle_pipeline(format, 2);
+            // 0) The skybox background: far depth, no depth write, so
+            // every geometry draw below overwrites it and only the
+            // uncovered background remains.
+            #[cfg(feature = "world")]
+            if draw_skybox {
+                let pipeline = self.skybox_pipeline(format);
+                pass.set_pipeline(&pipeline);
+                pass.set_bind_group(0, &scene.skybox.as_ref().unwrap().group, &[]);
+                pass.draw(0..3, 0..1);
+                stats.skybox_draws += 1;
+                stats.draw_calls += 1;
+                stats.triangles += 1;
+                // Restore the mesh layout's globals group.
+                pass.set_bind_group(0, &self.globals_group, &[]);
+            }
             for blend in [false, true] {
                 // 1) Static instanced batches
                 let static_pipe = if blend {
@@ -6193,6 +6439,57 @@ impl Renderer {
             stats.draw_calls += 1;
             stats.triangles += 2;
         }
+    }
+
+    /// The skybox background pipeline for `format`, built on first use:
+    /// fullscreen triangle, far-depth LessEqual, no depth write, no
+    /// culling (the triangle's winding flips under a mirrored view).
+    #[cfg(feature = "world")]
+    fn skybox_pipeline(&self, format: wgpu::TextureFormat) -> wgpu::RenderPipeline {
+        if let Some(pipeline) = self.skybox_pipelines.borrow().get(&format) {
+            return pipeline.clone();
+        }
+        let pipeline = self
+            .device
+            .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("skybox"),
+                layout: Some(&self.skybox_pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &self.skybox_module,
+                    entry_point: Some("vs_skybox"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &self.skybox_module,
+                    entry_point: Some("fs_skybox"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend: Some(wgpu::BlendState::REPLACE),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    cull_mode: None,
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: Some(false),
+                    depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState::default(),
+                }),
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            });
+        self.skybox_pipelines
+            .borrow_mut()
+            .insert(format, pipeline.clone());
+        pipeline
     }
 
     /// The mirror surface pipeline for `format`, built on first use.
@@ -8120,6 +8417,64 @@ pub(crate) fn lightmap_sampling_enabled(is_ui: bool, tier: QualityTier) -> bool 
 }
 
 /// A 1x1 linear texture view of one colour, for fallback bind groups.
+/// Assemble a six-sided skybox's face textures into one cubemap: every
+/// face resampled (nearest) to the largest face size present, capped at
+/// 1024, a missing face filled with the tint. Rows keep the uploaded
+/// bottom-up orientation, matching the cubemap path.
+#[cfg(feature = "world")]
+fn assemble_skybox_cube(
+    scene: &RenderScene,
+    faces: &[Option<usize>; 6],
+    tint: [f32; 4],
+) -> unity_render_core::world::CubeTexture {
+    let size = faces
+        .iter()
+        .flatten()
+        .filter_map(|i| scene.textures.get(*i))
+        .map(|t| t.width.max(t.height))
+        .max()
+        .unwrap_or(1)
+        .clamp(1, 1024);
+    let fill = [
+        (tint[0].clamp(0.0, 1.0) * 255.0) as u8,
+        (tint[1].clamp(0.0, 1.0) * 255.0) as u8,
+        (tint[2].clamp(0.0, 1.0) * 255.0) as u8,
+        255,
+    ];
+    let mut data = Vec::with_capacity((size as usize) * (size as usize) * 4 * 6);
+    let mut srgb = true;
+    for face in faces {
+        let texture = face.and_then(|i| scene.textures.get(i));
+        match texture {
+            Some(texture) if texture.width > 0 && texture.height > 0 => {
+                srgb = texture.srgb;
+                for y in 0..size {
+                    let sy = (y * texture.height / size).min(texture.height - 1);
+                    for x in 0..size {
+                        let sx = (x * texture.width / size).min(texture.width - 1);
+                        let at = ((sy * texture.width + sx) * 4) as usize;
+                        match texture.data.get(at..at + 4) {
+                            Some(px) => data.extend_from_slice(px),
+                            None => data.extend_from_slice(&fill),
+                        }
+                    }
+                }
+            }
+            _ => {
+                for _ in 0..size * size {
+                    data.extend_from_slice(&fill);
+                }
+            }
+        }
+    }
+    unity_render_core::world::CubeTexture {
+        size,
+        data,
+        srgb,
+        name: "skybox".into(),
+    }
+}
+
 fn flat_view(device: &wgpu::Device, queue: &wgpu::Queue, rgba: [u8; 4]) -> wgpu::TextureView {
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("flat"),
@@ -8487,6 +8842,9 @@ pub struct GpuScene {
     /// add, move or toggle mirrors between frames.
     #[cfg(feature = "world")]
     mirrors: RefCell<Vec<unity_render_core::world::Mirror>>,
+    /// The uploaded skybox background, when the scene carried one.
+    #[cfg(feature = "world")]
+    skybox: Option<GpuSkybox>,
     /// One bind group per baked lightmap page, in page order; empty without the `world`
     /// feature or when the input carried no lightmaps.
     lightmap_groups: Vec<wgpu::BindGroup>,
@@ -8566,6 +8924,12 @@ impl GpuScene {
     #[cfg(feature = "world")]
     pub fn mirror_count(&self) -> usize {
         self.mirrors.borrow().len()
+    }
+
+    /// Whether this scene carries a skybox background that draws.
+    #[cfg(feature = "world")]
+    pub fn has_skybox(&self) -> bool {
+        self.skybox.is_some()
     }
 
     /// A snapshot of the scene's mirrors, in index order.
@@ -10612,6 +10976,165 @@ mod tests {
     /// additive) tints the left half red-dominant and the right half
     /// green-dominant, and tree instances draw through instancing. Runs at
     /// Low (lite) and High (PBR) so both terrain shaders cover pixels.
+    /// The skybox background draws at every tier (gradient, cubemap,
+    /// six-sided and panoramic forms), behind geometry, and counts in
+    /// the frame stats.
+    #[cfg(feature = "world")]
+    #[test]
+    fn skybox_background_draws_pixels_at_low_tier() {
+        use unity_render_core::model::Texture;
+        use unity_render_core::world::{CubeTexture, Skybox, SkyboxKind};
+        let Ok(renderer) = Renderer::new() else {
+            return; // skip if no GPU adapter on CI
+        };
+        renderer.set_quality(QualityTier::Low);
+        let camera = Camera {
+            target: [0.0; 3],
+            yaw: 0.0,
+            pitch: 0.0,
+            distance: 5.0,
+            fov: std::f32::consts::FRAC_PI_4,
+            near: 0.1,
+            far: 100.0,
+            ..Default::default()
+        };
+        let px = |pixels: &[u8], x: usize, y: usize| -> [u8; 3] {
+            let i = (y * 64 + x) * 4;
+            [pixels[i], pixels[i + 1], pixels[i + 2]]
+        };
+        // Gradient: blue zenith, red ground, no geometry at all.
+        let mut scene = RenderScene::default();
+        scene.world.skybox = Some(Skybox {
+            kind: SkyboxKind::Gradient,
+            sky_color: [0.0, 0.0, 1.0, 1.0],
+            horizon_color: [0.0, 1.0, 0.0, 1.0],
+            ground_color: [1.0, 0.0, 0.0, 1.0],
+            ..Default::default()
+        });
+        let gpu = renderer.upload(&scene).unwrap();
+        assert!(gpu.has_skybox());
+        let pixels = renderer.render(&gpu, &camera, 0.0, 64, 64).unwrap();
+        assert_eq!(renderer.last_stats().skybox_draws, 1);
+        let top = px(&pixels, 32, 2);
+        let bottom = px(&pixels, 32, 61);
+        assert!(top[2] > 120 && top[2] > top[0], "zenith blue, got {top:?}");
+        assert!(
+            bottom[0] > 120 && bottom[0] > bottom[2],
+            "ground red, got {bottom:?}"
+        );
+
+        // Cubemap: the camera looks along -Z, so the centre pixel is the
+        // -Z face (index 5); make every face a different solid colour.
+        let face_colors: [[u8; 4]; 6] = [
+            [255, 0, 0, 255],
+            [0, 255, 0, 255],
+            [0, 0, 255, 255],
+            [255, 255, 0, 255],
+            [255, 0, 255, 255],
+            [0, 255, 255, 255], // -Z: cyan
+        ];
+        let mut data = Vec::new();
+        for color in face_colors {
+            data.extend_from_slice(&color.repeat(16));
+        }
+        let mut scene = RenderScene::default();
+        scene.world.cubemaps.push(CubeTexture {
+            size: 4,
+            data,
+            srgb: true,
+            name: "sky".into(),
+        });
+        scene.world.skybox = Some(Skybox {
+            kind: SkyboxKind::Cubemap { cubemap: 0 },
+            ..Default::default()
+        });
+        let gpu = renderer.upload(&scene).unwrap();
+        let pixels = renderer.render(&gpu, &camera, 0.0, 64, 64).unwrap();
+        let centre = px(&pixels, 32, 32);
+        assert!(
+            centre[1] > 180 && centre[2] > 180 && centre[0] < 80,
+            "-Z face cyan, got {centre:?}"
+        );
+
+        // Six-sided: same centre expectation through the assembled cube
+        // (back face = -Z = index 5).
+        let solid = |rgba: [u8; 4]| Texture {
+            width: 4,
+            height: 4,
+            data: rgba.repeat(16),
+            name: String::new(),
+            srgb: true,
+        };
+        let mut scene = RenderScene {
+            textures: face_colors.iter().map(|c| solid(*c)).collect(),
+            ..Default::default()
+        };
+        scene.world.skybox = Some(Skybox {
+            kind: SkyboxKind::SixSided {
+                faces: [Some(0), Some(1), Some(2), Some(3), Some(4), Some(5)],
+            },
+            ..Default::default()
+        });
+        let gpu = renderer.upload(&scene).unwrap();
+        let pixels = renderer.render(&gpu, &camera, 0.0, 64, 64).unwrap();
+        let centre = px(&pixels, 32, 32);
+        assert!(
+            centre[1] > 180 && centre[2] > 180 && centre[0] < 80,
+            "six-sided back face cyan, got {centre:?}"
+        );
+
+        // Panoramic: top half blue, bottom half red in texture rows
+        // (bottom-up upload: the first rows are the nadir).
+        let mut pano = Vec::new();
+        for y in 0..8 {
+            for _x in 0..16 {
+                pano.extend_from_slice(if y < 4 {
+                    &[255, 0, 0, 255]
+                } else {
+                    &[0, 0, 255, 255]
+                });
+            }
+        }
+        let mut scene = RenderScene {
+            textures: vec![Texture {
+                width: 16,
+                height: 8,
+                data: pano,
+                name: String::new(),
+                srgb: true,
+            }],
+            ..Default::default()
+        };
+        scene.world.skybox = Some(Skybox {
+            kind: SkyboxKind::Panoramic { texture: 0 },
+            ..Default::default()
+        });
+        let gpu = renderer.upload(&scene).unwrap();
+        let pixels = renderer.render(&gpu, &camera, 0.0, 64, 64).unwrap();
+        let top = px(&pixels, 32, 2);
+        let bottom = px(&pixels, 32, 61);
+        assert!(top[2] > 120, "panoramic zenith blue, got {top:?}");
+        assert!(bottom[0] > 120, "panoramic nadir red, got {bottom:?}");
+
+        // Procedural: blue-grey zenith over a brown ground.
+        let mut scene = RenderScene::default();
+        scene.world.skybox = Some(Skybox {
+            kind: SkyboxKind::Procedural,
+            sky_color: [0.2, 0.4, 0.9, 1.0],
+            ground_color: [0.5, 0.3, 0.1, 1.0],
+            ..Default::default()
+        });
+        let gpu = renderer.upload(&scene).unwrap();
+        let pixels = renderer.render(&gpu, &camera, 0.0, 64, 64).unwrap();
+        let top = px(&pixels, 32, 2);
+        let bottom = px(&pixels, 32, 61);
+        assert!(top[2] > top[0], "procedural zenith blue, got {top:?}");
+        assert!(
+            bottom[0] > bottom[2],
+            "procedural ground brown, got {bottom:?}"
+        );
+    }
+
     #[cfg(feature = "world")]
     #[test]
     fn terrain_splat_passes_and_trees_draw_pixels() {
