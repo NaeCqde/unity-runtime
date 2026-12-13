@@ -14,6 +14,15 @@
 //!   the ambient term, in both shaders. The quality tier gates it like shadow sampling: off at
 //!   [`QualityTier::Low`], on at Medium and High; a mesh without UV2 always falls back to the
 //!   analytic ambient term.
+//! - **Cascaded directional shadows**: the scene's key directional light (or the viewer's
+//!   fallback key light for a scene with no lights) renders up to four shadow cascades —
+//!   view-frustum slices fitted with orthographic boxes — into a depth texture array, sampled
+//!   with PCF in both shaders (3x3 in PBR, 2x2 in lite, one tap for hard shadows). The tier
+//!   decides the cascade count and resolution ceiling and Low renders no shadow map at all;
+//!   the light's own shadow type, strength, bias, normal bias and resolution setting are
+//!   honoured under that ceiling. A fully baked directional contributes neither direct light
+//!   nor a shadow map (both are in the lightmaps), and a mixed directional's baked shadow
+//!   mask replaces the realtime cascade for lightmapped receivers.
 //! - **Frustum culling & distance LOD**: each static instance (and skinned mesh) is tested against
 //!   the view frustum every frame, and large static meshes automatically generate spatial-clustered
 //!   LOD1/LOD2 index ranges sharing the original vertex buffer.
@@ -45,7 +54,9 @@ use crate::shaders::{self, QualityTier, ShaderMode};
 pub const OFFSCREEN_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 /// The depth format.
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
-/// The shadow map's size.
+/// The most shadow cascades the shaders and the shadow texture array carry.
+pub const MAX_SHADOW_CASCADES: usize = 4;
+/// The Medium tier's per-cascade shadow resolution; kept as the named default size.
 pub const SHADOW_SIZE: u32 = 1024;
 /// The stride of the core's interleaved vertex stream: `position, normal, tangent, uv`.
 const VERTEX_STRIDE: u64 = 11 * 4;
@@ -190,20 +201,133 @@ pub struct FrameStats {
     pub ui_2d_draw_calls: u32,
 }
 
-/// The per-frame constants: the view, the light and the shadow map.
+/// The per-frame constants: the view, the key light and its shadow cascades. The layout
+/// mirrors `Globals` in both WGSL shaders field for field.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct Globals {
     view_proj: [f32; 16],
-    light_view: [f32; 16],
+    /// One light view-projection per shadow cascade; entries past the cascade count are unused.
+    cascade_view_proj: [[f32; 16]; MAX_SHADOW_CASCADES],
     cam_pos: [f32; 4],
+    /// `xyz` = direction the key light shines along, `w` unused.
     light_dir: [f32; 4],
     /// `x` = ambient, `y` = key, `z` = ground ambient, `w` = unused.
     params: [f32; 4],
-    /// `x` = shadow texel size, `y` = depth bias, `z` = shadows on, `w` = unused.
+    /// `x` = shadow texel size, `y` = depth bias, `z` = shadows on, `w` = shadow strength.
     shadow: [f32; 4],
+    /// `x` = cascade count, `y` = normal bias in texels, `z` = soft shadows, `w` unused.
+    shadow_params: [f32; 4],
+    /// `rgb` = key light colour times intensity, `w` unused.
+    key_color: [f32; 4],
+    /// View-distance upper bound of each cascade.
+    cascade_splits: [f32; 4],
+    /// World-space texel size of each cascade.
+    cascade_texel: [f32; 4],
     /// Scene lights and fog; zero when the input carried none.
     world: WorldGlobals,
+}
+
+/// The shadow settings of the key light, flattened out of the core model so the renderer
+/// needs no `world` feature to carry them.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ShadowSettings {
+    /// Whether the light renders a shadow map at all (type set, strength non-zero).
+    casts: bool,
+    /// PCF-filtered (soft) or single-tap (hard) comparison.
+    soft: bool,
+    /// Shadow darkness multiplier (Unity `m_Strength`).
+    strength: f32,
+    /// Depth bias (Unity `m_Bias`).
+    bias: f32,
+    /// Normal bias in shadow texels (Unity `m_NormalBias`).
+    normal_bias: f32,
+    /// Shadow camera near plane (Unity `m_NearPlane`).
+    near_plane: f32,
+    /// Texels the light asks for, before the quality tier's ceiling; `None` inherits.
+    requested_resolution: Option<u32>,
+    /// Mixed bake mode: lightmapped receivers read the baked shadow mask instead of the
+    /// realtime cascades.
+    mixed: bool,
+}
+
+/// The one directional light the frame shades and shadows with: the scene's key
+/// directional when it has one, the viewer's fallback key light for a lightless scene
+/// (an avatar), or nothing when the scene's sun is fully baked.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct KeyLight {
+    /// Direction the light shines along.
+    dir: [f32; 3],
+    /// Colour times intensity.
+    color: [f32; 3],
+    /// Whether the key light contributes direct light at all.
+    enabled: bool,
+    shadow: ShadowSettings,
+}
+
+impl KeyLight {
+    /// The viewer's own key light, for scenes that carry no directional light of their own.
+    fn fallback() -> KeyLight {
+        KeyLight {
+            dir: LIGHT_DIR,
+            color: [0.95, 0.95, 0.95],
+            enabled: true,
+            shadow: ShadowSettings {
+                casts: true,
+                soft: true,
+                strength: 1.0,
+                bias: 0.05,
+                normal_bias: 0.4,
+                near_plane: 0.2,
+                requested_resolution: None,
+                mixed: false,
+            },
+        }
+    }
+
+    /// No key light: the scene's directional light is fully baked, so its direct light is
+    /// already in the lightmaps and adding the fallback would double-light the scene.
+    /// Only reachable with the `world` feature (or in tests).
+    #[cfg(any(feature = "world", test))]
+    fn disabled() -> KeyLight {
+        KeyLight {
+            dir: LIGHT_DIR,
+            color: [0.0; 3],
+            enabled: false,
+            shadow: ShadowSettings {
+                casts: false,
+                soft: false,
+                strength: 0.0,
+                bias: 0.05,
+                normal_bias: 0.4,
+                near_plane: 0.2,
+                requested_resolution: None,
+                mixed: false,
+            },
+        }
+    }
+}
+
+/// One frame's shadow cascades: a light view-projection, view-distance split and texel
+/// world size per cascade. Pure data, computed from the view so the fitting math is
+/// testable without a GPU adapter.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct CascadeSet {
+    matrices: [[f32; 16]; MAX_SHADOW_CASCADES],
+    splits: [f32; 4],
+    texel_world: [f32; 4],
+    count: usize,
+}
+
+impl CascadeSet {
+    fn empty() -> CascadeSet {
+        CascadeSet {
+            matrices: [IDENTITY; MAX_SHADOW_CASCADES],
+            splits: [f32::MAX; 4],
+            texel_world: [0.0; 4],
+            count: 0,
+        }
+    }
 }
 
 /// Per-material uniform constants (shared across every instance that uses the material).
@@ -224,7 +348,7 @@ struct MaterialUniform {
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct LightmapUniform {
-    /// `x` = enabled, `y` = directional, `z` = intensity multiplier, `w` = unused.
+    /// `x` = enabled, `y` = directional, `z` = intensity multiplier, `w` = shadow mask on.
     params: [f32; 4],
 }
 
@@ -353,10 +477,10 @@ pub struct Renderer {
     _lightmap_layout: wgpu::BindGroupLayout,
     /// The disabled lightmap page, bound whenever a draw does not sample a baked page.
     dummy_lightmap: wgpu::BindGroup,
-    _dummy_lightmap_views: [wgpu::TextureView; 2],
-    /// A 1x1 depth texture bound as the shadow map during the shadow pass itself, whose
-    /// pipeline layout includes the shadow group (the real shadow map is the depth target
-    /// there and cannot also be sampled).
+    _dummy_lightmap_views: [wgpu::TextureView; 3],
+    /// A 1x1 depth texture array bound as the shadow map during the shadow pass itself,
+    /// whose pipeline layout includes the shadow group (the real shadow map is the depth
+    /// target there and cannot also be sampled).
     dummy_shadow: wgpu::BindGroup,
     _dummy_shadow_view: wgpu::TextureView,
     pipeline_layout: wgpu::PipelineLayout,
@@ -529,8 +653,11 @@ impl Renderer {
     }
 
     /// Set the reproduction-path quality tier at runtime. Lowering a tier caps the lights carried into
-    /// the shader block and stops shadow sampling; raising it to [`QualityTier::High`] additionally
-    /// allows PBR shading for PBR-capable surface shaders when no mode override is set.
+    /// the shader block and stops shadow rendering and sampling; raising it to
+    /// [`QualityTier::High`] additionally allows PBR shading for PBR-capable surface shaders when
+    /// no mode override is set. Shadow cascade textures are allocated at upload for the tier in
+    /// effect then, so set the tier before [`Renderer::upload`] to get its full cascade count and
+    /// resolution; raising it afterwards samples at most the allocated cascades.
     pub fn set_quality(&self, tier: QualityTier) {
         self.quality.set(tier);
         if self.shader_override.get().is_none() {
@@ -775,6 +902,7 @@ impl Renderer {
                 count: None,
             }],
         });
+        // One depth texture array, one layer per shadow cascade.
         let shadow_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("shadow"),
             entries: &[
@@ -783,7 +911,7 @@ impl Renderer {
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Texture {
                         sample_type: wgpu::TextureSampleType::Depth,
-                        view_dimension: wgpu::TextureViewDimension::D2,
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
                         multisampled: false,
                     },
                     count: None,
@@ -803,6 +931,8 @@ impl Renderer {
                 uniform_entry(0, wgpu::ShaderStages::FRAGMENT),
                 texture_entry(1),
                 texture_entry(2),
+                // Binding 4 is the baked shadow mask; binding 3 below is the shared sampler.
+                texture_entry(4),
                 wgpu::BindGroupLayoutEntry {
                     binding: 3,
                     visibility: wgpu::ShaderStages::FRAGMENT,
@@ -1048,12 +1178,8 @@ impl Renderer {
             label: Some("shadow globals"),
             contents: bytemuck::bytes_of(&Globals {
                 view_proj: IDENTITY,
-                light_view: IDENTITY,
-                cam_pos: [0.0; 4],
                 light_dir: [LIGHT_DIR[0], LIGHT_DIR[1], LIGHT_DIR[2], 0.0],
-                params: [0.0; 4],
-                shadow: [0.0; 4],
-                world: WorldGlobals::zeroed(),
+                ..bytemuck::Zeroable::zeroed()
             }),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
@@ -1085,11 +1211,13 @@ impl Renderer {
             mipmap_filter: wgpu::MipmapFilterMode::Linear,
             ..Default::default()
         });
-        // The disabled lightmap page every unlightmapped draw binds: 1x1 black colour and
-        // direction textures behind a uniform whose enabled flag is off.
+        // The disabled lightmap page every unlightmapped draw binds: 1x1 black colour,
+        // direction and (fully lit) shadow-mask textures behind a uniform whose enabled
+        // flags are off.
         let dummy_lightmap_views = [
             flat_view(&device, &queue, [0, 0, 0, 255]),
             flat_view(&device, &queue, [128, 128, 128, 255]),
+            flat_view(&device, &queue, [255, 255, 255, 255]),
         ];
         let dummy_lightmap = make_lightmap_group(
             &device,
@@ -1097,6 +1225,7 @@ impl Renderer {
             &clamp_sampler,
             &dummy_lightmap_views[0],
             &dummy_lightmap_views[1],
+            &dummy_lightmap_views[2],
             LightmapUniform::disabled(),
         );
 
@@ -1105,7 +1234,7 @@ impl Renderer {
             size: wgpu::Extent3d {
                 width: 1,
                 height: 1,
-                depth_or_array_layers: 1,
+                depth_or_array_layers: MAX_SHADOW_CASCADES as u32,
             },
             mip_level_count: 1,
             sample_count: 1,
@@ -1115,8 +1244,10 @@ impl Renderer {
             view_formats: &[],
             texture_binding_view_dimension: None,
         });
-        let dummy_shadow_view =
-            dummy_shadow_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let dummy_shadow_view = dummy_shadow_texture.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            ..Default::default()
+        });
         let dummy_shadow = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("shadow dummy"),
             layout: &shadow_layout,
@@ -1596,13 +1727,19 @@ impl Renderer {
             bail!("the scene has no drawable geometry");
         }
 
-        let light_view = light_view_projection(scene.bounds());
+        // The key directional light and its shadow cascades. The cascade textures are
+        // allocated for the quality tier in effect at upload (Low allocates a token layer
+        // and renders no shadow map); raising the tier afterwards samples at most the
+        // allocated cascades until the scene is re-uploaded.
+        let key_light = key_light_for(scene);
+        let (shadow_resolution, shadow_cascades) =
+            shadow_allocation(&key_light, self.quality.get());
         let shadow_texture = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("shadow"),
+            label: Some("shadow cascades"),
             size: wgpu::Extent3d {
-                width: SHADOW_SIZE,
-                height: SHADOW_SIZE,
-                depth_or_array_layers: 1,
+                width: shadow_resolution,
+                height: shadow_resolution,
+                depth_or_array_layers: shadow_cascades.max(1) as u32,
             },
             mip_level_count: 1,
             sample_count: 1,
@@ -1612,9 +1749,24 @@ impl Renderer {
             view_formats: &[],
             texture_binding_view_dimension: None,
         });
-        let shadow_view = shadow_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        // The sampling view sees every cascade layer; the shadow pass renders into one
+        // single-layer view per cascade.
+        let shadow_view = shadow_texture.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            ..Default::default()
+        });
+        let shadow_layer_views: Vec<wgpu::TextureView> = (0..shadow_cascades.max(1))
+            .map(|layer| {
+                shadow_texture.create_view(&wgpu::TextureViewDescriptor {
+                    dimension: Some(wgpu::TextureViewDimension::D2),
+                    base_array_layer: layer as u32,
+                    array_layer_count: Some(1),
+                    ..Default::default()
+                })
+            })
+            .collect();
         let shadow_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("shadow"),
+            label: Some("shadow cascades"),
             layout: &self.shadow_layout,
             entries: &[
                 wgpu::BindGroupEntry {
@@ -1627,19 +1779,6 @@ impl Renderer {
                 },
             ],
         });
-        self.queue.write_buffer(
-            &self.shadow_globals_buffer,
-            0,
-            bytemuck::bytes_of(&Globals {
-                view_proj: light_view,
-                light_view,
-                cam_pos: [0.0; 4],
-                light_dir: [LIGHT_DIR[0], LIGHT_DIR[1], LIGHT_DIR[2], 0.0],
-                params: [0.0; 4],
-                shadow: [0.0; 4],
-                world: WorldGlobals::zeroed(),
-            }),
-        );
 
         let ui_scene_groups = textures
             .iter()
@@ -1662,16 +1801,26 @@ impl Renderer {
                         &self.clamp_sampler,
                         &white_linear,
                         &white_linear,
+                        &white_linear,
                         LightmapUniform::disabled(),
                     );
                 };
                 let direction = page.direction_texture.and_then(|i| textures.get(i));
+                // The baked shadow mask only means something for a mixed key light: its
+                // occlusion replaces the realtime cascade for lightmapped receivers. A
+                // mask left by some other (baked or non-key) light is not sampled.
+                let shadow_mask = if key_light.shadow.mixed {
+                    page.shadow_mask_texture.and_then(|i| textures.get(i))
+                } else {
+                    None
+                };
                 make_lightmap_group(
                     &self.device,
                     &self._lightmap_layout,
                     &self.clamp_sampler,
                     color,
                     direction.unwrap_or(&white_linear),
+                    shadow_mask.unwrap_or(&white_linear),
                     LightmapUniform {
                         params: [
                             1.0,
@@ -1681,7 +1830,7 @@ impl Renderer {
                                 0.0
                             },
                             1.0,
-                            0.0,
+                            if shadow_mask.is_some() { 1.0 } else { 0.0 },
                         ],
                     },
                 )
@@ -1712,9 +1861,13 @@ impl Renderer {
             ugui_canvas_count: scene.ugui.canvases.len(),
             _textures: textures,
             _fallbacks: [white_srgb, white_linear, flat_normal],
-            shadow_view,
+            _shadow_view: shadow_view,
+            shadow_layer_views,
             shadow_group,
-            light_view,
+            shadow_resolution,
+            shadow_cascades,
+            key_light,
+            bounds: scene.bounds(),
             #[cfg(feature = "world")]
             world_lights_pos,
             #[cfg(feature = "world")]
@@ -1873,10 +2026,11 @@ impl Renderer {
         &self.dummy_lightmap
     }
 
-    /// Recompute the bone palettes and draw the shadow map: the once-per-frame half of a frame.
+    /// Recompute the bone palettes for `time`: the once-per-frame half of a frame. The
+    /// shadow cascades are fitted to each view's frustum, so they are rendered inside the
+    /// world draw pass that knows the view, not here.
     pub fn prepare(&self, scene: &GpuScene, time: f32) {
         self.update_bones(scene, time);
-        self.draw_shadows(scene);
     }
 
     /// Draw one view of [`RenderLayer::World`] into `color` and `depth` (clearing both).
@@ -2429,21 +2583,51 @@ impl Renderer {
     ) -> FrameStats {
         let is_ui = layer == RenderLayer::Ui;
         let tier = self.quality.get();
+        // Fit the key light's shadow cascades to this view and render them before the
+        // colour pass samples them. At Low (or with a key light that casts nothing) no
+        // shadow pass runs at all; a mixed key light still enables the shader branch so
+        // lightmapped receivers can read the baked shadow mask.
+        let cascades = if is_ui {
+            CascadeSet::empty()
+        } else {
+            cascade_set(
+                view,
+                &scene.key_light,
+                scene.bounds,
+                scene.shadow_cascades,
+                scene.shadow_resolution,
+                tier,
+            )
+        };
+        if cascades.count > 0 {
+            self.draw_shadows(scene, &cascades);
+        }
+        let key = scene.key_light;
         self.queue.write_buffer(
             &self.globals_buffer,
             0,
             bytemuck::bytes_of(&Globals {
                 view_proj: view.view_projection,
-                light_view: scene.light_view,
+                cascade_view_proj: cascades.matrices,
                 cam_pos: [view.eye[0], view.eye[1], view.eye[2], 1.0],
-                light_dir: [LIGHT_DIR[0], LIGHT_DIR[1], LIGHT_DIR[2], 0.0],
-                params: [0.32, 0.95, 0.12, 0.0],
+                light_dir: [key.dir[0], key.dir[1], key.dir[2], 0.0],
+                params: [0.32, if key.enabled { 1.0 } else { 0.0 }, 0.12, 0.0],
                 shadow: [
-                    1.0 / SHADOW_SIZE as f32,
-                    0.0012,
-                    shadow_enabled_flag(is_ui, tier),
+                    1.0 / scene.shadow_resolution.max(1) as f32,
+                    // Unity's bias (default 0.05) scaled into depth-buffer units.
+                    (key.shadow.bias * 0.024).clamp(0.0, 0.01),
+                    shadow_enabled_flag(is_ui, tier, &key),
+                    key.shadow.strength.clamp(0.0, 1.0),
+                ],
+                shadow_params: [
+                    cascades.count as f32,
+                    key.shadow.normal_bias.max(0.0),
+                    if key.shadow.soft { 1.0 } else { 0.0 },
                     0.0,
                 ],
+                key_color: [key.color[0], key.color[1], key.color[2], 0.0],
+                cascade_splits: cascades.splits,
+                cascade_texel: cascades.texel_world,
                 world: world_globals_for(scene, tier.max_lights()),
             }),
         );
@@ -3601,8 +3785,10 @@ impl Renderer {
         self.skinning_applied.set(Some(mode));
     }
 
-    /// Draw the shadow map using GPU instancing for static batches.
-    fn draw_shadows(&self, scene: &GpuScene) {
+    /// Draw every shadow cascade of the key directional light, one depth pass per cascade
+    /// layer, using GPU instancing for static batches. The instance records are uploaded
+    /// once and shared by all cascades; only the light view-projection changes per pass.
+    fn draw_shadows(&self, scene: &GpuScene, cascades: &CascadeSet) {
         let mut batch_ranges: Vec<(u32, u32)> = Vec::with_capacity(scene.static_batches.len());
         let mut skinned_starts: Vec<u32> = Vec::with_capacity(scene.skinned_meshes.len());
         {
@@ -3635,92 +3821,111 @@ impl Renderer {
         }
 
         let instance_buf = self.instance_buffer.borrow();
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("shadow"),
-            });
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("shadow"),
-                color_attachments: &[],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &scene.shadow_view,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(1.0),
-                        store: wgpu::StoreOp::Store,
-                    }),
-                    stencil_ops: None,
+        for cascade in 0..cascades.count.min(scene.shadow_layer_views.len()) {
+            // Queue order matters: this write lands before the submit below it, and the
+            // next cascade's write after that submit, so each pass sees its own matrix.
+            self.queue.write_buffer(
+                &self.shadow_globals_buffer,
+                0,
+                bytemuck::bytes_of(&Globals {
+                    view_proj: cascades.matrices[cascade],
+                    cascade_view_proj: cascades.matrices,
+                    light_dir: [
+                        scene.key_light.dir[0],
+                        scene.key_light.dir[1],
+                        scene.key_light.dir[2],
+                        0.0,
+                    ],
+                    ..bytemuck::Zeroable::zeroed()
                 }),
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            pass.set_bind_group(0, &self.shadow_globals_group, &[]);
-            // The shadow pass runs the colour vertex shaders, whose layout includes the
-            // lightmap group; it binds the disabled dummy and never samples it.
-            pass.set_bind_group(3, &self.dummy_shadow, &[]);
-            pass.set_bind_group(4, &self.dummy_lightmap, &[]);
+            );
+            let mut encoder = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("shadow cascade"),
+                });
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("shadow cascade"),
+                    color_attachments: &[],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &scene.shadow_layer_views[cascade],
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(1.0),
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_bind_group(0, &self.shadow_globals_group, &[]);
+                // The shadow pass runs the colour vertex shaders, whose layout includes the
+                // lightmap group; it binds the disabled dummy and never samples it.
+                pass.set_bind_group(3, &self.dummy_shadow, &[]);
+                pass.set_bind_group(4, &self.dummy_lightmap, &[]);
 
-            let mut static_bound = false;
-            for (batch_idx, batch) in scene.static_batches.iter().enumerate() {
-                let (first, count) = batch_ranges[batch_idx];
-                if count == 0 {
-                    continue;
-                }
-                if !static_bound {
-                    pass.set_pipeline(&self.shadow_static);
-                    pass.set_vertex_buffer(2, instance_buf.slice(..));
-                    pass.set_bind_group(2, &self.dummy_bones, &[]);
-                    static_bound = true;
-                }
-                let geo = &scene.geometries[batch.geo_idx];
-                pass.set_vertex_buffer(0, geo.vertex.slice(..));
-                pass.set_vertex_buffer(1, geo.uv2.slice(..));
-                pass.set_index_buffer(geo.index.slice(..), wgpu::IndexFormat::Uint32);
-                for sub in &batch.submeshes {
-                    if sub.transparent {
+                let mut static_bound = false;
+                for (batch_idx, batch) in scene.static_batches.iter().enumerate() {
+                    let (first, count) = batch_ranges[batch_idx];
+                    if count == 0 {
                         continue;
                     }
-                    pass.set_bind_group(1, &scene.materials[sub.material].group, &[]);
-                    let lod0 = &geo.submesh_lods[sub.submesh_index][0];
-                    pass.draw_indexed(lod0.clone(), 0, first..first + count);
+                    if !static_bound {
+                        pass.set_pipeline(&self.shadow_static);
+                        pass.set_vertex_buffer(2, instance_buf.slice(..));
+                        pass.set_bind_group(2, &self.dummy_bones, &[]);
+                        static_bound = true;
+                    }
+                    let geo = &scene.geometries[batch.geo_idx];
+                    pass.set_vertex_buffer(0, geo.vertex.slice(..));
+                    pass.set_vertex_buffer(1, geo.uv2.slice(..));
+                    pass.set_index_buffer(geo.index.slice(..), wgpu::IndexFormat::Uint32);
+                    for sub in &batch.submeshes {
+                        if sub.transparent {
+                            continue;
+                        }
+                        pass.set_bind_group(1, &scene.materials[sub.material].group, &[]);
+                        let lod0 = &geo.submesh_lods[sub.submesh_index][0];
+                        pass.draw_indexed(lod0.clone(), 0, first..first + count);
+                    }
                 }
-            }
 
-            let mut skinned_bound = false;
-            for (mesh_idx, mesh) in scene.skinned_meshes.iter().enumerate() {
-                if mesh.layer != RenderLayer::World
-                    || !mesh.submeshes.iter().any(|s| !s.transparent)
-                {
-                    continue;
-                }
-                if !skinned_bound {
-                    pass.set_pipeline(&self.shadow_skinned);
-                    pass.set_vertex_buffer(4, instance_buf.slice(..));
-                    skinned_bound = true;
-                }
-                let first = skinned_starts[mesh_idx];
-                pass.set_vertex_buffer(0, mesh.vertex.slice(..));
-                pass.set_vertex_buffer(1, mesh.bone_attrs.0.slice(..));
-                pass.set_vertex_buffer(2, mesh.bone_attrs.1.slice(..));
-                pass.set_vertex_buffer(3, mesh.uv2.slice(..));
-                pass.set_index_buffer(mesh.index.slice(..), wgpu::IndexFormat::Uint32);
-                pass.set_bind_group(2, &mesh.bones.group, &[]);
-                for sub in &mesh.submeshes {
-                    if sub.transparent {
+                let mut skinned_bound = false;
+                for (mesh_idx, mesh) in scene.skinned_meshes.iter().enumerate() {
+                    if mesh.layer != RenderLayer::World
+                        || !mesh.submeshes.iter().any(|s| !s.transparent)
+                    {
                         continue;
                     }
-                    pass.set_bind_group(1, &scene.materials[sub.material].group, &[]);
-                    pass.draw_indexed(
-                        sub.index_start..sub.index_start + sub.index_count,
-                        0,
-                        first..first + 1,
-                    );
+                    if !skinned_bound {
+                        pass.set_pipeline(&self.shadow_skinned);
+                        pass.set_vertex_buffer(4, instance_buf.slice(..));
+                        skinned_bound = true;
+                    }
+                    let first = skinned_starts[mesh_idx];
+                    pass.set_vertex_buffer(0, mesh.vertex.slice(..));
+                    pass.set_vertex_buffer(1, mesh.bone_attrs.0.slice(..));
+                    pass.set_vertex_buffer(2, mesh.bone_attrs.1.slice(..));
+                    pass.set_vertex_buffer(3, mesh.uv2.slice(..));
+                    pass.set_index_buffer(mesh.index.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.set_bind_group(2, &mesh.bones.group, &[]);
+                    for sub in &mesh.submeshes {
+                        if sub.transparent {
+                            continue;
+                        }
+                        pass.set_bind_group(1, &scene.materials[sub.material].group, &[]);
+                        pass.draw_indexed(
+                            sub.index_start..sub.index_start + sub.index_count,
+                            0,
+                            first..first + 1,
+                        );
+                    }
                 }
             }
+            self.queue.submit(Some(encoder.finish()));
         }
-        self.queue.submit(Some(encoder.finish()));
     }
 
     fn upload_texture(&self, texture: &unity_render_core::Texture) -> wgpu::TextureView {
@@ -3964,22 +4169,6 @@ impl Default for GpuUguiRuntime {
     }
 }
 
-/// The GPU copy of a scene: shared static geometries, instanced batches, skinned meshes,
-/// deduplicated materials and shadow map.
-/// Rotate `v` by the quaternion `q` (w-last order), used to turn a light's rotation into its forward axis.
-#[cfg(feature = "world")]
-fn quat_rotate(q: [f32; 4], v: [f32; 3]) -> [f32; 3] {
-    let (x, y, z, w) = (q[0], q[1], q[2], q[3]);
-    let tx = 2.0 * (y * v[2] - z * v[1]);
-    let ty = 2.0 * (z * v[0] - x * v[2]);
-    let tz = 2.0 * (x * v[1] - y * v[0]);
-    [
-        v[0] + w * tx + y * tz - z * ty,
-        v[1] + w * ty + z * tx - x * tz,
-        v[2] + w * tz + x * ty - y * tx,
-    ]
-}
-
 /// The four per-light arrays plus the fog record the shader block carries out of one scene.
 #[cfg(feature = "world")]
 type WorldSnapshot = (
@@ -3999,7 +4188,14 @@ fn pack_world_snapshot(scene: &unity_render_core::model::RenderScene) -> WorldSn
     let mut color = Vec::new();
     let mut cone = Vec::new();
     let mut forward = Vec::new();
+    // The key directional is shaded (and shadowed) through the key-light path, and a
+    // fully baked light's direct contribution is already in the lightmaps; neither may
+    // enter the extra-light loop or the scene would be lit twice.
+    let key = scene.world.key_directional();
     for light in &scene.world.lights {
+        if !light.contributes_direct() || key.is_some_and(|k| std::ptr::eq(k, light)) {
+            continue;
+        }
         if pos.len() >= MAX_LIGHTS {
             eprintln!("unity-render-gpu: dropping lights beyond {MAX_LIGHTS}");
             break;
@@ -4028,7 +4224,7 @@ fn pack_world_snapshot(scene: &unity_render_core::model::RenderScene) -> WorldSn
             0.0,
             0.0,
         ]);
-        let f = quat_rotate(light.rotation, [0.0, 0.0, 1.0]);
+        let f = light.forward();
         forward.push([f[0], f[1], f[2], 0.0]);
     }
     let fog = &scene.world.fog;
@@ -4080,12 +4276,239 @@ fn world_block_from_packed(
 /// Both reproduction shaders early-out on this component (`sample.wgsl` and `sample_lite.wgsl`
 /// return an unshadowed factor when it is below 0.5), so a tier without shadows costs nothing beyond
 /// one float and needs no shader recompile. The UI layer never samples the shadow map at all.
-pub(crate) fn shadow_enabled_flag(is_ui: bool, tier: QualityTier) -> f32 {
-    if is_ui || !tier.shadows() {
+fn shadow_enabled_flag(is_ui: bool, tier: QualityTier, key: &KeyLight) -> f32 {
+    // A mixed key light enables the branch even when it casts no realtime shadow, so
+    // lightmapped receivers can still read the baked shadow mask.
+    if is_ui || !tier.shadows() || !key.enabled || !(key.shadow.casts || key.shadow.mixed) {
         0.0
     } else {
         1.0
     }
+}
+
+/// The key directional light for one scene. Pure, so the selection rules are testable
+/// without a GPU adapter.
+///
+/// - A scene with a contributing directional light uses it (preferring a shadow caster),
+///   with its colour, intensity and shadow settings.
+/// - A scene whose lights are all baked (or which has lightmaps but no contributing
+///   directional) gets no key light: the baked light is already in the lightmaps and the
+///   viewer's fallback would double-light it.
+/// - A scene with no lights at all (an avatar) gets the viewer's fallback key light.
+fn key_light_for(scene: &RenderScene) -> KeyLight {
+    #[cfg(feature = "world")]
+    {
+        if let Some(light) = scene.world.key_directional() {
+            return KeyLight {
+                dir: light.forward(),
+                color: [
+                    light.color[0] * light.intensity,
+                    light.color[1] * light.intensity,
+                    light.color[2] * light.intensity,
+                ],
+                enabled: true,
+                shadow: ShadowSettings {
+                    casts: light.casts_shadows(),
+                    soft: light.shadow.shadow_type.is_soft(),
+                    strength: light.shadow.strength,
+                    bias: light.shadow.bias,
+                    normal_bias: light.shadow.normal_bias,
+                    near_plane: light.shadow.near_plane,
+                    requested_resolution: light.shadow.requested_resolution(),
+                    mixed: light.bake_mode.is_mixed(),
+                },
+            };
+        }
+        if scene.world.has_directional()
+            || !scene.world.lights.is_empty()
+            || scene.world.has_lightmaps()
+        {
+            return KeyLight::disabled();
+        }
+    }
+    #[cfg(not(feature = "world"))]
+    let _ = scene;
+    KeyLight::fallback()
+}
+
+/// The shadow texture allocation for one scene at upload: per-cascade resolution and
+/// cascade count. The light's requested resolution is honoured under the tier's ceiling;
+/// a tier without shadows (or a key light that casts nothing) allocates a token layer and
+/// renders no shadow map.
+fn shadow_allocation(key: &KeyLight, tier: QualityTier) -> (u32, usize) {
+    let cascades = tier.shadow_cascades();
+    if !key.shadow.casts || cascades == 0 {
+        return (256, 0);
+    }
+    let ceiling = tier.shadow_resolution();
+    let resolution = key
+        .shadow
+        .requested_resolution
+        .unwrap_or(ceiling)
+        .min(ceiling)
+        .max(64);
+    (resolution, cascades.min(MAX_SHADOW_CASCADES))
+}
+
+/// Unproject one NDC point through the inverse view-projection, dividing by w.
+fn unproject(inv_vp: &Mat4, ndc: [f32; 3]) -> [f32; 3] {
+    let m = &inv_vp.0;
+    let x = m[0] * ndc[0] + m[4] * ndc[1] + m[8] * ndc[2] + m[12];
+    let y = m[1] * ndc[0] + m[5] * ndc[1] + m[9] * ndc[2] + m[13];
+    let z = m[2] * ndc[0] + m[6] * ndc[1] + m[10] * ndc[2] + m[14];
+    let w = m[3] * ndc[0] + m[7] * ndc[1] + m[11] * ndc[2] + m[15];
+    let inv_w = if w.abs() > 1e-12 { 1.0 / w } else { 0.0 };
+    [x * inv_w, y * inv_w, z * inv_w]
+}
+
+/// Fit the key light's shadow cascades to one view: practical-split (half uniform, half
+/// logarithmic) slices of the view frustum between the scene's near and far extents, each
+/// fitted with a texel-snapped orthographic box around the slice's bounding sphere. The
+/// ortho depth range reaches a scene radius toward the light so casters outside the
+/// frustum slice still shadow into it. Pure, so the fitting is testable without a GPU.
+fn cascade_set(
+    view: &View,
+    key: &KeyLight,
+    bounds: ([f32; 3], [f32; 3]),
+    allocated_cascades: usize,
+    resolution: u32,
+    tier: QualityTier,
+) -> CascadeSet {
+    let key = *key;
+    let count = tier
+        .shadow_cascades()
+        .min(allocated_cascades)
+        .min(MAX_SHADOW_CASCADES);
+    if !key.shadow.casts || count == 0 {
+        return CascadeSet::empty();
+    }
+    let (min, max) = bounds;
+    let center = [
+        (min[0] + max[0]) * 0.5,
+        (min[1] + max[1]) * 0.5,
+        (min[2] + max[2]) * 0.5,
+    ];
+    let scene_radius = (math::length(math::sub(max, min)) * 0.5).max(0.05);
+    let dir = math::normalize(key.dir);
+    let dir = if math::length(dir) < 0.5 {
+        math::normalize(LIGHT_DIR)
+    } else {
+        dir
+    };
+
+    // View frustum corners from the inverse view-projection (NDC z is 0..1 here).
+    let inv_vp = Mat4(view.view_projection).inverse();
+    let mut near_corners = [[0.0; 3]; 4];
+    let mut far_corners = [[0.0; 3]; 4];
+    for (i, (x, y)) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)]
+        .into_iter()
+        .enumerate()
+    {
+        near_corners[i] = unproject(&inv_vp, [x, y, 0.0]);
+        far_corners[i] = unproject(&inv_vp, [x, y, 1.0]);
+    }
+    let average = |corners: &[[f32; 3]; 4]| {
+        let mut sum = [0.0; 3];
+        for c in corners {
+            sum = math::add(sum, *c);
+        }
+        [sum[0] * 0.25, sum[1] * 0.25, sum[2] * 0.25]
+    };
+    let near_center = average(&near_corners);
+    let far_center = average(&far_corners);
+    let forward = math::normalize(math::sub(far_center, near_center));
+    let depth_of = |p: [f32; 3]| math::dot(math::sub(p, view.eye), forward);
+    let near_depth = depth_of(near_center).max(0.01);
+    let far_depth = depth_of(far_center).max(near_depth + 0.01);
+
+    // Only the depth range the scene actually occupies needs cascades; a camera far plane
+    // far past the world must not stretch the splits.
+    let eye_to_center = depth_of(center);
+    let mut shadow_near = near_depth.max(eye_to_center - scene_radius);
+    let mut shadow_far = far_depth.min(eye_to_center + scene_radius);
+    if shadow_far <= shadow_near + 0.01 {
+        shadow_near = near_depth;
+        shadow_far = far_depth.min(near_depth + scene_radius * 2.0);
+    }
+
+    // Practical split scheme: half uniform, half logarithmic between near and far.
+    let mut split_depths = [shadow_far; MAX_SHADOW_CASCADES];
+    for i in 1..count {
+        let t = i as f32 / count as f32;
+        let uniform = shadow_near + (shadow_far - shadow_near) * t;
+        let logarithmic = shadow_near * (shadow_far / shadow_near).powf(t);
+        split_depths[i - 1] = (uniform + logarithmic) * 0.5;
+    }
+    split_depths[count - 1] = shadow_far;
+
+    // Light basis, matching Mat4::look_at's axes for an eye looking along `dir`.
+    let up_hint = if dir[1].abs() > 0.9 {
+        [0.0, 0.0, 1.0]
+    } else {
+        [0.0, 1.0, 0.0]
+    };
+    let right = math::normalize(math::cross(up_hint, math::sub([0.0; 3], dir)));
+    let up = math::cross(math::sub([0.0; 3], dir), right);
+
+    let resolution = resolution.max(1) as f32;
+    let mut set = CascadeSet::empty();
+    set.count = count;
+    let mut prev_depth = shadow_near;
+    for cascade in 0..count {
+        let depth = split_depths[cascade];
+        let t0 = ((prev_depth - near_depth) / (far_depth - near_depth)).clamp(0.0, 1.0);
+        let t1 = ((depth - near_depth) / (far_depth - near_depth)).clamp(0.0, 1.0);
+        let mut corners = [[0.0; 3]; 8];
+        for i in 0..4 {
+            corners[i] = math::lerp3(near_corners[i], far_corners[i], t0);
+            corners[i + 4] = math::lerp3(near_corners[i], far_corners[i], t1);
+        }
+        let mut slice_center = [0.0; 3];
+        for c in &corners {
+            slice_center = math::add(slice_center, *c);
+        }
+        slice_center = [
+            slice_center[0] / 8.0,
+            slice_center[1] / 8.0,
+            slice_center[2] / 8.0,
+        ];
+        let mut radius = 0.05f32;
+        for c in &corners {
+            radius = radius.max(math::length(math::sub(*c, slice_center)));
+        }
+        // Snap the box centre to whole shadow texels in light space so the map does not
+        // swim as the camera moves, then pad by one texel for the snap shift.
+        let texel_world = 2.0 * radius / resolution;
+        for axis in [right, up] {
+            let along = math::dot(slice_center, axis);
+            let snapped = (along / texel_world).round() * texel_world;
+            slice_center = math::add(
+                slice_center,
+                [
+                    axis[0] * (snapped - along),
+                    axis[1] * (snapped - along),
+                    axis[2] * (snapped - along),
+                ],
+            );
+        }
+        radius += texel_world;
+        let back = radius + scene_radius + key.shadow.near_plane.max(0.0);
+        let eye = math::sub(slice_center, [dir[0] * back, dir[1] * back, dir[2] * back]);
+        let view_m = Mat4::look_at(eye, slice_center, up_hint);
+        let proj = Mat4::orthographic(
+            -radius,
+            radius,
+            -radius,
+            radius,
+            0.01,
+            back + radius + scene_radius,
+        );
+        set.matrices[cascade] = proj.mul(&view_m).0;
+        set.splits[cascade] = depth;
+        set.texel_world[cascade] = 2.0 * radius / resolution;
+        prev_depth = depth;
+    }
+    set
 }
 
 /// Whether one draw pass samples baked lightmaps at all.
@@ -4137,14 +4560,16 @@ fn flat_view(device: &wgpu::Device, queue: &wgpu::Queue, rgba: [u8; 4]) -> wgpu:
     texture.create_view(&wgpu::TextureViewDescriptor::default())
 }
 
-/// One lightmap-page bind group: the uniform, the colour page, the direction page and the
-/// clamp sampler (atlas pages must not wrap into a neighbouring chart).
+/// One lightmap-page bind group: the uniform, the colour page, the direction page, the
+/// shadow-mask page and the clamp sampler (atlas pages must not wrap into a neighbouring
+/// chart).
 fn make_lightmap_group(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
     sampler: &wgpu::Sampler,
     color: &wgpu::TextureView,
     direction: &wgpu::TextureView,
+    shadow_mask: &wgpu::TextureView,
     uniform: LightmapUniform,
 ) -> wgpu::BindGroup {
     let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -4171,6 +4596,10 @@ fn make_lightmap_group(
             wgpu::BindGroupEntry {
                 binding: 3,
                 resource: wgpu::BindingResource::Sampler(sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: wgpu::BindingResource::TextureView(shadow_mask),
             },
         ],
     })
@@ -4246,9 +4675,19 @@ pub struct GpuScene {
     ugui_canvas_count: usize,
     _textures: Vec<wgpu::TextureView>,
     _fallbacks: [wgpu::TextureView; 3],
-    shadow_view: wgpu::TextureView,
+    /// Sampling view over every shadow cascade layer, kept alive for the bind group.
+    _shadow_view: wgpu::TextureView,
+    /// One single-layer view per allocated cascade, for the shadow passes.
+    shadow_layer_views: Vec<wgpu::TextureView>,
     shadow_group: wgpu::BindGroup,
-    light_view: [f32; 16],
+    /// Per-cascade shadow resolution in texels, allocated at upload.
+    shadow_resolution: u32,
+    /// Allocated shadow cascades (0 when the upload tier had no shadows).
+    shadow_cascades: usize,
+    /// The key directional light captured at upload.
+    key_light: KeyLight,
+    /// Scene bounds captured at upload, for fitting the shadow cascades.
+    bounds: ([f32; 3], [f32; 3]),
     /// The scene lights and fog captured at upload time; empty when the `world` feature is off or the
     /// input carried none.
     #[cfg(feature = "world")]
@@ -4335,9 +4774,24 @@ impl GpuScene {
         state.pointer_up(ugui, &rt.last_layout, x, y)
     }
 
-    /// The bytes the shadow map costs.
+    /// The bytes the shadow cascades cost: resolution squared per cascade, four bytes a
+    /// depth texel.
     pub fn shadow_bytes(&self) -> u64 {
-        (SHADOW_SIZE as u64) * (SHADOW_SIZE as u64) * 4
+        (self.shadow_resolution as u64)
+            * (self.shadow_resolution as u64)
+            * (self.shadow_cascades.max(1) as u64)
+            * 4
+    }
+
+    /// Allocated shadow cascades for this scene (0 when uploaded at a tier without
+    /// shadows or with a key light that casts nothing).
+    pub fn shadow_cascade_count(&self) -> usize {
+        self.shadow_cascades
+    }
+
+    /// Per-cascade shadow resolution in texels allocated for this scene.
+    pub fn shadow_resolution(&self) -> u32 {
+        self.shadow_resolution
     }
 
     /// Number of unique instanced static batches in this GPU scene.
@@ -4515,25 +4969,6 @@ fn crop_view_for_uv_rect(view: &View, u0: f32, v0: f32, u1: f32, v1: f32) -> Vie
     }
 }
 
-fn light_view_projection(bounds: ([f32; 3], [f32; 3])) -> [f32; 16] {
-    let (min, max) = bounds;
-    let center = [
-        (min[0] + max[0]) * 0.5,
-        (min[1] + max[1]) * 0.5,
-        (min[2] + max[2]) * 0.5,
-    ];
-    let radius = (math::length(math::sub(max, min)) * 0.5).max(0.05) * 1.05;
-    let dir = math::normalize(LIGHT_DIR);
-    let eye = [
-        center[0] - dir[0] * radius * 2.0,
-        center[1] - dir[1] * radius * 2.0,
-        center[2] - dir[2] * radius * 2.0,
-    ];
-    let view = Mat4::look_at(eye, center, [0.0, 1.0, 0.0]);
-    let proj = Mat4::orthographic(-radius, radius, -radius, radius, 0.01, radius * 4.5);
-    proj.mul(&view).0
-}
-
 fn mip_count(width: u32, height: u32) -> u32 {
     let mut n = 1;
     let mut size = width.max(height);
@@ -4606,7 +5041,8 @@ mod tests {
             inner_spot_angle_deg: 0.0,
             position: [1.0, 2.0, 3.0],
             rotation: [0.0, 0.0, 0.0, 1.0],
-            casts_shadows: false,
+            shadow: Default::default(),
+            bake_mode: Default::default(),
         });
         scene.world.fog.enabled = true;
         scene.world.fog.mode = unity_render_core::world::FogMode::Linear;
@@ -4662,7 +5098,8 @@ mod tests {
                 inner_spot_angle_deg: 20.0,
                 position: [i as f32, 1.0, 0.0],
                 rotation: [0.0, 0.0, 0.0, 1.0],
-                casts_shadows: false,
+                shadow: Default::default(),
+                bake_mode: Default::default(),
             });
         }
         scene.world.fog.mode = FogMode::Linear;
@@ -4702,12 +5139,31 @@ mod tests {
 
     #[test]
     fn shadow_sampling_follows_the_tier_and_never_runs_for_ui() {
-        // Low writes the existing "shadows off" flag instead of recompiling anything.
-        assert_eq!(shadow_enabled_flag(false, QualityTier::Low), 0.0);
-        assert_eq!(shadow_enabled_flag(false, QualityTier::Medium), 1.0);
-        assert_eq!(shadow_enabled_flag(false, QualityTier::High), 1.0);
+        let key = KeyLight::fallback();
+        // Low writes the "shadows off" flag instead of recompiling anything.
+        assert_eq!(shadow_enabled_flag(false, QualityTier::Low, &key), 0.0);
+        assert_eq!(shadow_enabled_flag(false, QualityTier::Medium, &key), 1.0);
+        assert_eq!(shadow_enabled_flag(false, QualityTier::High, &key), 1.0);
         // The UI layer is drawn without a shadow map at every tier.
-        assert_eq!(shadow_enabled_flag(true, QualityTier::High), 0.0);
+        assert_eq!(shadow_enabled_flag(true, QualityTier::High, &key), 0.0);
+        // A key light that casts nothing and is not mixed never enables the branch, and
+        // neither does a disabled (fully baked) key light.
+        let mut no_shadow = KeyLight::fallback();
+        no_shadow.shadow.casts = false;
+        assert_eq!(
+            shadow_enabled_flag(false, QualityTier::High, &no_shadow),
+            0.0
+        );
+        // A mixed key light enables it for the baked shadow mask alone.
+        no_shadow.shadow.mixed = true;
+        assert_eq!(
+            shadow_enabled_flag(false, QualityTier::High, &no_shadow),
+            1.0
+        );
+        assert_eq!(
+            shadow_enabled_flag(false, QualityTier::High, &KeyLight::disabled()),
+            0.0
+        );
     }
 
     #[test]
@@ -4717,6 +5173,164 @@ mod tests {
         assert!(lightmap_sampling_enabled(false, QualityTier::Medium));
         assert!(lightmap_sampling_enabled(false, QualityTier::High));
         assert!(!lightmap_sampling_enabled(true, QualityTier::High));
+    }
+
+    /// A directional light shining down and toward +X, with soft shadows at a capped
+    /// resolution so GPU tests stay cheap.
+    #[cfg(feature = "world")]
+    fn directional_light(
+        bake_mode: unity_render_core::world::LightBakeMode,
+        shadow_type: unity_render_core::world::ShadowType,
+    ) -> unity_render_core::world::Light {
+        use unity_render_core::world::{Light, LightKind, LightShadowSettings};
+        Light {
+            kind: LightKind::Directional,
+            color: [1.0, 1.0, 1.0, 1.0],
+            intensity: 1.0,
+            range: 0.0,
+            spot_angle_deg: 0.0,
+            inner_spot_angle_deg: 0.0,
+            position: [0.0; 3],
+            // Rotates Unity forward (+Z) onto normalize([0.5, -1, 0]).
+            rotation: [0.6324555, 0.3162278, 0.0, std::f32::consts::FRAC_1_SQRT_2],
+            shadow: LightShadowSettings {
+                shadow_type,
+                custom_resolution: 512,
+                ..Default::default()
+            },
+            bake_mode,
+        }
+    }
+
+    #[cfg(feature = "world")]
+    #[test]
+    fn the_key_light_comes_from_the_scene_and_baked_lights_never_double_light() {
+        use unity_render_core::world::{LightBakeMode, LightKind, ShadowType};
+
+        // No lights at all (an avatar): the viewer's fallback key light, casting shadows.
+        let bare = primitive_grid_scene(1, Primitive::Cube);
+        let key = key_light_for(&bare);
+        assert!(key.enabled && key.shadow.casts && !key.shadow.mixed);
+
+        // A fully baked sun: no key light and nothing in the extra-light loop, because
+        // its direct light is already in the lightmaps.
+        let mut scene = primitive_grid_scene(1, Primitive::Cube);
+        scene
+            .world
+            .lights
+            .push(directional_light(LightBakeMode::Baked, ShadowType::Soft));
+        let key = key_light_for(&scene);
+        assert!(!key.enabled && !key.shadow.casts, "baked sun: {key:?}");
+        let (pos, ..) = pack_world_snapshot(&scene);
+        assert!(pos.is_empty(), "baked light must not re-enter the loop");
+
+        // A realtime shadow-casting sun becomes the key light with its own direction and
+        // settings, and leaves the extra-light loop; a point light stays in the loop.
+        let mut sun = directional_light(LightBakeMode::Mixed, ShadowType::Soft);
+        sun.intensity = 2.0;
+        scene.world.lights.push(sun);
+        let key = key_light_for(&scene);
+        assert!(key.enabled && key.shadow.casts && key.shadow.soft && key.shadow.mixed);
+        assert_eq!(key.color, [2.0, 2.0, 2.0]);
+        assert!(
+            key.dir[0] > 0.4 && key.dir[1] < -0.85,
+            "key direction follows the light rotation: {:?}",
+            key.dir
+        );
+        assert_eq!(key.shadow.requested_resolution, Some(512));
+        let mut point = directional_light(LightBakeMode::Realtime, ShadowType::None);
+        point.kind = LightKind::Point;
+        scene.world.lights.push(point);
+        let (pos, ..) = pack_world_snapshot(&scene);
+        assert_eq!(pos.len(), 1, "only the point light is an extra light");
+        assert_eq!(pos[0][3], 2.0);
+
+        // Only point lights: no key light, so no fallback sun is invented for a world.
+        let mut scene = primitive_grid_scene(1, Primitive::Cube);
+        let mut point = directional_light(LightBakeMode::Realtime, ShadowType::None);
+        point.kind = LightKind::Point;
+        scene.world.lights.push(point);
+        assert!(!key_light_for(&scene).enabled);
+    }
+
+    #[test]
+    fn shadow_allocation_follows_the_tier_and_the_light_under_its_ceiling() {
+        let key = KeyLight::fallback();
+        assert_eq!(shadow_allocation(&key, QualityTier::Low), (256, 0));
+        assert_eq!(shadow_allocation(&key, QualityTier::Medium), (1024, 2));
+        assert_eq!(shadow_allocation(&key, QualityTier::High), (2048, 4));
+
+        // The light may ask for less than the ceiling, never more.
+        let mut small = KeyLight::fallback();
+        small.shadow.requested_resolution = Some(512);
+        assert_eq!(shadow_allocation(&small, QualityTier::High), (512, 4));
+        let mut huge = KeyLight::fallback();
+        huge.shadow.requested_resolution = Some(4096);
+        assert_eq!(shadow_allocation(&huge, QualityTier::Medium), (1024, 2));
+
+        // A key light that casts nothing allocates no cascades at any tier.
+        let mut none = KeyLight::fallback();
+        none.shadow.casts = false;
+        assert_eq!(shadow_allocation(&none, QualityTier::High), (256, 0));
+    }
+
+    #[test]
+    fn cascades_split_the_view_range_and_grow_coarser_with_distance() {
+        let cam = Camera {
+            target: [0.0, 0.0, 0.0],
+            yaw: 0.0,
+            pitch: 0.5,
+            distance: 10.0,
+            fov: std::f32::consts::FRAC_PI_4,
+            near: 0.1,
+            far: 100.0,
+            move_speed: 1.0,
+        };
+        let view = View::mono(&cam, 1.0);
+        let bounds = ([-5.0, -1.0, -5.0], [5.0, 3.0, 5.0]);
+        let key = KeyLight::fallback();
+
+        // Low renders no cascades; Medium two, High four (when allocated).
+        assert_eq!(
+            cascade_set(&view, &key, bounds, 4, 1024, QualityTier::Low).count,
+            0
+        );
+        let medium = cascade_set(&view, &key, bounds, 2, 1024, QualityTier::Medium);
+        assert_eq!(medium.count, 2);
+        let high = cascade_set(&view, &key, bounds, 4, 2048, QualityTier::High);
+        assert_eq!(high.count, 4);
+        // Raising the tier past the allocation samples only what was allocated.
+        assert_eq!(
+            cascade_set(&view, &key, bounds, 2, 1024, QualityTier::High).count,
+            2
+        );
+
+        for set in [medium, high] {
+            for i in 1..set.count {
+                assert!(
+                    set.splits[i] > set.splits[i - 1],
+                    "splits increase: {:?}",
+                    set.splits
+                );
+                assert!(
+                    set.texel_world[i] > set.texel_world[i - 1],
+                    "far cascades are coarser: {:?}",
+                    set.texel_world
+                );
+            }
+            // The last split covers the scene but not the camera's whole far plane.
+            assert!(set.splits[set.count - 1] < 30.0, "{:?}", set.splits);
+            for matrix in &set.matrices[..set.count] {
+                assert!(matrix.iter().all(|v| v.is_finite()));
+            }
+            // The scene centre lands inside the last cascade's clip box.
+            let m = Mat4(set.matrices[set.count - 1]);
+            let clip = m.transform_point([0.0, 1.0, 0.0]);
+            assert!(
+                clip[0].abs() <= 1.0 && clip[1].abs() <= 1.0 && (0.0..=1.0).contains(&clip[2]),
+                "centre clip {clip:?}"
+            );
+        }
     }
 
     #[test]
@@ -4889,6 +5503,212 @@ mod tests {
         assert!(
             fallback_c[1] >= medium_c[1],
             "without UV2 there is no baked red cast: fallback {fallback_c:?} medium {medium_c:?}"
+        );
+    }
+
+    /// Mean luminance of a frame, for comparing shadowed and unshadowed renders of the
+    /// same scene without depending on exact pixel positions.
+    #[cfg(feature = "world")]
+    fn mean_luminance(pixels: &[u8]) -> f32 {
+        let n = (pixels.len() / 4).max(1) as f32;
+        pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|px| (px[0] as f32 + px[1] as f32 + px[2] as f32) / 3.0)
+            .sum::<f32>()
+            / n
+    }
+
+    /// A white ground plane with a cube standing on it, lit by one directional light
+    /// shining down and toward +X so the cube throws a shadow across the plane.
+    #[cfg(feature = "world")]
+    fn shadow_scene(
+        bake_mode: unity_render_core::world::LightBakeMode,
+        shadow_type: unity_render_core::world::ShadowType,
+    ) -> RenderScene {
+        let mut scene = RenderScene {
+            name: "shadow".into(),
+            materials: vec![Material {
+                color: [1.0, 1.0, 1.0, 1.0],
+                smoothness: 0.5,
+                cutoff: 0.5,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        scene.meshes.push(primitives::make_mesh(
+            Primitive::Plane,
+            0,
+            Mat4::from_trs([0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0], [0.4, 1.0, 0.4]),
+        ));
+        scene.meshes.push(primitives::make_mesh(
+            Primitive::Cube,
+            0,
+            Mat4::from_trs([0.0, 0.8, 0.0], [0.0, 0.0, 0.0, 1.0], [1.6, 1.6, 1.6]),
+        ));
+        // Dim enough that lit ground does not saturate to white, which would hide the
+        // shadow's darkening in the frame mean.
+        let mut sun = directional_light(bake_mode, shadow_type);
+        sun.intensity = 0.6;
+        scene.world.lights.push(sun);
+        scene
+    }
+
+    #[cfg(feature = "world")]
+    fn shadow_camera() -> Camera {
+        Camera {
+            target: [0.3, 0.0, 0.0],
+            yaw: 0.0,
+            pitch: 1.0,
+            distance: 7.0,
+            fov: std::f32::consts::FRAC_PI_4,
+            near: 0.1,
+            far: 50.0,
+            move_speed: 1.0,
+        }
+    }
+
+    /// The cascaded shadow map darkens the ground in both shaders, Low renders without
+    /// it, and a fully baked sun adds no analytic direct light on top of the lightmaps.
+    #[cfg(feature = "world")]
+    #[test]
+    fn directional_shadow_darkens_the_ground_in_both_shaders() {
+        use unity_render_core::world::{LightBakeMode, ShadowType};
+        let Ok(renderer) = Renderer::new() else {
+            return; // skip if no GPU adapter on CI
+        };
+        let cam = shadow_camera();
+
+        // Medium + lite: two cascades at the light's capped 512-texel resolution.
+        renderer.set_quality(QualityTier::Medium);
+        renderer.clear_shader_override();
+        let shadowed = renderer
+            .upload(&shadow_scene(LightBakeMode::Realtime, ShadowType::Soft))
+            .unwrap();
+        assert_eq!(shadowed.shadow_cascade_count(), 2);
+        assert_eq!(shadowed.shadow_resolution(), 512);
+        let medium = mean_luminance(&renderer.render(&shadowed, &cam, 0.0, 128, 128).unwrap());
+
+        let unshadowed = renderer
+            .upload(&shadow_scene(LightBakeMode::Realtime, ShadowType::None))
+            .unwrap();
+        assert_eq!(unshadowed.shadow_cascade_count(), 0);
+        let no_shadow = mean_luminance(&renderer.render(&unshadowed, &cam, 0.0, 128, 128).unwrap());
+        assert!(
+            medium < no_shadow - 2.0,
+            "lite shadow should darken the frame: shadowed {medium} unshadowed {no_shadow}"
+        );
+
+        // Low: no shadow sampling, so the same upload renders unshadowed.
+        renderer.set_quality(QualityTier::Low);
+        let low = mean_luminance(&renderer.render(&shadowed, &cam, 0.0, 128, 128).unwrap());
+        assert!(
+            low > medium + 2.0,
+            "low tier should not sample the shadow map: low {low} medium {medium}"
+        );
+
+        // High + PBR: four cascades, same darkening through the PBR shader.
+        renderer.set_quality(QualityTier::High);
+        renderer.set_shader_mode(ShaderMode::Pbr);
+        let shadowed = renderer
+            .upload(&shadow_scene(LightBakeMode::Realtime, ShadowType::Soft))
+            .unwrap();
+        assert_eq!(shadowed.shadow_cascade_count(), 4);
+        let pbr_shadow = mean_luminance(&renderer.render(&shadowed, &cam, 0.0, 128, 128).unwrap());
+        let unshadowed = renderer
+            .upload(&shadow_scene(LightBakeMode::Realtime, ShadowType::None))
+            .unwrap();
+        let pbr_no_shadow =
+            mean_luminance(&renderer.render(&unshadowed, &cam, 0.0, 128, 128).unwrap());
+        // The PBR direct diffuse term is divided by pi, so the same shadow darkens the
+        // frame mean by less than in the lite shader; half a level is still a clear,
+        // deterministic difference on a real adapter.
+        assert!(
+            pbr_shadow < pbr_no_shadow - 0.5,
+            "pbr shadow should darken the frame: shadowed {pbr_shadow} unshadowed {pbr_no_shadow}"
+        );
+
+        // A fully baked sun contributes no analytic direct light: only the ambient term
+        // remains, far darker than the realtime sun's unshadowed render.
+        renderer.set_quality(QualityTier::Medium);
+        renderer.clear_shader_override();
+        let baked = renderer
+            .upload(&shadow_scene(LightBakeMode::Baked, ShadowType::Soft))
+            .unwrap();
+        assert_eq!(baked.shadow_cascade_count(), 0);
+        let baked_mean = mean_luminance(&renderer.render(&baked, &cam, 0.0, 128, 128).unwrap());
+        assert!(
+            baked_mean < no_shadow - 10.0,
+            "baked sun must not double-light: baked {baked_mean} realtime {no_shadow}"
+        );
+    }
+
+    /// Mixed lighting: a lightmapped receiver reads the baked shadow mask instead of the
+    /// realtime cascade, so a black mask kills the key light's direct term.
+    #[cfg(feature = "world")]
+    #[test]
+    fn shadow_mask_occludes_the_mixed_key_light() {
+        use unity_render_core::world::{LightBakeMode, Lightmap, ShadowType};
+        let Ok(renderer) = Renderer::new() else {
+            return; // skip if no GPU adapter on CI
+        };
+        let scene_with_mask = |mask: u8| {
+            let mut scene = RenderScene {
+                name: "shadow-mask".into(),
+                materials: vec![Material {
+                    color: [1.0, 1.0, 1.0, 1.0],
+                    smoothness: 0.5,
+                    cutoff: 0.5,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            scene.textures.push(unity_render_core::Texture {
+                width: 1,
+                height: 1,
+                // A dim baked page: with a white page the indirect term alone saturates
+                // the plane and the mask's occlusion would be invisible.
+                data: vec![32, 32, 32, 255],
+                name: "lightmap".into(),
+                srgb: false,
+            });
+            scene.textures.push(unity_render_core::Texture {
+                width: 1,
+                height: 1,
+                data: vec![mask, mask, mask, 255],
+                name: "shadow-mask".into(),
+                srgb: false,
+            });
+            scene.world.lightmaps.push(Lightmap {
+                color_texture: Some(0),
+                direction_texture: None,
+                shadow_mask_texture: Some(1),
+            });
+            let mut plane = primitives::make_mesh(
+                Primitive::Plane,
+                0,
+                Mat4::from_trs([0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0], [0.5, 1.0, 0.5]),
+            );
+            plane.uv2 = vec![[0.5, 0.5]; plane.vertex_count as usize];
+            plane.lightmap = Some(unity_render_core::LightmapAssignment::identity(0));
+            scene.meshes.push(plane);
+            let mut sun = directional_light(LightBakeMode::Mixed, ShadowType::Soft);
+            sun.intensity = 0.6;
+            scene.world.lights.push(sun);
+            scene
+        };
+        renderer.set_quality(QualityTier::Medium);
+        renderer.clear_shader_override();
+        let cam = shadow_camera();
+        let lit = renderer.upload(&scene_with_mask(255)).unwrap();
+        let lit_mean = mean_luminance(&renderer.render(&lit, &cam, 0.0, 128, 128).unwrap());
+        let occluded = renderer.upload(&scene_with_mask(0)).unwrap();
+        let occluded_mean =
+            mean_luminance(&renderer.render(&occluded, &cam, 0.0, 128, 128).unwrap());
+        assert!(
+            occluded_mean < lit_mean - 5.0,
+            "black shadow mask should occlude the key light: occluded {occluded_mean} lit {lit_mean}"
         );
     }
 

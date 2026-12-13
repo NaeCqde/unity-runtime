@@ -69,9 +69,10 @@ struct Cli {
     shader: Option<String>,
 
     /// Reproduction-path quality tier: `low`, `medium` or `high`. The reproduction path is the one
-    /// meant for low-spec machines, so it defaults to `low`: two extra lights, no shadow sampling,
-    /// no post-process and lite shading for every material family. `medium` adds shadow sampling and
-    /// four lights; `high` carries all eight lights and lets PBR-capable surface shaders use the
+    /// meant for low-spec machines, so it defaults to `low`: two extra lights, no shadow map,
+    /// no post-process and lite shading for every material family. `medium` adds two shadow
+    /// cascades, lightmaps and four lights; `high` carries all eight lights, four shadow
+    /// cascades and lets PBR-capable surface shaders use the
     /// heavy metallic-roughness path. Post-process stays off at every tier until bloom and tone
     /// mapping land.
     #[arg(long, default_value = "low")]

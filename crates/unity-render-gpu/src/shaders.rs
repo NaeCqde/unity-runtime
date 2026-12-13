@@ -105,14 +105,15 @@ pub const UI_2D_FRAGMENT: &str = "fs_ui";
 /// see the module docs of this file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum QualityTier {
-    /// Two extra lights, no shadow map sampling, no lightmap sampling, no post-process, lite shading
+    /// Two extra lights, no shadow map at all, no lightmap sampling, no post-process, lite shading
     /// for every family.
     #[default]
     Low,
-    /// Four extra lights, shadow map and lightmap sampling on, still lite shading unless a mode is
-    /// forced.
+    /// Four extra lights, two 1024-texel shadow cascades and lightmap sampling on, still lite
+    /// shading unless a mode is forced.
     Medium,
-    /// All eight extra lights, shadows on, and PBR shading allowed for PBR-capable surface shaders.
+    /// All eight extra lights, four shadow cascades up to 2048 texels, and PBR shading allowed for
+    /// PBR-capable surface shaders.
     High,
 }
 
@@ -142,6 +143,30 @@ impl QualityTier {
         match self {
             QualityTier::Low => false,
             QualityTier::Medium | QualityTier::High => true,
+        }
+    }
+
+    /// How many directional shadow cascades one frame renders and samples. Low renders
+    /// none at all (the shadow pass is skipped, not just unsampled), Medium two and High
+    /// four. The cascade textures are allocated at upload for the tier in effect then;
+    /// raising the tier afterwards samples at most the allocated cascades until re-upload.
+    pub fn shadow_cascades(self) -> usize {
+        match self {
+            QualityTier::Low => 0,
+            QualityTier::Medium => 2,
+            QualityTier::High => 4,
+        }
+    }
+
+    /// The shadow-map resolution ceiling in texels per cascade. A light's own resolution
+    /// setting (`m_Resolution` / `m_CustomResolution`) may ask for less, never for more
+    /// than the tier allows, so a world authored for a desktop cannot force a low-spec
+    /// machine into a 4096-texel cascade. Zero at Low, where no shadow map is rendered.
+    pub fn shadow_resolution(self) -> u32 {
+        match self {
+            QualityTier::Low => 0,
+            QualityTier::Medium => 1024,
+            QualityTier::High => 2048,
         }
     }
 
@@ -195,6 +220,12 @@ mod quality_tier_tests {
         assert!(!QualityTier::Low.shadows());
         assert!(QualityTier::Medium.shadows());
         assert!(QualityTier::High.shadows());
+        assert_eq!(QualityTier::Low.shadow_cascades(), 0);
+        assert_eq!(QualityTier::Medium.shadow_cascades(), 2);
+        assert_eq!(QualityTier::High.shadow_cascades(), 4);
+        assert_eq!(QualityTier::Low.shadow_resolution(), 0);
+        assert_eq!(QualityTier::Medium.shadow_resolution(), 1024);
+        assert_eq!(QualityTier::High.shadow_resolution(), 2048);
         assert!(!QualityTier::Low.lightmaps());
         assert!(QualityTier::Medium.lightmaps());
         assert!(QualityTier::High.lightmaps());

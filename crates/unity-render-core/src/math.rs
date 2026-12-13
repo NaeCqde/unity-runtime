@@ -381,3 +381,34 @@ fn quat_from_matrix(r: [[f32; 3]; 3]) -> [f32; 4] {
         ]
     }
 }
+
+/// Rotate `v` by the quaternion `q` (`x, y, z, w` order), e.g. a light's rotation applied
+/// to Unity's +Z forward axis to get the direction it shines along.
+pub fn quat_rotate(q: [f32; 4], v: [f32; 3]) -> [f32; 3] {
+    let (x, y, z, w) = (q[0], q[1], q[2], q[3]);
+    let tx = 2.0 * (y * v[2] - z * v[1]);
+    let ty = 2.0 * (z * v[0] - x * v[2]);
+    let tz = 2.0 * (x * v[1] - y * v[0]);
+    [
+        v[0] + w * tx + y * tz - z * ty,
+        v[1] + w * ty + z * tx - x * tz,
+        v[2] + w * tz + x * ty - y * tx,
+    ]
+}
+
+#[cfg(test)]
+mod quat_tests {
+    use super::quat_rotate;
+
+    #[test]
+    fn identity_keeps_the_vector_and_a_quarter_turn_about_x_points_down() {
+        assert_eq!(
+            quat_rotate([0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 1.0]),
+            [0.0, 0.0, 1.0]
+        );
+        // +90 degrees about X maps Unity forward (+Z) to straight down (-Y): a sun at noon.
+        let s = std::f32::consts::FRAC_1_SQRT_2;
+        let down = quat_rotate([s, 0.0, 0.0, s], [0.0, 0.0, 1.0]);
+        assert!(down[0].abs() < 1e-6 && (down[1] + 1.0).abs() < 1e-6 && down[2].abs() < 1e-6);
+    }
+}

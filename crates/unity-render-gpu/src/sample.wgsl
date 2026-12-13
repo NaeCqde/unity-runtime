@@ -1,5 +1,5 @@
 // Physically based material shader (metallic-roughness GGX, normal map, mask map, HDR emission,
-// 3x3 PCF shadow map) with GPU instancing for static meshes and GPU skinning for skeletal meshes.
+// cascaded directional shadow map with 3x3 PCF for soft shadows) with GPU instancing for static meshes and GPU skinning for skeletal meshes.
 //
 // The same vertex entry points also drive the depth-only shadow pass.
 
@@ -24,13 +24,26 @@ struct WorldGlobals {
 
 struct Globals {
     view_proj: mat4x4<f32>,
-    light_view: mat4x4<f32>,
+    // One light view-projection per shadow cascade (array layer of the shadow map);
+    // entries past shadow_params.x are unused.
+    cascade_view_proj: array<mat4x4<f32>, 4>,
     cam_pos: vec4<f32>,
+    // xyz = direction the key light shines along, w unused.
     light_dir: vec4<f32>,
     // x = ambient strength, y = key strength, z = ground ambient, w = unused.
     params: vec4<f32>,
-    // x = shadow texel size, y = depth bias, z = shadows enabled, w = unused.
+    // x = shadow texel size (1/resolution), y = depth bias, z = shadows enabled,
+    // w = shadow strength (Unity m_Strength).
     shadow: vec4<f32>,
+    // x = cascade count, y = normal bias in shadow texels, z = soft (PCF) shadows, w unused.
+    shadow_params: vec4<f32>,
+    // rgb = key light colour times intensity, w unused.
+    key_color: vec4<f32>,
+    // View-distance upper bound of each cascade; a fragment picks the first cascade whose
+    // bound covers its distance from the camera.
+    cascade_splits: vec4<f32>,
+    // World-space texel size of each cascade, for the normal-bias offset.
+    cascade_texel: vec4<f32>,
     // Scene lights and fog; zero when the input carried none.
     world: WorldGlobals,
 };
@@ -54,20 +67,32 @@ struct MaterialUniform {
 @group(1) @binding(4) var mask_tex: texture_2d<f32>;
 @group(1) @binding(5) var emission_tex: texture_2d<f32>;
 @group(2) @binding(0) var<storage, read> bones: array<mat4x4<f32>>;
-@group(3) @binding(0) var shadow_map: texture_depth_2d;
+@group(3) @binding(0) var shadow_map: texture_depth_2d_array;
 @group(3) @binding(1) var shadow_sampler: sampler_comparison;
 
 // The baked-lightmap page this draw samples. One bind group per atlas page; the disabled group
 // (params.x = 0) is bound for unlightmapped meshes, the UI layer and quality tiers without
 // lightmaps, so the branch below is uniform and costs nothing when off.
 struct LightmapUniform {
-    // x = enabled, y = directional (sample the dominant-direction texture), z = intensity, w unused.
+    // x = enabled, y = directional (sample the dominant-direction texture), z = intensity,
+    // w = shadow mask enabled (mixed lighting: the mask replaces the realtime cascade for
+    // this lightmapped, i.e. static, receiver).
     params: vec4<f32>,
 };
 @group(4) @binding(0) var<uniform> lightmap: LightmapUniform;
 @group(4) @binding(1) var lightmap_color: texture_2d<f32>;
 @group(4) @binding(2) var lightmap_dir: texture_2d<f32>;
 @group(4) @binding(3) var lightmap_sampler: sampler;
+@group(4) @binding(4) var shadow_mask_tex: texture_2d<f32>;
+
+// Baked occlusion of the mixed key light at `lm_uv` (1 = lit, 0 = shadowed), or -1 when
+// this draw has no shadow mask. The first mixed light's occlusion lives in the R channel.
+fn shadow_mask_factor(lm_uv: vec2<f32>) -> f32 {
+    if (lightmap.params.w < 0.5) {
+        return -1.0;
+    }
+    return textureSample(shadow_mask_tex, lightmap_sampler, lm_uv).r;
+}
 
 // Baked irradiance at `lm_uv`, with the dominant-direction correction Unity applies in
 // CombinedDirectional mode: half-Lambert against the stored direction, divided by the stored
@@ -166,26 +191,56 @@ fn vs_skinned(in: VsInSkinned, inst: InstanceIn) -> VsOut {
     return out;
 }
 
-fn shadow_factor(world: vec3<f32>) -> f32 {
+// Shadow factor of the key directional light at `world`: 1 = lit, 0 = fully shadowed,
+// scaled by the light's shadow strength. A lightmapped receiver with a shadow mask uses
+// the baked occlusion instead of the realtime cascades (Unity's mixed lighting: static
+// objects read the mask, dynamic objects read the shadow map).
+fn shadow_factor(world: vec3<f32>, normal: vec3<f32>, lm_uv: vec2<f32>) -> f32 {
     if (globals.shadow.z < 0.5) {
         return 1.0;
     }
-    let clip = globals.light_view * vec4<f32>(world, 1.0);
+    let mask = shadow_mask_factor(lm_uv);
+    if (mask >= 0.0) {
+        return mix(1.0, clamp(mask, 0.0, 1.0), globals.shadow.w);
+    }
+    let count = i32(globals.shadow_params.x);
+    if (count < 1) {
+        return 1.0;
+    }
+    // Pick the first cascade whose view-distance bound covers this fragment.
+    let dist = length(globals.cam_pos.xyz - world);
+    var cascade = 0;
+    for (var i = 1; i < count; i = i + 1) {
+        if (dist > globals.cascade_splits[i - 1]) {
+            cascade = i;
+        }
+    }
+    // Normal bias: lift the receiver along its normal by a few shadow texels so a surface
+    // does not shadow itself at grazing angles.
+    let biased = world + normal * (globals.shadow_params.y * globals.cascade_texel[cascade]);
+    let clip = globals.cascade_view_proj[cascade] * vec4<f32>(biased, 1.0);
     let ndc = clip.xyz / clip.w;
     let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
-    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
+    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 || ndc.z < 0.0 || ndc.z > 1.0) {
         return 1.0;
     }
     let depth = ndc.z - globals.shadow.y;
     let texel = globals.shadow.x;
     var lit = 0.0;
-    for (var y = -1; y <= 1; y = y + 1) {
-        for (var x = -1; x <= 1; x = x + 1) {
-            let offset = vec2<f32>(f32(x), f32(y)) * texel;
-            lit = lit + textureSampleCompare(shadow_map, shadow_sampler, uv + offset, depth);
+    if (globals.shadow_params.z > 0.5) {
+        // Soft shadows: 3x3 PCF.
+        for (var y = -1; y <= 1; y = y + 1) {
+            for (var x = -1; x <= 1; x = x + 1) {
+                let offset = vec2<f32>(f32(x), f32(y)) * texel;
+                lit = lit + textureSampleCompare(shadow_map, shadow_sampler, uv + offset, cascade, depth);
+            }
         }
+        lit = lit / 9.0;
+    } else {
+        // Hard shadows: a single comparison, as Unity's Hard mode does.
+        lit = textureSampleCompare(shadow_map, shadow_sampler, uv, cascade, depth);
     }
-    return lit / 9.0;
+    return mix(1.0, lit, globals.shadow.w);
 }
 
 fn normal_from_map(in: VsOut) -> vec3<f32> {
@@ -258,8 +313,8 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
     let n_dot_v = max(dot(n, v), 1e-4);
     let n_dot_h = max(dot(n, h), 0.0);
 
-    let shadow = shadow_factor(in.world);
-    let radiance = globals.params.y * shadow;
+    let shadow = shadow_factor(in.world, n, in.lightmap_uv);
+    let radiance = globals.key_color.rgb * (globals.params.y * shadow);
     let f = fresnel_schlick(max(dot(h, v), 0.0), f0);
     let specular = distribution_ggx(n_dot_h, rough) * geometry_smith(n_dot_v, n_dot_l, rough)
         * f / max(4.0 * n_dot_v * n_dot_l, 1e-4);
@@ -292,8 +347,9 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
         var atten = 1.0;
         var dir_to_light = vec3<f32>(0.0);
         if (kind > 0.5 && kind < 1.5) {
-            // A second directional light: same treatment as the key light but without its own direction.
-            dir_to_light = normalize(-globals.light_dir.xyz);
+            // Another directional light (the key directional is not in this loop): it shines
+            // along its own forward axis and casts no shadow here.
+            dir_to_light = normalize(-globals.world.lights_forward[i].xyz);
         } else {
             let to_light = lp - in.world;
             let dist = length(to_light);

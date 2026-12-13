@@ -1,6 +1,6 @@
 //! The interactive window: a live, animated view of the model, the way Unity's play mode shows it.
 //!
-//! The loop is a plain redraw-per-frame one: no vsync chain to build up, one shadow pass and one
+//! The loop is a plain redraw-per-frame one: no vsync chain to build up, the key light's shadow cascade passes (none at the low tier) and one
 //! colour pass per frame into the window's own surface. Nothing is read back from the GPU, so a
 //! window frame costs two small uniform uploads plus the draws.
 //!
@@ -78,8 +78,8 @@ pub struct Options {
     /// override: it wins over [`Self::quality`]’s default mode until the host clears it with
     /// [`Renderer::clear_shader_override`].
     pub shader: ShaderMode,
-    /// Initial reproduction-path quality tier: how many scene lights a frame may carry, whether the
-    /// shadow map is sampled and whether PBR shading is allowed at all. Defaults to
+    /// Initial reproduction-path quality tier: how many scene lights a frame may carry, how many
+    /// shadow cascades are rendered and whether PBR shading is allowed at all. Defaults to
     /// [`QualityTier::Low`] because this path is the one meant for low-spec machines.
     pub quality: QualityTier,
     /// Initial frustum culling and distance LOD settings.

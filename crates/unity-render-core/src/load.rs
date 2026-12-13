@@ -1628,7 +1628,18 @@ fn add_world(resolver: &Resolver<'_>, out: &mut RenderScene, cache: &mut LoadCac
             inner_spot_angle_deg: light.inner_spot_angle,
             position,
             rotation,
-            casts_shadows: light.shadows.shadow_type != 0 || light.shadows.strength > 0.0,
+            shadow: crate::world::LightShadowSettings {
+                shadow_type: crate::world::ShadowType::from_unity(light.shadows.shadow_type),
+                resolution: light.shadows.resolution,
+                custom_resolution: light.shadows.custom_resolution,
+                strength: light.shadows.strength,
+                bias: light.shadows.bias,
+                normal_bias: light.shadows.normal_bias,
+                near_plane: light.shadows.near_plane,
+                radius: light.shadow_radius.unwrap_or(0.0),
+                angle: light.shadow_angle.unwrap_or(0.0),
+            },
+            bake_mode: crate::world::LightBakeMode::from_unity(light.lightmapping),
         });
     }
 
