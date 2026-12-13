@@ -21,17 +21,24 @@ clap.workspace = true
 env_logger.workspace = true
 pollster.workspace = true
 unity-render-core = { path = "../unity-render-core", default-features = false, features = ["bundle", "fs"] }
-unity-render-gpu = { path = "../unity-render-gpu", features = ["png", "gif"] }
+unity-render-gpu = { path = "../unity-render-gpu", default-features = false, features = ["png", "gif"] }
 unity-scene = { path = "../unity-scene" }
 winit = { workspace = true, optional = true }
 
 [features]
 # What a full desktop build wants: the interactive window plus decoded textures and animation.
-default = ["window", "textures", "animation", "world"]
+default = ["window", "textures", "animation", "world", "vr"]
 
 # The winit window and its frame loop. Without it the binary only renders stills (`--png`), which
 # is what a headless machine or a CI runner needs.
 window = ["dep:winit"]
+
+# Forwarded to unity-render-gpu: the VR view (foveated rendering and the stereo/multi-view
+# surface). On by default; a desktop-only build (`--no-default-features`) leaves the VR code
+# out of the binary entirely. Even in a vr build, VR mode is entered only when the user
+# explicitly passes `--vr <device>` — a connected headset (e.g. via SteamVR) never switches
+# the viewer into VR mode on its own.
+vr = ["unity-render-gpu/vr"]
 
 # Forwarded to unity-render-core: decode the materials' textures to RGBA8.
 textures = ["unity-render-core/textures"]

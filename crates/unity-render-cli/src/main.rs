@@ -13,7 +13,9 @@ use std::path::{Path, PathBuf};
 use anyhow::bail;
 use clap::Parser;
 use unity_render_core::{camera, load, CameraPreset, LodSettings};
-use unity_render_gpu::{FoveationConfig, QualityTier, Renderer, ShaderMode};
+#[cfg(feature = "vr")]
+use unity_render_gpu::FoveationConfig;
+use unity_render_gpu::{QualityTier, Renderer, ShaderMode};
 
 /// Load a Unity input and render it, in a window, to PNG(s) or to an animated GIF.
 #[derive(Parser)]
@@ -91,9 +93,19 @@ struct Cli {
     #[arg(long)]
     no_lod: bool,
 
+    /// Enter VR mode on the named VR device (e.g. `--vr quest3`, `--vr index`). Without this
+    /// flag the viewer always stays on the desktop view: a connected headset (e.g. via
+    /// SteamVR) never switches it into VR mode automatically, and with several devices
+    /// connected this flag is how the one to use is chosen.
+    #[cfg(feature = "vr")]
+    #[arg(long, value_name = "DEVICE")]
+    vr: Option<String>,
+
     /// Foveated rendering mode for `RenderLayer::World` (`off`, `balanced`, `aggressive`, or a
     /// peripheral scale float in `0.2..=1.0`). 3D and 2D UI are always excluded and drawn at
-    /// native resolution. Toggle at runtime in the window with `F`.
+    /// native resolution. Toggle at runtime in the window with `F`. VR mode only: requires
+    /// `--vr <device>`.
+    #[cfg(feature = "vr")]
     #[arg(long, default_value = "off")]
     foveation: String,
 
@@ -137,12 +149,23 @@ fn main() -> anyhow::Result<()> {
             .ok_or_else(|| anyhow::anyhow!("unknown --shader {name:?}: use pbr or lite"))?,
         None => quality.default_shader_mode(),
     };
-    let foveation = FoveationConfig::from_name(&cli.foveation).ok_or_else(|| {
-        anyhow::anyhow!(
-            "unknown --foveation {:?}: use off, balanced, aggressive or a scale in 0.2..=1.0",
-            cli.foveation
-        )
-    })?;
+    #[cfg(feature = "vr")]
+    let foveation = {
+        if cli.vr.is_none() && cli.foveation != "off" {
+            bail!("--foveation needs VR mode: pass --vr <device> to choose the VR device");
+        }
+        if let Some(device) = &cli.vr {
+            if device.trim().is_empty() {
+                bail!("--vr needs a device name, e.g. --vr quest3");
+            }
+        }
+        FoveationConfig::from_name(&cli.foveation).ok_or_else(|| {
+            anyhow::anyhow!(
+                "unknown --foveation {:?}: use off, balanced, aggressive or a scale in 0.2..=1.0",
+                cli.foveation
+            )
+        })?
+    };
     let mut lod = LodSettings::default();
     if cli.no_culling {
         lod.frustum_culling = false;
@@ -179,7 +202,10 @@ fn main() -> anyhow::Result<()> {
         renderer.set_quality(quality);
         renderer.set_shader_mode(shader);
         renderer.set_lod_settings(lod);
-        renderer.set_foveation(foveation);
+        #[cfg(feature = "vr")]
+        if cli.vr.is_some() {
+            renderer.set_foveation(foveation);
+        }
         renderer.set_ugui_enabled(!cli.no_ugui);
         let gpu = renderer.upload(&scene)?;
 
@@ -247,6 +273,9 @@ fn main() -> anyhow::Result<()> {
             shader,
             quality,
             lod,
+            #[cfg(feature = "vr")]
+            vr_device: cli.vr.clone(),
+            #[cfg(feature = "vr")]
             foveation,
             ugui: !cli.no_ugui,
         };
@@ -264,7 +293,6 @@ fn main() -> anyhow::Result<()> {
             shader,
             quality,
             lod,
-            foveation,
             cli.no_ugui,
         );
         bail!(

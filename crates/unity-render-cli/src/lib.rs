@@ -18,7 +18,9 @@ pub mod window;
 pub use unity_render_core::ugui::UguiScene;
 pub use unity_render_core::ui::{UiDrawCommand, UiDrawList, UiTexture, UiVertex};
 pub use unity_render_core::{CameraPreset, LodSettings, RenderLayer, RenderScene};
-pub use unity_render_gpu::{FoveationConfig, FrameStats, QualityTier, ShaderMode};
+#[cfg(feature = "vr")]
+pub use unity_render_gpu::FoveationConfig;
+pub use unity_render_gpu::{FrameStats, QualityTier, ShaderMode};
 pub use unity_scene::ugui::{UguiEvent, UguiInteractionState};
 #[cfg(feature = "window")]
 pub use window::{

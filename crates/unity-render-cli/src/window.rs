@@ -38,7 +38,9 @@ use unity_render_core::culling::LodSettings;
 use unity_render_core::model::RenderScene;
 use unity_render_core::ui::UiDrawList;
 use unity_render_gpu::renderer::GpuScene;
-use unity_render_gpu::{wgpu, FoveationConfig, FrameStats, QualityTier, Renderer, ShaderMode};
+#[cfg(feature = "vr")]
+use unity_render_gpu::FoveationConfig;
+use unity_render_gpu::{wgpu, FrameStats, QualityTier, Renderer, ShaderMode};
 use unity_scene::ugui::{UguiEvent, UguiInteractionState};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
@@ -59,7 +61,7 @@ pub enum ScreenMode {
 }
 
 /// What the window should show, from the command line or an embedding host.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct Options {
     /// The starting screen mode.
     pub mode: ScreenMode,
@@ -82,8 +84,15 @@ pub struct Options {
     pub quality: QualityTier,
     /// Initial frustum culling and distance LOD settings.
     pub lod: LodSettings,
+    /// The VR device to enter VR mode on, by name, or `None` for the plain desktop view.
+    /// VR mode is never entered automatically: a connected headset (e.g. via SteamVR) does
+    /// not switch the viewer into VR mode unless the host explicitly names a device here.
+    #[cfg(feature = "vr")]
+    pub vr_device: Option<String>,
     /// Initial foveated rendering configuration (applied to `RenderLayer::World` only; UI stays
-    /// at full native resolution).
+    /// at full native resolution). Only takes effect in VR mode ([`Self::vr_device`] set);
+    /// on the desktop view it is ignored and the `F` toggle does nothing.
+    #[cfg(feature = "vr")]
     pub foveation: FoveationConfig,
     /// Whether screen-space Unity uGUI canvases are rendered and interactive (`U` key toggles at
     /// runtime).
@@ -100,6 +109,9 @@ impl Default for Options {
             shader: ShaderMode::Pbr,
             quality: QualityTier::Low,
             lod: LodSettings::default(),
+            #[cfg(feature = "vr")]
+            vr_device: None,
+            #[cfg(feature = "vr")]
             foveation: FoveationConfig::disabled(),
             ugui: true,
         }
@@ -233,11 +245,14 @@ where
     let mut app = App {
         scene,
         camera,
-        options,
+        options: options.clone(),
         mode: options.mode,
         shader: options.shader,
         quality: options.quality,
         lod: options.lod,
+        #[cfg(feature = "vr")]
+        vr_device: options.vr_device.clone(),
+        #[cfg(feature = "vr")]
         foveation: options.foveation,
         ugui_enabled: options.ugui,
         ugui_state: UguiInteractionState::new(),
@@ -281,6 +296,9 @@ struct App<'a, H> {
     shader: ShaderMode,
     quality: QualityTier,
     lod: LodSettings,
+    #[cfg(feature = "vr")]
+    vr_device: Option<String>,
+    #[cfg(feature = "vr")]
     foveation: FoveationConfig,
     ugui_enabled: bool,
     ugui_state: UguiInteractionState,
@@ -310,15 +328,20 @@ impl<H: CustomUiHandler> App<'_, H> {
     fn window_title(&self) -> String {
         // The tier is shown beside the mode because at low and medium the mode is forced to lite by
         // the tier, and a reader of the title bar should be able to tell an override from a default.
+        #[cfg_attr(not(feature = "vr"), allow(unused_mut, clippy::useless_vec))]
         let mut parts = vec![
             format!("quality={}", self.quality),
             format!("shader={}", self.shader.as_str()),
         ];
-        if self.foveation.is_active() {
-            parts.push(format!(
-                "foveated {:.0}%",
-                self.foveation.outer_scale * 100.0
-            ));
+        #[cfg(feature = "vr")]
+        if let Some(device) = &self.vr_device {
+            parts.push(format!("vr={device}"));
+            if self.foveation.is_active() {
+                parts.push(format!(
+                    "foveated {:.0}%",
+                    self.foveation.outer_scale * 100.0
+                ));
+            }
         }
         format!("unity-render — {} [{}]", self.scene.name, parts.join(" | "))
     }
@@ -336,7 +359,10 @@ impl<H: CustomUiHandler> App<'_, H> {
         renderer.set_quality(self.quality);
         renderer.set_shader_mode(self.shader);
         renderer.set_lod_settings(self.lod);
-        renderer.set_foveation(self.foveation);
+        #[cfg(feature = "vr")]
+        if self.vr_device.is_some() {
+            renderer.set_foveation(self.foveation);
+        }
         renderer.set_ugui_enabled(self.ugui_enabled);
         let size = window.inner_size();
         renderer.configure_surface(&surface, &mut config, size.width, size.height);
@@ -577,7 +603,10 @@ impl<H: CustomUiHandler> App<'_, H> {
             state.renderer.set_quality(self.quality);
             state.renderer.set_shader_mode(self.shader);
             state.renderer.set_lod_settings(self.lod);
-            state.renderer.set_foveation(self.foveation);
+            #[cfg(feature = "vr")]
+            if self.vr_device.is_some() {
+                state.renderer.set_foveation(self.foveation);
+            }
             state.renderer.set_ugui_enabled(self.ugui_enabled);
             state.window.set_title(&self.window_title());
         }
@@ -741,7 +770,12 @@ impl<H: CustomUiHandler> ApplicationHandler for App<'_, H> {
                         );
                     }
                     // Foveated rendering toggle (World only; UI stays native resolution).
-                    Key::Character(ref c) if c.eq_ignore_ascii_case("f") => {
+                    // VR mode only: on the desktop view the key does nothing, so a connected
+                    // headset can never pull the viewer into VR behaviour unasked.
+                    #[cfg(feature = "vr")]
+                    Key::Character(ref c)
+                        if c.eq_ignore_ascii_case("f") && self.vr_device.is_some() =>
+                    {
                         self.foveation = if self.foveation.is_active() {
                             FoveationConfig::disabled()
                         } else {
