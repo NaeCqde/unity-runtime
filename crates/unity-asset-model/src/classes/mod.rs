@@ -29,6 +29,7 @@ pub mod ribbon;
 pub mod shader;
 pub mod sprite;
 pub mod sprite_renderer;
+pub mod terrain;
 pub mod texture;
 pub mod trail_renderer;
 pub mod transform;
@@ -80,6 +81,8 @@ pub mod ids {
     pub const MONO_SCRIPT: i32 = 115;
     /// `Font`.
     pub const FONT: i32 = 128;
+    /// `TerrainData`.
+    pub const TERRAIN_DATA: i32 = 156;
     /// `LightmapSettings`.
     pub const LIGHTMAP_SETTINGS: i32 = 157;
     /// `SkinnedMeshRenderer`.
@@ -88,6 +91,8 @@ pub mod ids {
     pub const SPRITE: i32 = 213;
     /// `ReflectionProbe`.
     pub const REFLECTION_PROBE: i32 = 215;
+    /// `Terrain`.
+    pub const TERRAIN: i32 = 218;
     /// `LightProbeGroup`.
     pub const LIGHT_PROBE_GROUP: i32 = 220;
     /// `CanvasRenderer`.
@@ -100,4 +105,6 @@ pub mod ids {
     pub const CANVAS_GROUP: i32 = 225;
     /// `LightProbes`.
     pub const LIGHT_PROBES: i32 = 258;
+    /// `TerrainLayer` (a hashed id; 195 is `NavMeshAgent`).
+    pub const TERRAIN_LAYER: i32 = 1953259897;
 }
