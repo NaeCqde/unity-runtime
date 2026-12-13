@@ -202,6 +202,10 @@ fn load_bundle(name: &str, bytes: &[u8]) -> Result<RenderScene> {
     // Unity uGUI canvases (ScreenSpace & WorldSpace) + WorldSpace 3D baking.
     add_ugui_canvases(&resolver, &scene, &mut out, &mut cache);
 
+    // Scene-wide lighting and atmosphere: every Light component plus the single RenderSettings.
+    #[cfg(feature = "world")]
+    add_world(&resolver, &mut out, &mut cache);
+
     Ok(out)
 }
 
@@ -1501,6 +1505,102 @@ fn resolve_sprite_texture(
         (Some(idx), uv_min, uv_max)
     } else {
         (None, [0.0, 0.0], [1.0, 1.0])
+    }
+}
+
+#[cfg(feature = "world")]
+fn add_world(resolver: &Resolver<'_>, out: &mut RenderScene, cache: &mut LoadCache) {
+    use unity_asset_model::classes::light::Light;
+    use unity_asset_model::classes::render_settings::RenderSettings;
+
+    // Lights: every enabled Light component, positioned through its GameObject's transform chain so a
+    // light parented under a moving rig still ends up where the rig puts it.
+    for obj in resolver.of_class(ids::LIGHT) {
+        let light = match obj.typed::<Light>() {
+            Ok(light) => light,
+            Err(e) => {
+                eprintln!("unity-render: skipping light {}: {e:#}", obj.path_id());
+                continue;
+            }
+        };
+        if !light.enabled {
+            continue;
+        }
+        let from_file = obj.file_index;
+        let go_ptr = light.game_object;
+        // Position and orientation come from the same decomposition the mesh placement uses, so a
+        // light under a moving rig lands where the rig puts it.
+        let (position, rotation, _) = world_matrix(resolver, go_ptr, from_file)
+            .map(|m| crate::math::decompose_trs(&m))
+            .unwrap_or(([0.0; 3], [0.0, 0.0, 0.0, 1.0], [1.0; 3]));
+        out.world.lights.push(crate::world::Light {
+            kind: crate::world::LightKind::from_unity(light.light_type),
+            color: [light.color.r, light.color.g, light.color.b, light.color.a],
+            intensity: light.intensity,
+            range: light.range,
+            spot_angle_deg: light.spot_angle,
+            inner_spot_angle_deg: light.inner_spot_angle,
+            position,
+            rotation,
+            casts_shadows: light.shadows.shadow_type != 0 || light.shadows.strength > 0.0,
+        });
+    }
+
+    // Atmosphere: the single RenderSettings object of the bundle, when there is one.
+    let settings_objects = resolver.of_class(ids::RENDER_SETTINGS);
+    let Some(settings_obj) = settings_objects.first() else {
+        return;
+    };
+    let settings = match settings_obj.typed::<RenderSettings>() {
+        Ok(settings) => settings,
+        Err(e) => {
+            eprintln!("unity-render: skipping render settings: {e:#}");
+            return;
+        }
+    };
+    let from_file = settings_obj.file_index;
+    out.world.fog = crate::world::Fog {
+        enabled: settings.fog_enabled,
+        mode: crate::world::FogMode::from_unity(settings.fog_mode),
+        color: [
+            settings.fog_color.r,
+            settings.fog_color.g,
+            settings.fog_color.b,
+            settings.fog_color.a,
+        ],
+        density: settings.fog_density,
+        linear_start: settings.linear_fog_start,
+        linear_end: settings.linear_fog_end,
+    };
+    out.world.ambient = crate::world::Ambient {
+        sky_color: [
+            settings.ambient_sky_color.r,
+            settings.ambient_sky_color.g,
+            settings.ambient_sky_color.b,
+            settings.ambient_sky_color.a,
+        ],
+        equator_color: [
+            settings.ambient_equator_color.r,
+            settings.ambient_equator_color.g,
+            settings.ambient_equator_color.b,
+            settings.ambient_equator_color.a,
+        ],
+        ground_color: [
+            settings.ambient_ground_color.r,
+            settings.ambient_ground_color.g,
+            settings.ambient_ground_color.b,
+            settings.ambient_ground_color.a,
+        ],
+        intensity: settings.ambient_intensity,
+        mode: crate::world::AmbientMode::from_unity(settings.ambient_mode),
+    };
+    if !settings.skybox_material.is_null() {
+        // The skybox is drawn with the same material path as every other surface; reuse the scene's
+        // cache so a skybox that also appears on a mesh shares one entry.
+        match add_material(resolver, out, cache, &settings.skybox_material, from_file) {
+            Ok(index) => out.world.skybox_material = Some(index),
+            Err(e) => eprintln!("unity-render: skipping skybox material: {e:#}"),
+        }
     }
 }
 

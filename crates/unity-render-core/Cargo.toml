@@ -22,10 +22,15 @@ unity-asset-textures = { workspace = true, optional = true }
 # camera and the uGUI canvas data model are always compiled. The per-frame evaluation over them
 # (animation sampling, skinning, uGUI layout/tessellation/interaction) is a separate crate,
 # `unity-scene`.
-default = ["bundle", "textures", "animation", "fs"]
+default = ["bundle", "textures", "animation", "fs", "world"]
 
 # UnityFS bundles: `.bundle`, `.assets` and `.vrca`. Pulls in the Unity reader (unity-asset).
 bundle = ["dep:unity-asset-io", "dep:unity-asset-model"]
+
+# The scene-wide lighting and atmosphere (lights, fog, ambient, skybox material index) extracted
+# from a bundle's Light components and its RenderSettings object. It sits in `default` above; a
+# consumer that draws only avatars turns it off to drop the extraction code.
+world = []
 
 # Decoding the textures the materials point at (BC/ETC/ASTC/... to RGBA8). Without it a material
 # keeps its tint colour and the renderer draws untextured surfaces, and the texture decoders are

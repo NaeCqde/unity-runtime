@@ -33,6 +33,8 @@ pub mod model;
 pub mod primitives;
 pub mod ugui;
 pub mod ui;
+#[cfg(feature = "world")]
+pub mod world;
 
 pub use camera::{CameraPreset, View};
 pub use culling::{BoundingSphere, Frustum, LodSettings};

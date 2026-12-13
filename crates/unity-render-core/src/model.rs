@@ -16,6 +16,10 @@ pub struct RenderScene {
     pub textures: Vec<Texture>,
     /// Unity uGUI canvases, node hierarchy and embedded fonts.
     pub ugui: crate::ugui::UguiScene,
+    /// The scene-wide lights, fog, ambient light and skybox material, when the `world` feature is on
+    /// and the input carried them.
+    #[cfg(feature = "world")]
+    pub world: crate::world::WorldLights,
     /// A human-readable name for the scene, taken from the input file or archive.
     pub name: String,
 }
