@@ -205,6 +205,8 @@ pub struct FrameStats {
     pub ui_3d_instances: u32,
     /// Number of 2D screen-space UI (`UiDrawList`) draw calls issued at native resolution.
     pub ui_2d_draw_calls: u32,
+    /// Number of world-component draws (line/trail ribbons, sprite quads) issued.
+    pub ribbon_draws: u32,
 }
 
 /// The per-frame constants: the view, the key light and its shadow cascades. The layout
@@ -403,19 +405,26 @@ type ShRecord = [[f32; 4]; 7];
 const NO_SH: ShRecord = [[0.0; 4]; 7];
 
 /// One per-instance vertex record: the model matrix, the lightmap scale/offset (`xy`
-/// scale, `zw` offset) mapping the instance's second UV set into its atlas page, and the
-/// packed light-probe SH record.
-type InstanceRecord = [f32; 48];
+/// scale, `zw` offset) mapping the instance's second UV set into its atlas page, the
+/// packed light-probe SH record, and the LOD cross-fade weight (`x`; 1 = fully shown,
+/// dithered/alpha-faded below that during an authored LODGroup transition).
+type InstanceRecord = [f32; 52];
 
-/// Build one [`InstanceRecord`] from a model matrix, a lightmap scale/offset and the
-/// object's packed light-probe SH.
-fn instance_record(model: [f32; 16], lightmap_st: [f32; 4], sh: ShRecord) -> InstanceRecord {
-    let mut record = [0.0; 48];
+/// Build one [`InstanceRecord`] from a model matrix, a lightmap scale/offset, the
+/// object's packed light-probe SH and its LOD fade weight.
+fn instance_record(
+    model: [f32; 16],
+    lightmap_st: [f32; 4],
+    sh: ShRecord,
+    fade: f32,
+) -> InstanceRecord {
+    let mut record = [0.0; 52];
     record[..16].copy_from_slice(&model);
     record[16..20].copy_from_slice(&lightmap_st);
     for (i, row) in sh.iter().enumerate() {
         record[20 + i * 4..24 + i * 4].copy_from_slice(row);
     }
+    record[48] = fade;
     record
 }
 
@@ -475,6 +484,27 @@ struct Ui2dVertexGpu {
     position: [f32; 2],
     uv: [f32; 2],
     color: [f32; 4],
+}
+
+/// GPU vertex layout for evaluated world-component geometry (ribbons/quads).
+#[cfg(feature = "world")]
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct RibbonVertexGpu {
+    position: [f32; 3],
+    uv: [f32; 2],
+    color: [f32; 4],
+}
+
+/// One evaluated component draw ready for the pass: a range of the dynamic
+/// ribbon buffers plus the texture and blend mode it draws with.
+#[cfg(feature = "world")]
+struct RibbonDraw {
+    index_start: u32,
+    index_count: u32,
+    vertex_offset: i32,
+    texture: Option<usize>,
+    transparent: bool,
 }
 
 /// Cached offscreen intermediate targets used by foveated rendering of [`RenderLayer::World`].
@@ -608,6 +638,25 @@ pub struct Renderer {
     _ui_white_view: wgpu::TextureView,
     ui_white_group: wgpu::BindGroup,
     ui_textures: RefCell<Vec<GpuUiTexture>>,
+    // --- World-component ribbon resources (`world` feature only) ---
+    #[cfg(feature = "world")]
+    ribbon_module: wgpu::ShaderModule,
+    #[cfg(feature = "world")]
+    ribbon_pipeline_layout: wgpu::PipelineLayout,
+    #[cfg(feature = "world")]
+    ribbon_pipelines: RefCell<HashMap<(wgpu::TextureFormat, bool), wgpu::RenderPipeline>>,
+    #[cfg(feature = "world")]
+    ribbon_uniform_buffer: wgpu::Buffer,
+    #[cfg(feature = "world")]
+    ribbon_uniform_group: wgpu::BindGroup,
+    #[cfg(feature = "world")]
+    ribbon_vertex_buffer: RefCell<wgpu::Buffer>,
+    #[cfg(feature = "world")]
+    ribbon_vertex_capacity: Cell<usize>,
+    #[cfg(feature = "world")]
+    ribbon_index_buffer: RefCell<wgpu::Buffer>,
+    #[cfg(feature = "world")]
+    ribbon_index_capacity: Cell<usize>,
 }
 
 impl Renderer {
@@ -1033,6 +1082,8 @@ impl Renderer {
         #[cfg(feature = "vr")]
         let foveate_module = compile_shader("foveate_composite", shaders::FOVEATE_COMPOSITE)?;
         let ui_2d_module = compile_shader("ui_2d", shaders::UI_2D)?;
+        #[cfg(feature = "world")]
+        let ribbon_module = compile_shader("ribbon", shaders::RIBBON)?;
 
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("unity-render"),
@@ -1085,7 +1136,7 @@ impl Renderer {
             }],
         };
         let instance_layout = wgpu::VertexBufferLayout {
-            array_stride: 192,
+            array_stride: 208,
             step_mode: wgpu::VertexStepMode::Instance,
             attributes: &[
                 wgpu::VertexAttribute {
@@ -1148,6 +1199,12 @@ impl Renderer {
                     format: wgpu::VertexFormat::Float32x4,
                     offset: 176,
                     shader_location: 18,
+                },
+                // The LOD cross-fade weight (x; the rest is padding).
+                wgpu::VertexAttribute {
+                    format: wgpu::VertexFormat::Float32x4,
+                    offset: 192,
+                    shader_location: 19,
                 },
             ],
         };
@@ -1531,6 +1588,60 @@ impl Renderer {
             ],
         });
 
+        // --- World-component ribbon resources ---
+        #[cfg(feature = "world")]
+        let (
+            ribbon_pipeline_layout,
+            ribbon_uniform_buffer,
+            ribbon_uniform_group,
+            ribbon_vertex_buffer,
+            ribbon_index_buffer,
+        ) = {
+            let uniform_layout =
+                device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some("ribbon uniform"),
+                    entries: &[uniform_entry(0, wgpu::ShaderStages::VERTEX)],
+                });
+            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("ribbon"),
+                bind_group_layouts: &[Some(&uniform_layout), Some(&ui_2d_tex_layout)],
+                immediate_size: 0,
+            });
+            let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("ribbon uniform"),
+                size: 64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let uniform_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("ribbon uniform"),
+                layout: &uniform_layout,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform_buffer.as_entire_binding(),
+                }],
+            });
+            let vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("ribbon vertices"),
+                size: (256 * std::mem::size_of::<RibbonVertexGpu>()) as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let index_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("ribbon indices"),
+                size: 512 * 4,
+                usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            (
+                layout,
+                uniform_buffer,
+                uniform_group,
+                vertex_buffer,
+                index_buffer,
+            )
+        };
+
         Ok(Self {
             device,
             queue,
@@ -1603,6 +1714,24 @@ impl Renderer {
             _ui_white_view: ui_white_view,
             ui_white_group,
             ui_textures: RefCell::new(Vec::new()),
+            #[cfg(feature = "world")]
+            ribbon_module,
+            #[cfg(feature = "world")]
+            ribbon_pipeline_layout,
+            #[cfg(feature = "world")]
+            ribbon_pipelines: RefCell::new(HashMap::new()),
+            #[cfg(feature = "world")]
+            ribbon_uniform_buffer,
+            #[cfg(feature = "world")]
+            ribbon_uniform_group,
+            #[cfg(feature = "world")]
+            ribbon_vertex_buffer: RefCell::new(ribbon_vertex_buffer),
+            #[cfg(feature = "world")]
+            ribbon_vertex_capacity: Cell::new(256),
+            #[cfg(feature = "world")]
+            ribbon_index_buffer: RefCell::new(ribbon_index_buffer),
+            #[cfg(feature = "world")]
+            ribbon_index_capacity: Cell::new(512),
         })
     }
 
@@ -1620,7 +1749,11 @@ impl Renderer {
     /// instanced batches and generating LOD1/LOD2 index ranges for large static meshes.
     pub fn upload(&self, scene: &RenderScene) -> Result<GpuScene> {
         let has_screen_ugui = scene.ugui.has_screen_space_canvases();
-        if scene.meshes.is_empty() && !has_screen_ugui {
+        #[cfg(feature = "world")]
+        let has_components = scene.world.has_components();
+        #[cfg(not(feature = "world"))]
+        let has_components = false;
+        if scene.meshes.is_empty() && !has_screen_ugui && !has_components {
             bail!("the scene has no meshes to draw");
         }
         let textures = scene
@@ -1769,6 +1902,7 @@ impl Renderer {
                         .map(|a| a.scale_offset)
                         .unwrap_or([1.0, 1.0, 0.0, 0.0]),
                     sh,
+                    lod: mesh.lod,
                 });
             } else {
                 let vertex = self
@@ -1867,11 +2001,16 @@ impl Renderer {
                     world_bounds,
                     local_bounds,
                     time: Cell::new(-1.0),
+                    lod: mesh.lod,
                 });
             }
         }
 
-        if static_batches.is_empty() && skinned_meshes.is_empty() && !has_screen_ugui {
+        if static_batches.is_empty()
+            && skinned_meshes.is_empty()
+            && !has_screen_ugui
+            && !has_components
+        {
             bail!("the scene has no drawable geometry");
         }
 
@@ -2074,6 +2213,13 @@ impl Renderer {
             world_fog,
         ) = pack_world_snapshot(scene);
 
+        // Each material's main texture, for ribbon draws that take their
+        // texture from the material (lines/trails); the trailing default
+        // material has none. Sprites name their texture directly.
+        let mut material_textures: Vec<Option<usize>> =
+            scene.materials.iter().map(|m| m.main_texture).collect();
+        material_textures.push(None);
+
         Ok(GpuScene {
             geometries,
             static_batches,
@@ -2104,6 +2250,18 @@ impl Renderer {
             #[cfg(feature = "world")]
             world_fog,
             material_families,
+            #[cfg(feature = "world")]
+            material_textures,
+            #[cfg(feature = "world")]
+            lod_groups: scene.world.lod_groups.clone(),
+            #[cfg(feature = "world")]
+            lines: scene.world.lines.clone(),
+            #[cfg(feature = "world")]
+            trails: scene.world.trails.clone(),
+            #[cfg(feature = "world")]
+            trail_histories: RefCell::new(vec![Vec::new(); scene.world.trails.len()]),
+            #[cfg(feature = "world")]
+            sprites: scene.world.sprites.clone(),
             lightmap_groups,
             probe_groups,
             _probe_cube_views: probe_cube_views,
@@ -2844,7 +3002,7 @@ impl Renderer {
             )
         };
         if cascades.count > 0 {
-            self.draw_shadows(scene, &cascades);
+            self.draw_shadows(scene, &cascades, view);
         }
         let key = scene.key_light;
         self.queue.write_buffer(
@@ -2905,9 +3063,21 @@ impl Renderer {
                         stats.frustum_culled += 1;
                         continue;
                     }
-                    let lod = if is_ui {
-                        // Never distance-cull or simplify 3D UI meshes.
-                        0
+                    // An authored LODGroup member draws at its authored level
+                    // (bucket 0: the mesh itself is the level geometry) with
+                    // the group's cross-fade weight, instead of the automatic
+                    // distance-LOD simplification; a non-member keeps the
+                    // automatic selection. UI meshes are never simplified.
+                    let (lod, fade) = if is_ui {
+                        (0, 1.0)
+                    } else if let Some(assignment) = inst.lod {
+                        match lod_weight(scene, assignment, view, proj_y, &lod_settings) {
+                            Some(weight) if weight > 0.0 => (0, weight),
+                            _ => {
+                                stats.distance_culled += 1;
+                                continue;
+                            }
+                        }
                     } else {
                         let Some(chosen) = select_lod(
                             inst.world_bounds,
@@ -2919,7 +3089,7 @@ impl Renderer {
                             stats.distance_culled += 1;
                             continue;
                         };
-                        chosen.min(2)
+                        (chosen.min(2), 1.0)
                     };
                     // At Low the SH record is zeroed: the lite shader's probe branch stays
                     // off and the analytic ambient term applies, as with lightmaps.
@@ -2928,7 +3098,7 @@ impl Renderer {
                     } else {
                         NO_SH
                     };
-                    buckets[lod].push(instance_record(inst.model, inst.lightmap_st, sh));
+                    buckets[lod].push(instance_record(inst.model, inst.lightmap_st, sh, fade));
                     stats.drawn_instances += 1;
                     stats.lod_counts[lod] += 1;
                 }
@@ -2953,13 +3123,28 @@ impl Renderer {
                     stats.frustum_culled += 1;
                     continue;
                 }
+                // Authored LODGroup members follow the group selection, as
+                // static instances do.
+                let fade = if is_ui {
+                    1.0
+                } else if let Some(assignment) = mesh.lod {
+                    match lod_weight(scene, assignment, view, proj_y, &lod_settings) {
+                        Some(weight) if weight > 0.0 => weight,
+                        _ => {
+                            stats.distance_culled += 1;
+                            continue;
+                        }
+                    }
+                } else {
+                    1.0
+                };
                 let first = scratch.len() as u32;
                 let sh = if probe_sampling_enabled(is_ui, tier) {
                     mesh.sh
                 } else {
                     NO_SH
                 };
-                scratch.push(instance_record(mesh.model, mesh.lightmap_st, sh));
+                scratch.push(instance_record(mesh.model, mesh.lightmap_st, sh, fade));
                 skinned_plans.push((mesh_idx, first));
                 stats.drawn_instances += 1;
             }
@@ -2969,6 +3154,18 @@ impl Renderer {
 
         let instance_buf = self.instance_buffer.borrow();
         let shader_mode = self.pass_shader_mode(scene, &batch_plans, &skinned_plans, tier);
+        // World-component geometry for this frame (lines, trails, sprites),
+        // evaluated and uploaded into the dynamic ribbon buffers.
+        #[cfg(feature = "world")]
+        let ribbon_draws = if is_ui {
+            Vec::new()
+        } else {
+            self.build_ribbon_draws(scene, view)
+        };
+        #[cfg(feature = "world")]
+        let ribbon_vertex_buf = self.ribbon_vertex_buffer.borrow();
+        #[cfg(feature = "world")]
+        let ribbon_index_buf = self.ribbon_index_buffer.borrow();
 
         let color_load = if clear {
             wgpu::LoadOp::Clear(wgpu::Color {
@@ -3019,6 +3216,10 @@ impl Renderer {
             pass.set_bind_group(3, &scene.shadow_group, &[]);
 
             let pipelines = self.pipelines(format, shader_mode);
+            #[cfg(feature = "world")]
+            let ribbon_opaque = self.ribbon_pipeline(format, false);
+            #[cfg(feature = "world")]
+            let ribbon_blend = self.ribbon_pipeline(format, true);
             for blend in [false, true] {
                 // 1) Static instanced batches
                 let static_pipe = if blend {
@@ -3123,6 +3324,40 @@ impl Renderer {
                         );
                         stats.draw_calls += 1;
                         stats.triangles += sub.index_count / 3;
+                    }
+                }
+
+                // 3) World components (line/trail ribbons, sprite quads):
+                // unlit vertex-coloured geometry, opaque ones with the opaque
+                // phase and transparent ones (the usual case) with the blend
+                // phase, in sorting order.
+                #[cfg(feature = "world")]
+                {
+                    let mut ribbon_bound = false;
+                    for draw in ribbon_draws.iter().filter(|d| d.transparent == blend) {
+                        if !ribbon_bound {
+                            pass.set_pipeline(if blend { &ribbon_blend } else { &ribbon_opaque });
+                            pass.set_vertex_buffer(0, ribbon_vertex_buf.slice(..));
+                            pass.set_index_buffer(
+                                ribbon_index_buf.slice(..),
+                                wgpu::IndexFormat::Uint32,
+                            );
+                            pass.set_bind_group(0, &self.ribbon_uniform_group, &[]);
+                            ribbon_bound = true;
+                        }
+                        let group = draw
+                            .texture
+                            .and_then(|i| scene.ui_scene_groups.get(i))
+                            .unwrap_or(&self.ui_white_group);
+                        pass.set_bind_group(1, group, &[]);
+                        pass.draw_indexed(
+                            draw.index_start..draw.index_start + draw.index_count,
+                            draw.vertex_offset,
+                            0..1,
+                        );
+                        stats.draw_calls += 1;
+                        stats.ribbon_draws += 1;
+                        stats.triangles += draw.index_count / 3;
                     }
                 }
             }
@@ -3948,6 +4183,194 @@ impl Renderer {
         }
     }
 
+    /// Evaluate this frame's world components (lines, trails with their
+    /// supplied history, sprites) into the dynamic ribbon buffers and return
+    /// their draws, transparent ones in sorting order. Evaluation lives in
+    /// `unity-scene`; this only uploads and resolves textures/blend modes.
+    #[cfg(feature = "world")]
+    fn build_ribbon_draws(&self, scene: &GpuScene, view: &View) -> Vec<RibbonDraw> {
+        use unity_scene::components::{line_ribbon, sprite_quad, trail_ribbon, RibbonMesh};
+
+        let mut meshes: Vec<RibbonMesh> = Vec::new();
+        for line in &scene.lines {
+            meshes.push(line_ribbon(line, view.eye));
+        }
+        {
+            let histories = scene.trail_histories.borrow();
+            for (trail, history) in scene.trails.iter().zip(histories.iter()) {
+                meshes.push(trail_ribbon(trail, history, view.eye));
+            }
+        }
+        for sprite in &scene.sprites {
+            meshes.push(sprite_quad(sprite));
+        }
+        meshes.retain(|m| !m.is_empty());
+        if meshes.is_empty() {
+            return Vec::new();
+        }
+        // Opaque first (drawn in the opaque phase regardless), then
+        // transparent in sorting order; the pass filters by blend phase.
+        let transparent_of = |mesh: &RibbonMesh| -> bool {
+            scene
+                .materials
+                .get(mesh.material)
+                .map(|m| m.transparent)
+                // The trailing default material is Unity's sprite/line
+                // default: transparent.
+                .unwrap_or(true)
+        };
+        meshes.sort_by_key(|m| (transparent_of(m), m.sorting_order));
+
+        self.queue.write_buffer(
+            &self.ribbon_uniform_buffer,
+            0,
+            bytemuck::cast_slice(&view.view_projection),
+        );
+        let vertex_count: usize = meshes.iter().map(|m| m.vertices.len()).sum();
+        let index_count: usize = meshes.iter().map(|m| m.indices.len()).sum();
+        if vertex_count > self.ribbon_vertex_capacity.get() {
+            let new_cap = vertex_count.next_power_of_two().max(256);
+            *self.ribbon_vertex_buffer.borrow_mut() =
+                self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("ribbon vertices"),
+                    size: (new_cap * std::mem::size_of::<RibbonVertexGpu>()) as u64,
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+            self.ribbon_vertex_capacity.set(new_cap);
+        }
+        if index_count > self.ribbon_index_capacity.get() {
+            let new_cap = index_count.next_power_of_two().max(512);
+            *self.ribbon_index_buffer.borrow_mut() =
+                self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("ribbon indices"),
+                    size: (new_cap * 4) as u64,
+                    usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+            self.ribbon_index_capacity.set(new_cap);
+        }
+
+        let mut vertices: Vec<RibbonVertexGpu> = Vec::with_capacity(vertex_count);
+        let mut indices: Vec<u32> = Vec::with_capacity(index_count);
+        let mut draws = Vec::with_capacity(meshes.len());
+        for mesh in &meshes {
+            let vertex_offset = vertices.len() as i32;
+            let index_start = indices.len() as u32;
+            vertices.extend(mesh.vertices.iter().map(|v| RibbonVertexGpu {
+                position: v.position,
+                uv: v.uv,
+                color: v.color,
+            }));
+            indices.extend_from_slice(&mesh.indices);
+            draws.push(RibbonDraw {
+                index_start,
+                index_count: mesh.indices.len() as u32,
+                vertex_offset,
+                texture: mesh.texture.or_else(|| {
+                    scene
+                        .material_textures
+                        .get(mesh.material)
+                        .copied()
+                        .flatten()
+                }),
+                transparent: transparent_of(mesh),
+            });
+        }
+        {
+            let vbuf = self.ribbon_vertex_buffer.borrow();
+            self.queue
+                .write_buffer(&vbuf, 0, bytemuck::cast_slice(&vertices));
+        }
+        {
+            let ibuf = self.ribbon_index_buffer.borrow();
+            self.queue
+                .write_buffer(&ibuf, 0, bytemuck::cast_slice(&indices));
+        }
+        draws
+    }
+
+    /// The ribbon pipeline for `(format, blend)`, built on first use and cached.
+    /// Depth-tested against the world; transparent ribbons do not write depth.
+    #[cfg(feature = "world")]
+    fn ribbon_pipeline(&self, format: wgpu::TextureFormat, blend: bool) -> wgpu::RenderPipeline {
+        let key = (format, blend);
+        if !self.ribbon_pipelines.borrow().contains_key(&key) {
+            let targets = [Some(wgpu::ColorTargetState {
+                format,
+                blend: Some(if blend {
+                    wgpu::BlendState::ALPHA_BLENDING
+                } else {
+                    wgpu::BlendState::REPLACE
+                }),
+                write_mask: wgpu::ColorWrites::ALL,
+            })];
+            let vlayout = [Some(wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<RibbonVertexGpu>() as u64,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &[
+                    wgpu::VertexAttribute {
+                        format: wgpu::VertexFormat::Float32x3,
+                        offset: 0,
+                        shader_location: 0,
+                    },
+                    wgpu::VertexAttribute {
+                        format: wgpu::VertexFormat::Float32x2,
+                        offset: 12,
+                        shader_location: 1,
+                    },
+                    wgpu::VertexAttribute {
+                        format: wgpu::VertexFormat::Float32x4,
+                        offset: 20,
+                        shader_location: 2,
+                    },
+                ],
+            })];
+            let pipeline = self
+                .device
+                .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some(if blend {
+                        "ribbon blend"
+                    } else {
+                        "ribbon opaque"
+                    }),
+                    layout: Some(&self.ribbon_pipeline_layout),
+                    vertex: wgpu::VertexState {
+                        module: &self.ribbon_module,
+                        entry_point: Some("vs_ribbon"),
+                        compilation_options: Default::default(),
+                        buffers: &vlayout,
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &self.ribbon_module,
+                        entry_point: Some("fs_ribbon"),
+                        compilation_options: Default::default(),
+                        targets: &targets,
+                    }),
+                    primitive: wgpu::PrimitiveState {
+                        topology: wgpu::PrimitiveTopology::TriangleList,
+                        // Ribbons and sprites are visible from both sides.
+                        cull_mode: None,
+                        ..Default::default()
+                    },
+                    depth_stencil: Some(wgpu::DepthStencilState {
+                        format: DEPTH_FORMAT,
+                        depth_write_enabled: Some(!blend),
+                        depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                        stencil: wgpu::StencilState::default(),
+                        bias: wgpu::DepthBiasState::default(),
+                    }),
+                    multisample: wgpu::MultisampleState::default(),
+                    multiview_mask: None,
+                    cache: None,
+                });
+            self.ribbon_pipelines.borrow_mut().insert(key, pipeline);
+        }
+        // Cloned handle: the caller holds the opaque and blend pipelines at
+        // once, which two RefCell borrows across a cache insert cannot do.
+        self.ribbon_pipelines.borrow()[&key].clone()
+    }
+
     fn ui_texture_group(&self, view: &wgpu::TextureView) -> wgpu::BindGroup {
         self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("ui 2d texture"),
@@ -4054,7 +4477,7 @@ impl Renderer {
     /// Draw every shadow cascade of the key directional light, one depth pass per cascade
     /// layer, using GPU instancing for static batches. The instance records are uploaded
     /// once and shared by all cascades; only the light view-projection changes per pass.
-    fn draw_shadows(&self, scene: &GpuScene, cascades: &CascadeSet) {
+    fn draw_shadows(&self, scene: &GpuScene, cascades: &CascadeSet, view: &View) {
         let mut batch_ranges: Vec<(u32, u32)> = Vec::with_capacity(scene.static_batches.len());
         let mut skinned_starts: Vec<u32> = Vec::with_capacity(scene.skinned_meshes.len());
         {
@@ -4068,11 +4491,27 @@ impl Renderer {
                     batch_ranges.push((0, 0));
                     continue;
                 }
+                // Only the LODGroup level the camera sees casts a shadow
+                // (both levels during a cross-fade; the depth pass has no
+                // dither, so a fading level casts in full until it switches).
+                let proj_y = vertical_projection_scale(&view.view_projection);
+                let lod_settings = self.lod_settings.get();
                 let first = scratch.len() as u32;
+                let mut count = 0u32;
                 for inst in &batch.instances {
-                    scratch.push(instance_record(inst.model, inst.lightmap_st, NO_SH));
+                    let visible = match inst.lod {
+                        Some(assignment) => {
+                            lod_weight(scene, assignment, view, proj_y, &lod_settings)
+                                .is_some_and(|w| w > 0.0)
+                        }
+                        None => true,
+                    };
+                    if visible {
+                        scratch.push(instance_record(inst.model, inst.lightmap_st, NO_SH, 1.0));
+                        count += 1;
+                    }
                 }
-                batch_ranges.push((first, batch.instances.len() as u32));
+                batch_ranges.push((first, count));
             }
             for mesh in &scene.skinned_meshes {
                 if mesh.layer != RenderLayer::World {
@@ -4080,7 +4519,7 @@ impl Renderer {
                     continue;
                 }
                 let first = scratch.len() as u32;
-                scratch.push(instance_record(mesh.model, mesh.lightmap_st, NO_SH));
+                scratch.push(instance_record(mesh.model, mesh.lightmap_st, NO_SH, 1.0));
                 skinned_starts.push(first);
             }
             self.upload_instances(&scratch);
@@ -5080,6 +5519,40 @@ fn probe_for_mesh(
     (None, NO_SH)
 }
 
+/// The fade weight an authored-LOD member draws with this frame: `Some(1.0)`
+/// for the chosen level, a fraction during a cross-fade, and `None` when its
+/// level is not chosen or the group is culled. With distance LOD disabled the
+/// highest level always shows (the automatic path's "draw everything at
+/// LOD 0" rule). Without the `world` feature there are no groups, so a tagged
+/// mesh (only constructible by hand) draws at full weight.
+#[cfg(feature = "world")]
+fn lod_weight(
+    scene: &GpuScene,
+    assignment: unity_render_core::LodAssignment,
+    view: &View,
+    proj_y: f32,
+    settings: &LodSettings,
+) -> Option<f32> {
+    if !settings.lod_enabled {
+        return (assignment.level == 0).then_some(1.0);
+    }
+    let group = scene.lod_groups.get(assignment.group)?;
+    let weights = unity_scene::components::evaluate_lod(group, view.eye, proj_y);
+    let weight = weights.weight_of(assignment.level);
+    (weight > 0.0).then_some(weight)
+}
+
+#[cfg(not(feature = "world"))]
+fn lod_weight(
+    _scene: &GpuScene,
+    _assignment: unity_render_core::LodAssignment,
+    _view: &View,
+    _proj_y: f32,
+    _settings: &LodSettings,
+) -> Option<f32> {
+    Some(1.0)
+}
+
 /// Decide which reproduction shader one draw pass uses.
 ///
 /// An explicit override wins outright. Otherwise the quality tier sets the baseline — lite at Low
@@ -5140,6 +5613,27 @@ pub struct GpuScene {
     /// the default fallback group. The draw path reads this to decide per pass whether the heavy
     /// PBR reproduction shader is allowed at all (see `Renderer::pass_shader_mode`).
     material_families: Vec<ShaderFamily>,
+    /// Each material's main-texture index (plus the trailing default's `None`),
+    /// for line/trail ribbon draws.
+    #[cfg(feature = "world")]
+    material_textures: Vec<Option<usize>>,
+    /// Authored LODGroups captured at upload (`world` feature).
+    #[cfg(feature = "world")]
+    lod_groups: Vec<unity_render_core::world::LodGroup>,
+    /// LineRenderers captured at upload.
+    #[cfg(feature = "world")]
+    lines: Vec<unity_render_core::world::Line>,
+    /// TrailRenderers captured at upload (settings; history is runtime state).
+    #[cfg(feature = "world")]
+    trails: Vec<unity_render_core::world::Trail>,
+    /// Caller-supplied trail histories, one per trail, initially empty: a
+    /// freshly loaded static scene has no motion history and draws no trails
+    /// until [`GpuScene::set_trail_history`] supplies points.
+    #[cfg(feature = "world")]
+    trail_histories: RefCell<Vec<Vec<unity_render_core::world::TrailPoint>>>,
+    /// SpriteRenderers captured at upload.
+    #[cfg(feature = "world")]
+    sprites: Vec<unity_render_core::world::Sprite>,
     /// One bind group per baked lightmap page, in page order; empty without the `world`
     /// feature or when the input carried no lightmaps.
     lightmap_groups: Vec<wgpu::BindGroup>,
@@ -5184,6 +5678,47 @@ pub struct GpuScene {
 }
 
 impl GpuScene {
+    /// How many authored LODGroups this scene carries.
+    #[cfg(feature = "world")]
+    pub fn lod_group_count(&self) -> usize {
+        self.lod_groups.len()
+    }
+
+    /// How many LineRenderers this scene carries.
+    #[cfg(feature = "world")]
+    pub fn line_count(&self) -> usize {
+        self.lines.len()
+    }
+
+    /// How many TrailRenderers this scene carries.
+    #[cfg(feature = "world")]
+    pub fn trail_count(&self) -> usize {
+        self.trails.len()
+    }
+
+    /// How many SpriteRenderers this scene carries.
+    #[cfg(feature = "world")]
+    pub fn sprite_count(&self) -> usize {
+        self.sprites.len()
+    }
+
+    /// Supply the position history of trail `index` for subsequent frames:
+    /// points in any order with their age in seconds (0 at the emitter/head).
+    /// This is the runtime half of a TrailRenderer — the loaded scene carries
+    /// only its settings, so a static world draws no trail until a caller
+    /// that moves the emitter feeds it history. Out-of-range indices are
+    /// ignored so a stale handle cannot panic the frame loop.
+    #[cfg(feature = "world")]
+    pub fn set_trail_history(
+        &self,
+        index: usize,
+        points: Vec<unity_render_core::world::TrailPoint>,
+    ) {
+        if let Some(history) = self.trail_histories.borrow_mut().get_mut(index) {
+            *history = points;
+        }
+    }
+
     /// How many baked lightmap pages this scene carries (usable or not).
     pub fn lightmap_page_count(&self) -> usize {
         self.lightmap_groups.len()
@@ -5352,6 +5887,8 @@ struct StaticInstance {
     lightmap_st: [f32; 4],
     /// Packed light-probe SH for this instance (`NO_SH` when lightmapped or probe-less).
     sh: ShRecord,
+    /// Authored LODGroup assignment, when this instance is a group member.
+    lod: Option<unity_render_core::LodAssignment>,
 }
 
 struct GpuStaticBatch {
@@ -5408,6 +5945,8 @@ struct GpuSkinnedMesh {
     /// Untransformed bounding sphere, kept so a moved root can recompute its world bounds.
     local_bounds: BoundingSphere,
     time: Cell<f32>,
+    /// Authored LODGroup assignment, when this mesh is a group member.
+    lod: Option<unity_render_core::LodAssignment>,
 }
 
 struct GpuSkinnedSubmesh {
@@ -5518,6 +6057,102 @@ mod tests {
             scene.meshes.push(primitives::make_mesh(kind, 0, m));
         }
         scene
+    }
+
+    /// Authored LODGroup levels select by screen height (only the chosen
+    /// level draws, culled below the last threshold), and line/trail/sprite
+    /// components draw as ribbons/quads — a trail only once history is fed.
+    #[cfg(feature = "world")]
+    #[test]
+    fn lod_group_and_ribbon_components_draw_by_distance() {
+        use unity_render_core::world::{
+            Curve, Gradient, Line, LodFadeMode, LodGroup, LodLevel, Sprite, Trail, TrailPoint,
+        };
+        let Ok(renderer) = Renderer::new() else {
+            return; // skip if no GPU adapter on CI
+        };
+        let mut scene = primitive_grid_scene(2, Primitive::Cube);
+        for (i, mesh) in scene.meshes.iter_mut().enumerate() {
+            mesh.transform = Mat4::identity();
+            mesh.lod = Some(unity_render_core::LodAssignment { group: 0, level: i });
+        }
+        scene.world.lod_groups.push(LodGroup {
+            center: [0.0; 3],
+            radius: 1.0,
+            levels: vec![
+                LodLevel {
+                    screen_relative_height: 0.5,
+                    fade_transition_width: 0.0,
+                },
+                LodLevel {
+                    screen_relative_height: 0.1,
+                    fade_transition_width: 0.0,
+                },
+            ],
+            fade_mode: LodFadeMode::None,
+            animate_cross_fading: false,
+        });
+        scene.world.lines.push(Line {
+            positions: vec![[-1.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
+            width_curve: Curve::constant(0.2),
+            gradient: Gradient::default(),
+            ..Default::default()
+        });
+        scene.world.trails.push(Trail {
+            width_curve: Curve::constant(0.2),
+            ..Default::default()
+        });
+        scene.world.sprites.push(Sprite {
+            color: [1.0, 0.0, 0.0, 1.0],
+            ..Default::default()
+        });
+        let gpu = renderer.upload(&scene).unwrap();
+        assert_eq!(gpu.lod_group_count(), 1);
+        assert_eq!(gpu.line_count(), 1);
+        assert_eq!(gpu.trail_count(), 1);
+        assert_eq!(gpu.sprite_count(), 1);
+
+        let camera = |distance: f32| Camera {
+            target: [0.0; 3],
+            yaw: 0.0,
+            pitch: 0.0,
+            distance,
+            fov: std::f32::consts::FRAC_PI_4,
+            near: 0.1,
+            far: 500.0,
+            ..Default::default()
+        };
+        // Near: LOD0 only; line + sprite draw, the history-less trail does not.
+        renderer.render(&gpu, &camera(3.0), 0.0, 64, 64).unwrap();
+        let stats = renderer.last_stats();
+        assert_eq!(stats.total_instances, 2);
+        assert_eq!(stats.drawn_instances, 1);
+        assert_eq!(stats.ribbon_draws, 2);
+
+        // Feeding trail history makes the trail draw too.
+        gpu.set_trail_history(
+            0,
+            vec![
+                TrailPoint {
+                    position: [0.0, 0.5, 0.0],
+                    age: 0.0,
+                },
+                TrailPoint {
+                    position: [-1.0, 0.5, 0.0],
+                    age: 0.5,
+                },
+            ],
+        );
+        renderer.render(&gpu, &camera(3.0), 0.0, 64, 64).unwrap();
+        assert_eq!(renderer.last_stats().ribbon_draws, 3);
+
+        // Farther: the coarser level takes over (still one instance).
+        renderer.render(&gpu, &camera(20.0), 0.0, 64, 64).unwrap();
+        assert_eq!(renderer.last_stats().drawn_instances, 1);
+
+        // Below the last level's height the group is culled entirely.
+        renderer.render(&gpu, &camera(100.0), 0.0, 64, 64).unwrap();
+        assert_eq!(renderer.last_stats().drawn_instances, 0);
     }
 
     /// The world snapshot must survive upload and pack into the shader block the same way.
@@ -5942,12 +6577,14 @@ mod tests {
     fn instance_records_carry_the_lightmap_scale_offset_and_sh() {
         let mut sh = NO_SH;
         sh[6] = [0.1, 0.2, 0.3, 1.0];
-        let record = instance_record(IDENTITY, [0.5, 0.25, 0.125, 0.75], sh);
+        let record = instance_record(IDENTITY, [0.5, 0.25, 0.125, 0.75], sh, 0.25);
         assert_eq!(&record[..16], &IDENTITY[..]);
         assert_eq!(&record[16..20], &[0.5, 0.25, 0.125, 0.75]);
         // The packed SH follows, last record (with the enabled flag) at the tail.
         assert_eq!(&record[20..44], &[0.0; 24]);
-        assert_eq!(&record[44..], &[0.1, 0.2, 0.3, 1.0]);
+        assert_eq!(&record[44..48], &[0.1, 0.2, 0.3, 1.0]);
+        // The LOD cross-fade weight rides at the tail.
+        assert_eq!(record[48], 0.25);
     }
 
     #[test]

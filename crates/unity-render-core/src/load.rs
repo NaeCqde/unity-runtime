@@ -215,6 +215,9 @@ fn load_bundle(name: &str, bytes: &[u8]) -> Result<RenderScene> {
     let mut renderer_objects = resolver.of_class(ids::MESH_RENDERER);
     renderer_objects.extend(resolver.of_class(ids::SKINNED_MESH_RENDERER));
 
+    // Renderer object -> the mesh it produced, so LODGroup membership (which
+    // references renderers) can tag meshes after loading.
+    let mut renderer_meshes: HashMap<(usize, i64), usize> = HashMap::new();
     for obj in &renderer_objects {
         let renderer = obj
             .typed::<Renderer>()
@@ -222,6 +225,7 @@ fn load_bundle(name: &str, bytes: &[u8]) -> Result<RenderScene> {
         if !renderer.enabled {
             continue;
         }
+        let before = out.meshes.len();
         match add_renderer(
             &resolver,
             &scene,
@@ -230,7 +234,11 @@ fn load_bundle(name: &str, bytes: &[u8]) -> Result<RenderScene> {
             &renderer,
             obj.file_index,
         ) {
-            Ok(()) => {}
+            Ok(()) => {
+                if out.meshes.len() > before {
+                    renderer_meshes.insert((obj.file_index, obj.path_id()), before);
+                }
+            }
             Err(e) => {
                 // A malformed renderer should not sink the whole scene; skip it and keep going.
                 eprintln!("unity-render: skipping renderer {}: {e:#}", obj.path_id());
@@ -247,6 +255,12 @@ fn load_bundle(name: &str, bytes: &[u8]) -> Result<RenderScene> {
     // Scene-wide lighting and atmosphere: every Light component plus the single RenderSettings.
     #[cfg(feature = "world")]
     add_world(&resolver, &mut out, &mut cache);
+
+    // World renderer components: LODGroups, lines, trails and sprites.
+    #[cfg(feature = "world")]
+    add_components(&resolver, &mut out, &mut cache, &renderer_meshes);
+    #[cfg(not(feature = "world"))]
+    let _ = &renderer_meshes;
 
     Ok(out)
 }
@@ -308,6 +322,7 @@ fn add_renderer(
             // A synthesized primitive has no second UV set, so it is never lightmapped.
             uv2: Vec::new(),
             lightmap: None,
+            lod: None,
         });
         return Ok(());
     }
@@ -459,6 +474,7 @@ fn add_renderer(
         layer: game_object_layer(resolver, renderer.game_object, from_file),
         uv2,
         lightmap,
+        lod: None,
     });
     Ok(())
 }
@@ -1591,6 +1607,252 @@ fn resolve_sprite_texture(
         (Some(idx), uv_min, uv_max)
     } else {
         (None, [0.0, 0.0], [1.0, 1.0])
+    }
+}
+
+/// Extract the world renderer components: `LODGroup`s (tagging their member
+/// meshes), `LineRenderer`s, `TrailRenderer`s and `SpriteRenderer`s.
+/// `renderer_meshes` maps a renderer object `(file, path id)` to the index of
+/// the mesh it produced, which is how a group's renderer references find
+/// their meshes. A malformed component is skipped, never fatal.
+#[cfg(feature = "world")]
+fn add_components(
+    resolver: &Resolver<'_>,
+    out: &mut RenderScene,
+    cache: &mut LoadCache,
+    renderer_meshes: &HashMap<(usize, i64), usize>,
+) {
+    use unity_asset_model::classes::curves::{AnimationCurve, Gradient};
+    use unity_asset_model::classes::line_renderer::LineRenderer;
+    use unity_asset_model::classes::lod_group::LodGroup as UnityLodGroup;
+    use unity_asset_model::classes::sprite::Sprite as UnitySprite;
+    use unity_asset_model::classes::sprite_renderer::SpriteRenderer;
+    use unity_asset_model::classes::trail_renderer::TrailRenderer;
+
+    fn curve(c: &AnimationCurve) -> crate::world::Curve {
+        crate::world::Curve {
+            keys: c
+                .keys
+                .iter()
+                .map(|k| [k.time, k.value, k.in_slope, k.out_slope])
+                .collect(),
+        }
+    }
+    fn gradient(g: &Gradient) -> crate::world::Gradient {
+        crate::world::Gradient {
+            color_keys: g
+                .color_keys
+                .iter()
+                .map(|(t, c)| (*t, [c.r, c.g, c.b]))
+                .collect(),
+            alpha_keys: g.alpha_keys.clone(),
+            fixed: g.mode == unity_asset_model::classes::curves::gradient_mode::FIXED,
+        }
+    }
+    // The material a component draws with (the first slot) and its tint; a
+    // missing/null material is the scene's trailing default slot, white.
+    fn component_material(
+        resolver: &Resolver<'_>,
+        out: &mut RenderScene,
+        cache: &mut LoadCache,
+        materials: &[unity_asset_model::types::PPtr],
+        from_file: usize,
+    ) -> (usize, [f32; 4]) {
+        match materials.first() {
+            Some(p) if !p.is_null() => match add_material(resolver, out, cache, p, from_file) {
+                Ok(index) => {
+                    let tint = out
+                        .materials
+                        .get(index)
+                        .map(|m| m.color)
+                        .unwrap_or([1.0; 4]);
+                    (index, tint)
+                }
+                Err(_) => (out.materials.len(), [1.0; 4]),
+            },
+            _ => (out.materials.len(), [1.0; 4]),
+        }
+    }
+
+    // LODGroups first: they tag meshes that are already loaded.
+    for obj in resolver.of_class(ids::LOD_GROUP) {
+        let group = match obj.typed::<UnityLodGroup>() {
+            Ok(g) if g.enabled && !g.lods.is_empty() => g,
+            _ => continue,
+        };
+        let group_index = out.world.lod_groups.len();
+        let transform = world_matrix(resolver, group.game_object, obj.file_index)
+            .unwrap_or_else(|_| Mat4::identity());
+        let center = match group.local_reference_point {
+            Some(p) => transform.transform_point([p.x, p.y, p.z]),
+            None => transform.transform_point([0.0, 0.0, 0.0]),
+        };
+        // Radius from the member meshes' world bounds when they loaded (the
+        // authored m_Size is a diameter in local space, scaled by the
+        // transform); the larger of the two keeps screen height honest for
+        // groups whose members sit away from the reference point.
+        let mut radius = group.size.map(|s| s * 0.5).unwrap_or(0.0);
+        let axis_scale = [
+            crate::math::length([transform.0[0], transform.0[1], transform.0[2]]),
+            crate::math::length([transform.0[4], transform.0[5], transform.0[6]]),
+            crate::math::length([transform.0[8], transform.0[9], transform.0[10]]),
+        ];
+        radius *= axis_scale[0]
+            .max(axis_scale[1])
+            .max(axis_scale[2])
+            .max(1e-6);
+        for (level, lod) in group.lods.iter().enumerate() {
+            for renderer_ptr in &lod.renderers {
+                let Some(target) = resolver.resolve_opt(obj.file_index, *renderer_ptr) else {
+                    continue;
+                };
+                let Some(&mesh_index) = renderer_meshes.get(&(target.file_index, target.path_id()))
+                else {
+                    continue;
+                };
+                if let Some(mesh) = out.meshes.get_mut(mesh_index) {
+                    if mesh.lod.is_none() {
+                        mesh.lod = Some(crate::model::LodAssignment {
+                            group: group_index,
+                            level,
+                        });
+                    }
+                    let bounds = mesh.local_bounds().transformed(&mesh.transform);
+                    let reach = crate::math::length(crate::math::sub(bounds.center, center))
+                        + bounds.radius;
+                    radius = radius.max(reach);
+                }
+            }
+        }
+        out.world.lod_groups.push(crate::world::LodGroup {
+            center,
+            radius: radius.max(1e-4),
+            levels: group
+                .lods
+                .iter()
+                .map(|lod| crate::world::LodLevel {
+                    screen_relative_height: lod.screen_relative_height,
+                    fade_transition_width: lod.fade_transition_width,
+                })
+                .collect(),
+            fade_mode: crate::world::LodFadeMode::from_unity(group.fade_mode),
+            animate_cross_fading: group.animate_cross_fading,
+        });
+    }
+
+    for obj in resolver.of_class(ids::LINE_RENDERER) {
+        let line = match obj.typed::<LineRenderer>() {
+            Ok(l) if l.enabled => l,
+            _ => continue,
+        };
+        let (material, tint) =
+            component_material(resolver, out, cache, &line.materials, obj.file_index);
+        out.world.lines.push(crate::world::Line {
+            positions: line.positions.iter().map(|p| [p.x, p.y, p.z]).collect(),
+            use_world_space: line.use_world_space,
+            loop_: line.loop_,
+            width_curve: curve(&line.width_curve),
+            width_multiplier: line.width_multiplier,
+            gradient: gradient(&line.color_gradient),
+            alignment: crate::world::RibbonAlignment::from_unity(line.parameters.alignment),
+            texture_mode: crate::world::RibbonTextureMode::from_unity(line.parameters.texture_mode),
+            texture_scale: [
+                line.parameters.texture_scale.x,
+                line.parameters.texture_scale.y,
+            ],
+            num_corner_vertices: line.parameters.num_corner_vertices,
+            num_cap_vertices: line.parameters.num_cap_vertices,
+            material,
+            tint,
+            transform: world_matrix(resolver, line.game_object, obj.file_index)
+                .unwrap_or_else(|_| Mat4::identity()),
+        });
+    }
+
+    for obj in resolver.of_class(ids::TRAIL_RENDERER) {
+        let trail = match obj.typed::<TrailRenderer>() {
+            Ok(t) if t.enabled => t,
+            _ => continue,
+        };
+        let (material, tint) =
+            component_material(resolver, out, cache, &trail.materials, obj.file_index);
+        out.world.trails.push(crate::world::Trail {
+            time: trail.time,
+            min_vertex_distance: trail.min_vertex_distance,
+            emitting: trail.emitting,
+            width_curve: curve(&trail.width_curve),
+            width_multiplier: trail.width_multiplier,
+            gradient: gradient(&trail.color_gradient),
+            alignment: crate::world::RibbonAlignment::from_unity(trail.parameters.alignment),
+            texture_mode: crate::world::RibbonTextureMode::from_unity(
+                trail.parameters.texture_mode,
+            ),
+            texture_scale: [
+                trail.parameters.texture_scale.x,
+                trail.parameters.texture_scale.y,
+            ],
+            num_corner_vertices: trail.parameters.num_corner_vertices,
+            num_cap_vertices: trail.parameters.num_cap_vertices,
+            material,
+            tint,
+            transform: world_matrix(resolver, trail.game_object, obj.file_index)
+                .unwrap_or_else(|_| Mat4::identity()),
+        });
+    }
+
+    for obj in resolver.of_class(ids::SPRITE_RENDERER) {
+        let renderer = match obj.typed::<SpriteRenderer>() {
+            Ok(r) if r.enabled => r,
+            _ => continue,
+        };
+        let Some(sprite_ptr) = renderer.sprite.filter(|p| !p.is_null()) else {
+            continue; // no sprite assigned: Unity draws nothing
+        };
+        let sprite = match resolver.typed::<UnitySprite>(obj.file_index, sprite_ptr) {
+            Ok(s) => s,
+            Err(_) => continue,
+        };
+        let sprite_file = resolver
+            .resolve_opt(obj.file_index, sprite_ptr)
+            .map(|o| o.file_index)
+            .unwrap_or(obj.file_index);
+        let (texture, uv_min, uv_max) =
+            resolve_sprite_texture(resolver, out, cache, sprite_file, &sprite);
+        let (material, tint) =
+            component_material(resolver, out, cache, &renderer.materials, obj.file_index);
+        let ppu = if sprite.pixels_to_units > 0.0 {
+            sprite.pixels_to_units
+        } else {
+            100.0
+        };
+        out.world.sprites.push(crate::world::Sprite {
+            transform: world_matrix(resolver, renderer.game_object, obj.file_index)
+                .unwrap_or_else(|_| Mat4::identity()),
+            color: [
+                renderer.color.r * tint[0],
+                renderer.color.g * tint[1],
+                renderer.color.b * tint[2],
+                renderer.color.a * tint[3],
+            ],
+            flip_x: renderer.flip_x,
+            flip_y: renderer.flip_y,
+            draw_mode: crate::world::SpriteDrawMode::from_unity(renderer.draw_mode),
+            size: [renderer.size.x, renderer.size.y],
+            adaptive_mode_threshold: renderer.adaptive_mode_threshold,
+            sorting_order: renderer.sorting_order.unwrap_or(0),
+            texture,
+            uv_min,
+            uv_max,
+            sprite_size: [sprite.rect.width / ppu, sprite.rect.height / ppu],
+            pivot: [sprite.pivot.x, sprite.pivot.y],
+            border: [
+                sprite.border.x / ppu,
+                sprite.border.y / ppu,
+                sprite.border.z / ppu,
+                sprite.border.w / ppu,
+            ],
+            material,
+        });
     }
 }
 

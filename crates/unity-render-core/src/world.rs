@@ -591,6 +591,15 @@ pub struct WorldLights {
     pub cubemaps: Vec<CubeTexture>,
     /// The baked light probes for dynamic objects.
     pub light_probes: LightProbes,
+    /// Authored `LODGroup`s; meshes name theirs through
+    /// [`crate::model::LodAssignment`].
+    pub lod_groups: Vec<LodGroup>,
+    /// `LineRenderer`s.
+    pub lines: Vec<Line>,
+    /// `TrailRenderer`s (settings only; history is runtime state).
+    pub trails: Vec<Trail>,
+    /// `SpriteRenderer`s.
+    pub sprites: Vec<Sprite>,
 }
 
 impl WorldLights {
@@ -630,6 +639,11 @@ impl WorldLights {
             .or_else(|| contributing.clone().next())
     }
 
+    /// Whether the scene carries any line/trail/sprite component to draw.
+    pub fn has_components(&self) -> bool {
+        !self.lines.is_empty() || !self.trails.is_empty() || !self.sprites.is_empty()
+    }
+
     /// Whether any lightmap page can shade a mesh.
     pub fn has_lightmaps(&self) -> bool {
         self.lightmaps.iter().any(Lightmap::is_usable)
@@ -650,6 +664,446 @@ impl WorldLights {
     /// Whether the scene carries baked light probes for dynamic objects.
     pub fn has_light_probes(&self) -> bool {
         self.light_probes.is_usable()
+    }
+}
+
+/// A width curve over `0..=1`: `(time, value, in_slope, out_slope)` keys, the
+/// render-scene form of Unity's serialized `AnimationCurve`. Evaluation is the
+/// same cubic Hermite the asset layer performs; it is duplicated here in plain
+/// arrays so the scene model carries no asset-layer types.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Curve {
+    /// Keyframes in time order.
+    pub keys: Vec<[f32; 4]>,
+}
+
+impl Default for Curve {
+    fn default() -> Curve {
+        Curve::constant(1.0)
+    }
+}
+
+impl Curve {
+    /// A curve holding `value` across the whole range.
+    pub fn constant(value: f32) -> Curve {
+        Curve {
+            keys: vec![[0.0, value, 0.0, 0.0], [1.0, value, 0.0, 0.0]],
+        }
+    }
+
+    /// Evaluate at `t`, clamped to the key range (width curves are only ever
+    /// sampled inside `0..=1`).
+    pub fn evaluate(&self, t: f32) -> f32 {
+        let (first, last) = match (self.keys.first(), self.keys.last()) {
+            (Some(f), Some(l)) => (*f, *l),
+            _ => return 0.0,
+        };
+        if self.keys.len() == 1 || t <= first[0] {
+            return first[1];
+        }
+        if t >= last[0] {
+            return last[1];
+        }
+        let mut seg = 0;
+        while seg + 1 < self.keys.len() && self.keys[seg + 1][0] < t {
+            seg += 1;
+        }
+        let (a, b) = (self.keys[seg], self.keys[seg + 1]);
+        let dt = b[0] - a[0];
+        if dt <= 0.0 {
+            return b[1];
+        }
+        if !a[3].is_finite() || !b[2].is_finite() {
+            return a[1];
+        }
+        let u = (t - a[0]) / dt;
+        let u2 = u * u;
+        let u3 = u2 * u;
+        (2.0 * u3 - 3.0 * u2 + 1.0) * a[1]
+            + (u3 - 2.0 * u2 + u) * dt * a[3]
+            + (-2.0 * u3 + 3.0 * u2) * b[1]
+            + (u3 - u2) * dt * b[2]
+    }
+}
+
+/// A colour gradient over `0..=1`, the render-scene form of Unity's serialized
+/// `Gradient`: colour and alpha keys interpolate independently.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Gradient {
+    /// `(time, rgb)` colour keys.
+    pub color_keys: Vec<(f32, [f32; 3])>,
+    /// `(time, alpha)` keys.
+    pub alpha_keys: Vec<(f32, f32)>,
+    /// Stepped (`GradientMode.Fixed`) instead of blended.
+    pub fixed: bool,
+}
+
+impl Default for Gradient {
+    fn default() -> Gradient {
+        Gradient {
+            color_keys: vec![(0.0, [1.0; 3]), (1.0, [1.0; 3])],
+            alpha_keys: vec![(0.0, 1.0), (1.0, 1.0)],
+            fixed: false,
+        }
+    }
+}
+
+impl Gradient {
+    /// Evaluate at `t` (clamped to `0..=1`) as RGBA.
+    pub fn evaluate(&self, t: f32) -> [f32; 4] {
+        let t = t.clamp(0.0, 1.0);
+        let rgb = sample_gradient_keys(&self.color_keys, t, self.fixed);
+        let a = sample_gradient_keys(
+            &self
+                .alpha_keys
+                .iter()
+                .map(|(time, a)| (*time, [*a, 0.0, 0.0]))
+                .collect::<Vec<_>>(),
+            t,
+            self.fixed,
+        );
+        [rgb[0], rgb[1], rgb[2], a[0]]
+    }
+}
+
+fn sample_gradient_keys(keys: &[(f32, [f32; 3])], t: f32, fixed: bool) -> [f32; 3] {
+    let (first, last) = match (keys.first(), keys.last()) {
+        (Some(f), Some(l)) => (*f, *l),
+        _ => return [1.0; 3],
+    };
+    if keys.len() == 1 || t <= first.0 {
+        return first.1;
+    }
+    if t >= last.0 {
+        return last.1;
+    }
+    let mut seg = 0;
+    while seg + 1 < keys.len() && keys[seg + 1].0 < t {
+        seg += 1;
+    }
+    let (a, b) = (keys[seg], keys[seg + 1]);
+    if fixed {
+        return a.1;
+    }
+    let span = b.0 - a.0;
+    let u = if span > 0.0 { (t - a.0) / span } else { 1.0 };
+    [
+        a.1[0] + (b.1[0] - a.1[0]) * u,
+        a.1[1] + (b.1[1] - a.1[1]) * u,
+        a.1[2] + (b.1[2] - a.1[2]) * u,
+    ]
+}
+
+/// How a [`LodGroup`] switches levels (Unity `LODFadeMode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LodFadeMode {
+    /// Instant switch.
+    #[default]
+    None,
+    /// Adjacent levels cross-fade (dithered for opaque surfaces).
+    CrossFade,
+    /// SpeedTree cross-fade; rendered as [`Self::CrossFade`] here.
+    SpeedTree,
+}
+
+impl LodFadeMode {
+    /// Map Unity's serialized `m_FadeMode`.
+    pub fn from_unity(value: i32) -> LodFadeMode {
+        use unity_asset_model::classes::lod_group::fade_mode;
+        match value {
+            fade_mode::CROSS_FADE => LodFadeMode::CrossFade,
+            fade_mode::SPEED_TREE => LodFadeMode::SpeedTree,
+            _ => LodFadeMode::None,
+        }
+    }
+
+    /// Whether levels blend instead of switching instantly.
+    pub fn cross_fades(self) -> bool {
+        matches!(self, LodFadeMode::CrossFade | LodFadeMode::SpeedTree)
+    }
+}
+
+/// One level of a [`LodGroup`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LodLevel {
+    /// The level is chosen while the group's screen-height fraction is at
+    /// least this (the last level's value is the cull threshold).
+    pub screen_relative_height: f32,
+    /// Cross-fade band as a fraction of the transition height.
+    pub fade_transition_width: f32,
+}
+
+/// A `LODGroup`: authored levels of detail over meshes tagged with
+/// [`crate::model::LodAssignment`]. The renderer asks `unity-scene` which level
+/// a camera sees and draws only that level's meshes; this is only the data.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct LodGroup {
+    /// World-space reference point screen height is measured from.
+    pub center: [f32; 3],
+    /// World-space radius of the group (half its size, or the member bounds).
+    pub radius: f32,
+    /// Levels, highest detail first.
+    pub levels: Vec<LodLevel>,
+    /// How levels switch.
+    pub fade_mode: LodFadeMode,
+    /// `m_AnimateCrossFading` (time-based fade; the renderer fades by screen
+    /// height, which is the same band without the clock).
+    pub animate_cross_fading: bool,
+}
+
+/// Ribbon alignment (Unity `LineAlignment`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RibbonAlignment {
+    /// Face the camera.
+    #[default]
+    View,
+    /// Lie in the transform's XY plane.
+    TransformZ,
+    /// Built in local space (rendered as [`Self::TransformZ`]).
+    Local,
+}
+
+impl RibbonAlignment {
+    /// Map Unity's serialized `alignment`.
+    pub fn from_unity(value: i32) -> RibbonAlignment {
+        use unity_asset_model::classes::ribbon::line_alignment;
+        match value {
+            line_alignment::TRANSFORM_Z => RibbonAlignment::TransformZ,
+            line_alignment::LOCAL => RibbonAlignment::Local,
+            _ => RibbonAlignment::View,
+        }
+    }
+}
+
+/// Ribbon texture mapping (Unity `LineTextureMode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RibbonTextureMode {
+    /// `u` runs `0..=1` along the whole ribbon.
+    #[default]
+    Stretch,
+    /// `u` repeats by length.
+    Tile,
+    /// `u` distributed evenly per segment.
+    DistributePerSegment,
+    /// The texture repeats on every segment.
+    RepeatPerSegment,
+    /// `u` by length, stable under edits (rendered as [`Self::Tile`]).
+    Static,
+}
+
+impl RibbonTextureMode {
+    /// Map Unity's serialized `textureMode`.
+    pub fn from_unity(value: i32) -> RibbonTextureMode {
+        use unity_asset_model::classes::ribbon::line_texture_mode;
+        match value {
+            line_texture_mode::TILE => RibbonTextureMode::Tile,
+            line_texture_mode::DISTRIBUTE_PER_SEGMENT => RibbonTextureMode::DistributePerSegment,
+            line_texture_mode::REPEAT_PER_SEGMENT => RibbonTextureMode::RepeatPerSegment,
+            line_texture_mode::STATIC => RibbonTextureMode::Static,
+            _ => RibbonTextureMode::Stretch,
+        }
+    }
+}
+
+/// A `LineRenderer`: a ribbon through fixed points. Evaluation (the
+/// camera-facing geometry) lives in `unity-scene`; this is the data.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Line {
+    /// The points, world-space when `use_world_space`, else transform-local.
+    pub positions: Vec<[f32; 3]>,
+    /// Whether `positions` are already world-space.
+    pub use_world_space: bool,
+    /// Connect the last point back to the first.
+    pub loop_: bool,
+    /// Width along the line.
+    pub width_curve: Curve,
+    /// Overall width multiplier.
+    pub width_multiplier: f32,
+    /// Vertex colour along the line.
+    pub gradient: Gradient,
+    /// Ribbon alignment.
+    pub alignment: RibbonAlignment,
+    /// Texture mapping.
+    pub texture_mode: RibbonTextureMode,
+    /// Texture scale (`u` repeat factor, `v` scale).
+    pub texture_scale: [f32; 2],
+    /// Corner smoothing vertices (approximated by miter joins).
+    pub num_corner_vertices: i32,
+    /// End-cap vertices (approximated by extending the ends).
+    pub num_cap_vertices: i32,
+    /// Index into [`crate::RenderScene::materials`].
+    pub material: usize,
+    /// Material tint, multiplied into the vertex colour at evaluation.
+    pub tint: [f32; 4],
+    /// Local-to-world matrix of the owning transform.
+    pub transform: crate::math::Mat4,
+}
+
+impl Default for Line {
+    fn default() -> Line {
+        Line {
+            positions: Vec::new(),
+            use_world_space: true,
+            loop_: false,
+            width_curve: Curve::default(),
+            width_multiplier: 1.0,
+            gradient: Gradient::default(),
+            alignment: RibbonAlignment::default(),
+            texture_mode: RibbonTextureMode::default(),
+            texture_scale: [1.0, 1.0],
+            num_corner_vertices: 0,
+            num_cap_vertices: 0,
+            material: 0,
+            tint: [1.0; 4],
+            transform: crate::math::Mat4::identity(),
+        }
+    }
+}
+
+/// One recorded point of a trail's history, supplied by the caller at runtime
+/// (a loaded scene starts with none: a static world has no motion history).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TrailPoint {
+    /// World-space position when recorded.
+    pub position: [f32; 3],
+    /// Age in seconds (0 at the head/emitter, growing toward the tail).
+    pub age: f32,
+}
+
+/// A `TrailRenderer`: ribbon settings plus the emitter transform. The history
+/// itself is runtime state the renderer is fed (`set_trail_history`), so a
+/// freshly loaded trail draws nothing until points are supplied.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Trail {
+    /// How long a point lives, in seconds.
+    pub time: f32,
+    /// A new point is recorded only after moving this far.
+    pub min_vertex_distance: f32,
+    /// Whether the emitter records new points.
+    pub emitting: bool,
+    /// Width from head to tail.
+    pub width_curve: Curve,
+    /// Overall width multiplier.
+    pub width_multiplier: f32,
+    /// Vertex colour from head to tail.
+    pub gradient: Gradient,
+    /// Ribbon alignment.
+    pub alignment: RibbonAlignment,
+    /// Texture mapping.
+    pub texture_mode: RibbonTextureMode,
+    /// Texture scale.
+    pub texture_scale: [f32; 2],
+    /// Corner smoothing vertices (approximated by miter joins).
+    pub num_corner_vertices: i32,
+    /// End-cap vertices (approximated by extending the ends).
+    pub num_cap_vertices: i32,
+    /// Index into [`crate::RenderScene::materials`].
+    pub material: usize,
+    /// Material tint, multiplied into the vertex colour at evaluation.
+    pub tint: [f32; 4],
+    /// Local-to-world matrix of the emitter transform (its translation is the
+    /// head position a caller seeds history from).
+    pub transform: crate::math::Mat4,
+}
+
+impl Default for Trail {
+    fn default() -> Trail {
+        Trail {
+            time: 5.0,
+            min_vertex_distance: 0.1,
+            emitting: true,
+            width_curve: Curve::default(),
+            width_multiplier: 1.0,
+            gradient: Gradient::default(),
+            alignment: RibbonAlignment::default(),
+            texture_mode: RibbonTextureMode::default(),
+            texture_scale: [1.0, 1.0],
+            num_corner_vertices: 0,
+            num_cap_vertices: 0,
+            material: 0,
+            tint: [1.0; 4],
+            transform: crate::math::Mat4::identity(),
+        }
+    }
+}
+
+/// Sprite draw mode (Unity `SpriteDrawMode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SpriteDrawMode {
+    /// Scale with the transform at the sprite's own size.
+    #[default]
+    Simple,
+    /// 9-slice to [`Sprite::size`].
+    Sliced,
+    /// Tile to [`Sprite::size`].
+    Tiled,
+}
+
+impl SpriteDrawMode {
+    /// Map Unity's serialized `m_DrawMode`.
+    pub fn from_unity(value: i32) -> SpriteDrawMode {
+        use unity_asset_model::classes::sprite_renderer::draw_mode;
+        match value {
+            draw_mode::SLICED => SpriteDrawMode::Sliced,
+            draw_mode::TILED => SpriteDrawMode::Tiled,
+            _ => SpriteDrawMode::Simple,
+        }
+    }
+}
+
+/// A `SpriteRenderer`: a sprite quad in the transform's XY plane.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Sprite {
+    /// Local-to-world matrix (the quad faces local +Z, as Unity orients it).
+    pub transform: crate::math::Mat4,
+    /// Tint (`m_Color` times the material tint).
+    pub color: [f32; 4],
+    /// Mirror horizontally.
+    pub flip_x: bool,
+    /// Mirror vertically.
+    pub flip_y: bool,
+    /// Draw mode.
+    pub draw_mode: SpriteDrawMode,
+    /// World size for sliced/tiled modes.
+    pub size: [f32; 2],
+    /// Adaptive tiling threshold.
+    pub adaptive_mode_threshold: f32,
+    /// Sorting order within the transparent pass.
+    pub sorting_order: i32,
+    /// Index into [`crate::RenderScene::textures`], when decoded.
+    pub texture: Option<usize>,
+    /// UV bounds inside the texture (bottom-left origin, as Unity stores them).
+    pub uv_min: [f32; 2],
+    pub uv_max: [f32; 2],
+    /// The sprite's size in world units (pixels / pixels-per-unit).
+    pub sprite_size: [f32; 2],
+    /// Normalized pivot.
+    pub pivot: [f32; 2],
+    /// 9-slice border in world units `[left, bottom, right, top]`.
+    pub border: [f32; 4],
+    /// Index into [`crate::RenderScene::materials`].
+    pub material: usize,
+}
+
+impl Default for Sprite {
+    fn default() -> Sprite {
+        Sprite {
+            transform: crate::math::Mat4::identity(),
+            color: [1.0; 4],
+            flip_x: false,
+            flip_y: false,
+            draw_mode: SpriteDrawMode::default(),
+            size: [1.0, 1.0],
+            adaptive_mode_threshold: 0.5,
+            sorting_order: 0,
+            texture: None,
+            uv_min: [0.0, 0.0],
+            uv_max: [1.0, 1.0],
+            sprite_size: [1.0, 1.0],
+            pivot: [0.5, 0.5],
+            border: [0.0; 4],
+            material: 0,
+        }
     }
 }
 

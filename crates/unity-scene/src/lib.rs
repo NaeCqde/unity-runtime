@@ -15,6 +15,8 @@
 //! `unity-render-core`. This crate sits between the two and depends only on them.
 
 pub mod anim;
+#[cfg(feature = "world")]
+pub mod components;
 pub mod framing;
 #[cfg(feature = "world")]
 pub mod probes;

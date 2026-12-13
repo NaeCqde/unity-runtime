@@ -70,6 +70,12 @@ pub const FOVEATE_COMPOSITE: &str = include_str!("foveate_composite.wgsl");
 /// The native-resolution 2D UI overlay shader (`ui_2d.wgsl`).
 pub const UI_2D: &str = include_str!("ui_2d.wgsl");
 
+/// The world-component ribbon/quad shader (`ribbon.wgsl`): LineRenderer and
+/// TrailRenderer ribbons plus SpriteRenderer quads, evaluated per frame by
+/// `unity-scene`. Only compiled with the `world` feature.
+#[cfg(feature = "world")]
+pub const RIBBON: &str = include_str!("ribbon.wgsl");
+
 /// Legacy alias for the PBR shader source.
 pub const SAMPLE: &str = PBR;
 

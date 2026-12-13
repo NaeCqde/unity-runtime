@@ -172,6 +172,8 @@ struct InstanceIn {
     @location(16) sh4: vec4<f32>,
     @location(17) sh5: vec4<f32>,
     @location(18) sh6: vec4<f32>,
+    // LOD cross-fade weight in x (1 = fully shown).
+    @location(19) fade: vec4<f32>,
 };
 
 struct VsIn {
@@ -207,6 +209,7 @@ struct VsOut {
     @location(9) sh4: vec4<f32>,
     @location(10) sh5: vec4<f32>,
     @location(11) sh6: vec4<f32>,
+    @location(12) fade: f32,
 };
 
 
@@ -243,6 +246,7 @@ fn vs_static(in: VsIn, inst: InstanceIn) -> VsOut {
     out.sh4 = inst.sh4;
     out.sh5 = inst.sh5;
     out.sh6 = inst.sh6;
+    out.fade = inst.fade.x;
     return out;
 }
 
@@ -277,6 +281,7 @@ fn vs_skinned(in: VsInSkinned, inst: InstanceIn) -> VsOut {
     out.sh4 = inst.sh4;
     out.sh5 = inst.sh5;
     out.sh6 = inst.sh6;
+    out.fade = inst.fade.x;
     return out;
 }
 
@@ -370,7 +375,16 @@ fn fresnel_schlick(cos_theta: f32, f0: vec3<f32>) -> vec3<f32> {
 
 @fragment
 fn fs(in: VsOut) -> @location(0) vec4<f32> {
-    let base = mat.tint * textureSample(base_tex, base_sampler, in.uv);
+    // Authored LODGroup cross-fade: opaque surfaces dither by screen position
+    // (Unity's cross-fade), transparent ones fade by alpha below.
+    if (in.fade < 0.999 && mat.emission.w < 0.5) {
+        let hash = fract(sin(dot(floor(in.clip.xy), vec2<f32>(12.9898, 78.233))) * 43758.5453);
+        if (hash > in.fade) {
+            discard;
+        }
+    }
+    var base = mat.tint * textureSample(base_tex, base_sampler, in.uv);
+    base.a = base.a * in.fade;
     if (mat.params.x > 0.5 && base.a < mat.params.y) {
         discard;
     }

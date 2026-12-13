@@ -78,9 +78,14 @@ impl RenderScene {
         )
     }
 
-    /// Whether the scene has no drawable meshes and no uGUI canvases.
+    /// Whether the scene has no drawable meshes, no uGUI canvases and (under the
+    /// `world` feature) no line/trail/sprite components.
     pub fn is_empty(&self) -> bool {
-        self.meshes.is_empty() && self.ugui.is_empty()
+        #[cfg(feature = "world")]
+        let no_components = !self.world.has_components();
+        #[cfg(not(feature = "world"))]
+        let no_components = true;
+        self.meshes.is_empty() && self.ugui.is_empty() && no_components
     }
 
     /// Merge another scene into this one, placing everything it holds at `placement`.
@@ -175,6 +180,48 @@ impl RenderScene {
                 .tetrahedra
                 .append(&mut other.world.light_probes.tetrahedra);
         }
+        // The world components merge like the probes: material/texture indices renumber,
+        // transforms and world-space points move with the placement, and LOD group
+        // indices shift by the groups already here.
+        #[cfg(feature = "world")]
+        let lod_offset = self.world.lod_groups.len();
+        #[cfg(feature = "world")]
+        {
+            let axis_scale = [
+                crate::math::length([placement.0[0], placement.0[1], placement.0[2]]),
+                crate::math::length([placement.0[4], placement.0[5], placement.0[6]]),
+                crate::math::length([placement.0[8], placement.0[9], placement.0[10]]),
+            ];
+            let max_scale = axis_scale[0].max(axis_scale[1]).max(axis_scale[2]);
+            for group in &mut other.world.lod_groups {
+                group.center = placement.transform_point(group.center);
+                group.radius *= max_scale;
+            }
+            self.world.lod_groups.append(&mut other.world.lod_groups);
+            for line in &mut other.world.lines {
+                line.material += material_offset;
+                if line.use_world_space {
+                    for position in &mut line.positions {
+                        *position = placement.transform_point(*position);
+                    }
+                }
+                line.transform = placement.mul(&line.transform);
+            }
+            self.world.lines.append(&mut other.world.lines);
+            for trail in &mut other.world.trails {
+                trail.material += material_offset;
+                trail.transform = placement.mul(&trail.transform);
+            }
+            self.world.trails.append(&mut other.world.trails);
+            for sprite in &mut other.world.sprites {
+                sprite.material += material_offset;
+                if let Some(texture) = &mut sprite.texture {
+                    *texture += texture_offset;
+                }
+                sprite.transform = placement.mul(&sprite.transform);
+            }
+            self.world.sprites.append(&mut other.world.sprites);
+        }
         for mesh in &mut other.meshes {
             for submesh in &mut mesh.submeshes {
                 submesh.material += material_offset;
@@ -182,6 +229,10 @@ impl RenderScene {
             #[cfg(feature = "world")]
             if let Some(assignment) = &mut mesh.lightmap {
                 assignment.index += lightmap_offset;
+            }
+            #[cfg(feature = "world")]
+            if let Some(assignment) = &mut mesh.lod {
+                assignment.group += lod_offset;
             }
             mesh.transform = placement.mul(&mesh.transform);
         }
@@ -278,6 +329,21 @@ pub struct RenderMesh {
     /// `m_LightmapScaleOffset`; `None` when the renderer was not lightmapped. Only populated
     /// under the `world` feature, which is also where the pages themselves live.
     pub lightmap: Option<LightmapAssignment>,
+    /// The authored `LODGroup` level this mesh belongs to, when it is a member of one. Only
+    /// populated under the `world` feature, which is also where the groups themselves live;
+    /// a member mesh is drawn only while its level is the group's chosen level, instead of
+    /// the renderer's automatic distance-LOD simplification.
+    pub lod: Option<LodAssignment>,
+}
+
+/// A mesh's authored-LOD assignment: which group (index into the world data's
+/// `lod_groups`) and which level of it this mesh draws at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LodAssignment {
+    /// Index into `WorldLights::lod_groups` (under the `world` feature).
+    pub group: usize,
+    /// Level within the group, 0 = highest detail.
+    pub level: usize,
 }
 
 /// A mesh's baked-lightmap assignment: which atlas page it samples and how its second UV set
@@ -381,6 +447,7 @@ impl Default for RenderMesh {
             layer: RenderLayer::World,
             uv2: Vec::new(),
             lightmap: None,
+            lod: None,
         }
     }
 }
