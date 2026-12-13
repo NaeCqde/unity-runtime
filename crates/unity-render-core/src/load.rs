@@ -123,6 +123,11 @@ fn is_unitypackage(bytes: &[u8]) -> bool {
 #[derive(Default)]
 struct LoadCache {
     materials: HashMap<(usize, i32, i64), usize>,
+    /// Resolved Shader assets by material-shader reference, for the real-shader path:
+    /// the typed shader plus its extracted SPIR-V programs, shared by every material
+    /// using that shader (their keyword variants still differ per material).
+    #[cfg(feature = "real-shaders")]
+    shaders: HashMap<(usize, i32, i64), Option<std::rc::Rc<CachedShader>>>,
     #[cfg(feature = "textures")]
     textures: HashMap<(usize, i32, i64, bool), usize>,
     meshes: HashMap<(usize, i32, i64), CachedMesh>,
@@ -721,6 +726,14 @@ fn add_material(
         None
     };
 
+    // The real-shader path's half: the material's own compiled program (the keyword
+    // variant its valid keywords select) and its full saved property sheet. Without
+    // the feature neither is extracted and the material carries neither.
+    #[cfg(feature = "real-shaders")]
+    let (program, properties) = real_shader_parts(resolver, out, cache, mat, from_file);
+    #[cfg(not(feature = "real-shaders"))]
+    let (program, properties) = (None, Vec::new());
+
     out.materials.push(RenderMaterial {
         color: mat.base_color(),
         main_texture,
@@ -741,10 +754,322 @@ fn add_material(
         queue: mat.render_queue(),
         name: mat.name.clone(),
         unlit: false,
+        program,
+        properties,
     });
     let idx = out.materials.len() - 1;
     cache.materials.insert(key, idx);
     Ok(idx)
+}
+
+/// One resolved Shader asset, cached across the materials that use it.
+#[cfg(feature = "real-shaders")]
+struct CachedShader {
+    /// The typed shader (parsed form: keyword names, properties, sub-shaders/passes).
+    shader: unity_asset_model::classes::shader::Shader,
+    /// Its extracted raw SPIR-V programs, by platform row and segment index.
+    spirv: Vec<unity_asset_model::classes::shader::ExtractedProgram>,
+}
+
+/// Resolve a material's own compiled shader program and property sheet (the
+/// `real-shaders` feature), or `(None, [])` when there is no usable SPIR-V program:
+/// the shader reference does not resolve inside the bundle (a built-in/external
+/// shader), the Shader object carries no parsed form this loader can read, the
+/// selected keyword variant has no compiled program, or the program bytes are not
+/// raw SPIR-V (DXBC-only, SMOL-V-encoded, source text). Every such case is the
+/// reproduction path's material, never a load error.
+#[cfg(feature = "real-shaders")]
+fn real_shader_parts(
+    resolver: &Resolver<'_>,
+    out: &mut RenderScene,
+    cache: &mut LoadCache,
+    mat: &Material,
+    from_file: usize,
+) -> (
+    Option<crate::model::RealShaderPass>,
+    Vec<crate::model::MaterialProperty>,
+) {
+    use unity_asset_model::classes::shader::{select_variant, Shader, ShaderStage};
+
+    if mat.shader.is_null() {
+        return (None, Vec::new());
+    }
+    let key = (from_file, mat.shader.file_id, mat.shader.path_id);
+    let cached = cache.shaders.entry(key).or_insert_with(|| {
+        let object = resolver.resolve_opt(from_file, mat.shader)?;
+        if object.class_id() != ids::SHADER {
+            return None;
+        }
+        let shader = object.typed::<Shader>().ok()?;
+        let body = object.file.object_bytes(object.entry)?;
+        let spirv = Shader::spirv_programs_from_bytes(body).ok()?;
+        if spirv.is_empty() {
+            return None;
+        }
+        Some(std::rc::Rc::new(CachedShader { shader, spirv }))
+    });
+    let Some(cached) = cached.clone() else {
+        return (None, Vec::new());
+    };
+    let shader = &cached.shader;
+    let keyword_names = &shader.parsed_form.keyword_names;
+    let enabled = &mat.valid_keywords;
+
+    // Passes that do not draw colour into the frame are never the pass a renderer
+    // shades with; the forward passes are preferred, an untagged pass is next.
+    // Tag keys and values come back upper-cased from player bundles
+    // (`LIGHTMODE` = `FORWARDBASE`), so both compare case-insensitively.
+    let pass_rank = |pass: &unity_asset_model::classes::shader::PassInfo| -> Option<u8> {
+        let light_mode = pass
+            .render_state()
+            .tags
+            .into_iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("LightMode"))
+            .map(|(_, value)| value);
+        let rank = match light_mode.as_deref() {
+            Some(value)
+                if [
+                    "ForwardBase",
+                    "UniversalForward",
+                    "UniversalForwardOnly",
+                    "SRPDefaultUnlit",
+                    "Always",
+                ]
+                .iter()
+                .any(|want| value.eq_ignore_ascii_case(want)) =>
+            {
+                Some(0)
+            }
+            None => Some(1),
+            Some(value) if value.eq_ignore_ascii_case("ForwardAdd") => Some(2),
+            Some(_) => None,
+        }?;
+        // An outline pass carries the same LightMode as the pass it outlines;
+        // it must never be the one a material shades with.
+        let outline = pass.name.to_ascii_uppercase().contains("OUTLINE");
+        Some(rank + if outline { 10 } else { 0 })
+    };
+    let mut program = None;
+    // The first sub-shader is the one Unity renders with (later ones are
+    // lower-LOD fallbacks); a usable pass in a later one does not replace it.
+    if let Some(sub_shader) = shader.parsed_form.sub_shaders.first() {
+        let mut passes = sub_shader.passes();
+        passes.sort_by_key(|pass| pass_rank(pass).unwrap_or(u8::MAX));
+        'passes: for pass in &passes {
+            if pass_rank(pass).is_none() {
+                continue;
+            }
+            let vertex = select_variant(
+                pass.stage_programs(ShaderStage::Vertex),
+                keyword_names,
+                enabled,
+            );
+            let fragment = select_variant(
+                pass.stage_programs(ShaderStage::Fragment),
+                keyword_names,
+                enabled,
+            );
+            let (Some(vertex), Some(fragment)) = (vertex, fragment) else {
+                continue;
+            };
+            if vertex.blob_index < 0 || fragment.blob_index < 0 {
+                continue;
+            }
+            // `m_BlobIndex` is the sub-blob index within a platform row's
+            // segment: both stages must come from the same row (the same
+            // platform compile).
+            let mut rows: Vec<usize> = cached.spirv.iter().map(|p| p.platform_row).collect();
+            rows.sort_unstable();
+            rows.dedup();
+            let find = |row: usize, blob_index: i64| {
+                cached
+                    .spirv
+                    .iter()
+                    .find(|p| p.platform_row == row && p.blob_index as i64 == blob_index)
+            };
+            for row in rows {
+                let (Some(v), Some(f)) =
+                    (find(row, vertex.blob_index), find(row, fragment.blob_index))
+                else {
+                    continue;
+                };
+                let mut keywords = vertex.keywords(keyword_names);
+                for keyword in fragment.keywords(keyword_names) {
+                    if !keywords.contains(&keyword) {
+                        keywords.push(keyword);
+                    }
+                }
+                program = Some(crate::model::RealShaderPass {
+                    shader_name: shader.parsed_form.name.clone(),
+                    pass_name: pass.name.clone(),
+                    keywords,
+                    vertex_spirv: v.bytes.clone(),
+                    fragment_spirv: f.bytes.clone(),
+                    channels: vertex.channels.clone(),
+                    state: convert_pass_state(&pass.render_state()),
+                });
+                break 'passes;
+            }
+        }
+    }
+    let Some(program) = program else {
+        return (None, Vec::new());
+    };
+
+    // The full saved property sheet, by name, with the shader's declared defaults
+    // filling the properties the material saved no value for. Texture slots decode
+    // through the same cache as the reproduction slots, so a texture both paths use
+    // uploads once (the sRGB guess below matches the reproduction slots' for the
+    // common names; a mismatch only costs a second decode of that texture).
+    use crate::model::{MaterialProperty, MaterialPropertyValue};
+    let default_name = |name: &str| -> String {
+        shader
+            .parsed_form
+            .props
+            .iter()
+            .find(|p| p.name == name)
+            .map(|p| p.def_texture_name.clone())
+            .unwrap_or_default()
+    };
+    let mut properties: Vec<MaterialProperty> = Vec::new();
+    for (name, tex) in &mat.saved.tex_envs {
+        let lower = name.to_ascii_lowercase();
+        let srgb = !(lower.contains("normal")
+            || lower.contains("bump")
+            || lower.contains("mask")
+            || lower.contains("metallic")
+            || lower.contains("rough")
+            || lower.contains("occlusion")
+            || lower.contains("height"));
+        let index = if tex.texture.is_null() {
+            None
+        } else {
+            add_texture(resolver, out, cache, &tex.texture, from_file, srgb)
+                .ok()
+                .filter(|&i| i < out.textures.len())
+        };
+        properties.push(MaterialProperty {
+            name: name.clone(),
+            value: MaterialPropertyValue::Texture {
+                index,
+                scale: [tex.scale.x, tex.scale.y],
+                offset: [tex.offset.x, tex.offset.y],
+                default_name: default_name(name),
+            },
+        });
+    }
+    for (name, value) in &mat.saved.floats {
+        properties.push(MaterialProperty {
+            name: name.clone(),
+            value: MaterialPropertyValue::Float(*value),
+        });
+    }
+    for (name, value) in &mat.saved.ints {
+        properties.push(MaterialProperty {
+            name: name.clone(),
+            value: MaterialPropertyValue::Int(*value),
+        });
+    }
+    for (name, color) in &mat.saved.colors {
+        properties.push(MaterialProperty {
+            name: name.clone(),
+            value: MaterialPropertyValue::Color([color.r, color.g, color.b, color.a]),
+        });
+    }
+    for prop in &shader.parsed_form.props {
+        if properties.iter().any(|p| p.name == prop.name) {
+            continue;
+        }
+        // `m_Type`: 0 colour, 1 vector, 2 float, 3 range, 4 texture, 5 int.
+        let value = match prop.prop_type {
+            0 | 1 => MaterialPropertyValue::Color(prop.def_value),
+            2 | 3 => MaterialPropertyValue::Float(prop.def_value[0]),
+            4 => MaterialPropertyValue::Texture {
+                index: None,
+                scale: [1.0, 1.0],
+                offset: [0.0, 0.0],
+                default_name: prop.def_texture_name.clone(),
+            },
+            5 => MaterialPropertyValue::Int(prop.def_value[0] as i32),
+            _ => continue,
+        };
+        properties.push(MaterialProperty {
+            name: prop.name.clone(),
+            value,
+        });
+    }
+    (Some(program), properties)
+}
+
+/// Unity-asset's typed pass render state in the core model's renderer terms.
+#[cfg(feature = "real-shaders")]
+fn convert_pass_state(
+    state: &unity_asset_model::classes::shader::PassRenderState,
+) -> crate::model::PassRenderState {
+    use crate::model::{BlendFactor as Factor, BlendOp as Op, BlendState, CullMode, DepthCompare};
+    use unity_asset_model::classes::shader::{
+        BlendFactor as UnityFactor, BlendOp as UnityOp, CompareFunction, CullMode as UnityCull,
+    };
+    let factor = |f: UnityFactor| match f {
+        UnityFactor::Zero => Factor::Zero,
+        UnityFactor::One => Factor::One,
+        UnityFactor::DstColor => Factor::DstColor,
+        UnityFactor::SrcColor => Factor::SrcColor,
+        UnityFactor::OneMinusDstColor => Factor::OneMinusDstColor,
+        UnityFactor::SrcAlpha => Factor::SrcAlpha,
+        UnityFactor::OneMinusSrcAlpha => Factor::OneMinusSrcAlpha,
+        UnityFactor::DstAlpha => Factor::DstAlpha,
+        UnityFactor::OneMinusDstAlpha => Factor::OneMinusDstAlpha,
+        UnityFactor::SrcAlphaSaturate => Factor::SrcAlphaSaturate,
+        UnityFactor::OneMinusSrcColor => Factor::OneMinusSrcColor,
+    };
+    let op = |o: UnityOp| match o {
+        UnityOp::Add => Op::Add,
+        UnityOp::Sub => Op::Sub,
+        UnityOp::RevSub => Op::RevSub,
+        UnityOp::Min => Op::Min,
+        UnityOp::Max => Op::Max,
+    };
+    let blend = match (state.blend.src_blend, state.blend.dst_blend) {
+        (Some(src), Some(dst)) => Some(BlendState {
+            src: factor(src),
+            dst: factor(dst),
+            op: state.blend.blend_op.map(op).unwrap_or(Op::Add),
+        }),
+        _ => None,
+    };
+    let blend_alpha = match (state.blend.src_blend_alpha, state.blend.dst_blend_alpha) {
+        (Some(src), Some(dst)) => Some(BlendState {
+            src: factor(src),
+            dst: factor(dst),
+            op: state.blend.blend_op_alpha.map(op).unwrap_or(Op::Add),
+        }),
+        _ => None,
+    };
+    crate::model::PassRenderState {
+        blend,
+        blend_alpha,
+        color_mask: state.blend.color_mask,
+        depth_test: state.depth_test.map(|c| match c {
+            CompareFunction::Disabled => DepthCompare::Disabled,
+            CompareFunction::Never => DepthCompare::Never,
+            CompareFunction::Less => DepthCompare::Less,
+            CompareFunction::Equal => DepthCompare::Equal,
+            CompareFunction::LessEqual => DepthCompare::LessEqual,
+            CompareFunction::Greater => DepthCompare::Greater,
+            CompareFunction::NotEqual => DepthCompare::NotEqual,
+            CompareFunction::GreaterEqual => DepthCompare::GreaterEqual,
+            CompareFunction::Always => DepthCompare::Always,
+        }),
+        depth_write: state.depth_write,
+        cull: state.cull.map(|c| match c {
+            UnityCull::Off => CullMode::Off,
+            UnityCull::Front => CullMode::Front,
+            UnityCull::Back => CullMode::Back,
+        }),
+        offset: state.offset,
+        alpha_to_mask: state.alpha_to_mask,
+    }
 }
 
 /// Add a texture (and decode it to RGBA8) to the scene, returning its index.

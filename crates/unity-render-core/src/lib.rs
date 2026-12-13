@@ -40,8 +40,9 @@ pub use camera::{CameraPreset, View};
 pub use culling::{BoundingSphere, Frustum, LodSettings};
 pub use math::Mat4;
 pub use model::{
-    Animation, Bone, LightmapAssignment, LodAssignment, Material, RenderLayer, RenderMesh,
-    RenderScene, ShaderFamily, SubMesh, Texture,
+    Animation, BlendFactor, BlendOp, BlendState, Bone, CullMode, DepthCompare, LightmapAssignment,
+    LodAssignment, Material, MaterialProperty, MaterialPropertyValue, PassRenderState,
+    RealShaderPass, RenderLayer, RenderMesh, RenderScene, ShaderFamily, SubMesh, Texture,
 };
 pub use primitives::Primitive;
 // The canvas data model stays here (the loaded scene owns it); the per-frame evaluation over it —

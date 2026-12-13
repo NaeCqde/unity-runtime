@@ -8825,6 +8825,8 @@ fn crop_view_for_uv_rect(view: &View, u0: f32, v0: f32, u1: f32, v1: f32) -> Vie
     View {
         eye: view.eye,
         view_projection: crop.mul(&Mat4(view.view_projection)).0,
+        view: view.view,
+        projection: crop.mul(&Mat4(view.projection)).0,
     }
 }
 

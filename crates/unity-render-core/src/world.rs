@@ -2427,9 +2427,16 @@ impl Mirror {
         m.0[6] = alpha * a[1];
         m.0[10] = alpha * a[2];
         m.0[14] = alpha * a[3];
+        // The halves of the reflected view: the camera half reflects with the
+        // scene, and the projection half is whatever makes the product the
+        // oblique-clipped matrix above.
+        let reflected_view = crate::math::Mat4(view.view).mul(&self.reflection_matrix());
+        let projection = m.mul(&reflected_view.inverse());
         Some(crate::camera::View {
             eye: self.reflect_point(view.eye),
             view_projection: m.0,
+            view: reflected_view.0,
+            projection: projection.0,
         })
     }
 }

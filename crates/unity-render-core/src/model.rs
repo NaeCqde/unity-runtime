@@ -133,6 +133,15 @@ impl RenderScene {
             for index in slots.into_iter().flatten() {
                 *index += texture_offset;
             }
+            // The real-shader property sheet indexes the same texture list.
+            for property in &mut material.properties {
+                if let MaterialPropertyValue::Texture {
+                    index: Some(index), ..
+                } = &mut property.value
+                {
+                    *index += texture_offset;
+                }
+            }
         }
         // Lightmap pages merge with the textures they index: renumber the incoming pages'
         // texture slots and every mesh assignment that selects one, so an appended world keeps
@@ -583,6 +592,194 @@ pub struct Material {
     /// When `true`, bypasses scene lighting and shadow attenuation and outputs `color * main_texture
     /// + emission` directly. Ideal for 3D world-space UI panels and unlit shaders.
     pub unlit: bool,
+    /// The asset's own compiled shader program for this material, when the loader resolved one
+    /// (the `real-shaders` feature): the keyword variant the material's valid keywords select,
+    /// as raw SPIR-V for both stages. `None` — the default, and every material in a build
+    /// without the feature — means the reproduction path draws this material. The renderer
+    /// transpiles and binds this; the core only carries it.
+    pub program: Option<RealShaderPass>,
+    /// Every saved property of the material by name (floats, ints, colours, textures with
+    /// their scale/offset), filled by the loader only under the `real-shaders` feature: the
+    /// real-shader path binds uniform members and texture slots by these names. Empty in a
+    /// build without the feature, where the reproduction slots above are all that is kept.
+    pub properties: Vec<MaterialProperty>,
+}
+
+/// One material property by Unity property name (`_Color`, `_MainTex`, ...).
+#[derive(Debug, Clone, PartialEq)]
+pub struct MaterialProperty {
+    /// The property name as the shader declares it.
+    pub name: String,
+    /// The saved value (or the shader's declared default, when the material saved none).
+    pub value: MaterialPropertyValue,
+}
+
+/// A saved material property value, in the shape the real-shader path binds it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum MaterialPropertyValue {
+    /// A float property (`m_Floats`).
+    Float(f32),
+    /// An int property (`m_Ints`).
+    Int(i32),
+    /// A colour / vector property (`m_Colors`), linear RGBA.
+    Color([f32; 4]),
+    /// A texture property (`m_TexEnvs`): the scene texture index when one decoded, plus
+    /// the scale/offset the shader's `<name>_ST` uniform carries and the shader's
+    /// declared default texture name (`white`, `black`, `bump`, ...) for when the slot
+    /// is empty.
+    Texture {
+        /// Index into [`RenderScene::textures`], when the slot named a decoded texture.
+        index: Option<usize>,
+        /// `m_Scale` of the texture environment.
+        scale: [f32; 2],
+        /// `m_Offset` of the texture environment.
+        offset: [f32; 2],
+        /// The shader property's `m_DefTexture.m_DefaultName` (empty when undeclared).
+        default_name: String,
+    },
+}
+
+impl Material {
+    /// One saved property by name, when the loader kept it (the `real-shaders` feature).
+    pub fn property(&self, name: &str) -> Option<&MaterialPropertyValue> {
+        self.properties
+            .iter()
+            .find(|p| p.name == name)
+            .map(|p| &p.value)
+    }
+}
+
+/// The compiled program of one shader pass, resolved for one material: the keyword
+/// variant its valid keywords select, for both stages, as raw SPIR-V modules.
+///
+/// Only the first usable pass is carried (the forward pass a renderer draws; shadow,
+/// depth and meta passes are the reproduction path's business). A material whose shader
+/// has no SPIR-V variant for its keywords — DXBC-only, SMOL-V-encoded, an external
+/// built-in shader — carries no program at all and falls back.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RealShaderPass {
+    /// The shader asset's name (`m_ParsedForm.m_Name`), for debug display.
+    pub shader_name: String,
+    /// The pass name (`m_State.m_Name`, empty for an unnamed pass).
+    pub pass_name: String,
+    /// The keywords of the selected variant (the material's valid keywords it matched).
+    pub keywords: Vec<String>,
+    /// The vertex stage's SPIR-V module bytes.
+    pub vertex_spirv: Vec<u8>,
+    /// The fragment stage's SPIR-V module bytes.
+    pub fragment_spirv: Vec<u8>,
+    /// The vertex bind channels of the selected vertex variant: `(source, target)`
+    /// pairs mapping a mesh vertex channel (0 position, 1 normal, 2 tangent, 3 colour,
+    /// 4..=11 TexCoord0..7, 12 blend weights, 13 blend indices) to the shader input
+    /// location that reads it.
+    pub channels: Vec<(i64, i64)>,
+    /// The pass render state (blend, depth, cull, ...), as far as the file stated it.
+    pub state: PassRenderState,
+}
+
+/// The render state of one shader pass, in renderer terms. Every field is optional:
+/// `None` keeps the renderer's own default for that field (the file did not state it,
+/// or stated it as a dynamic material-property reference).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct PassRenderState {
+    /// Colour blend factors and operation, when the pass blends.
+    pub blend: Option<BlendState>,
+    /// Separate alpha blend factors/operation, when stated apart from the colour ones.
+    pub blend_alpha: Option<BlendState>,
+    /// Colour write mask bits (RGBA = `0b1111`), when stated.
+    pub color_mask: Option<u32>,
+    /// Depth comparison, when stated.
+    pub depth_test: Option<DepthCompare>,
+    /// Depth write on/off, when stated.
+    pub depth_write: Option<bool>,
+    /// Face culling, when stated.
+    pub cull: Option<CullMode>,
+    /// Polygon offset `(factor, units)`, when stated.
+    pub offset: Option<(f32, f32)>,
+    /// Alpha-to-coverage, when stated.
+    pub alpha_to_mask: Option<bool>,
+}
+
+impl PassRenderState {
+    /// Whether the pass blends with the backdrop (a stated blend that is not replace).
+    pub fn blends(&self) -> bool {
+        self.blend.is_some_and(|b| !b.is_replace())
+    }
+}
+
+/// One blend equation: `src * source + dst * destination` under `op`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlendState {
+    /// Source factor.
+    pub src: BlendFactor,
+    /// Destination factor.
+    pub dst: BlendFactor,
+    /// Blend operation.
+    pub op: BlendOp,
+}
+
+impl BlendState {
+    /// The replace equation (`One, Zero, Add`): no blending.
+    pub fn replace() -> BlendState {
+        BlendState {
+            src: BlendFactor::One,
+            dst: BlendFactor::Zero,
+            op: BlendOp::Add,
+        }
+    }
+
+    /// Whether this equation replaces the destination outright.
+    pub fn is_replace(&self) -> bool {
+        *self == BlendState::replace()
+    }
+}
+
+/// A blend factor (Unity `BlendMode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlendFactor {
+    Zero,
+    One,
+    DstColor,
+    SrcColor,
+    OneMinusDstColor,
+    SrcAlpha,
+    OneMinusSrcAlpha,
+    DstAlpha,
+    OneMinusDstAlpha,
+    SrcAlphaSaturate,
+    OneMinusSrcColor,
+}
+
+/// A blend operation (Unity `BlendOp`, the arithmetic subset).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlendOp {
+    Add,
+    Sub,
+    RevSub,
+    Min,
+    Max,
+}
+
+/// A depth comparison (Unity `CompareFunction`); `Disabled` is no depth test.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DepthCompare {
+    Disabled,
+    Never,
+    Less,
+    Equal,
+    LessEqual,
+    Greater,
+    NotEqual,
+    GreaterEqual,
+    Always,
+}
+
+/// Which faces a pass culls (Unity `CullMode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CullMode {
+    Off,
+    Front,
+    Back,
 }
 
 /// How a surface is rasterised and blended.

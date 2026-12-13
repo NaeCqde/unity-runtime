@@ -207,11 +207,20 @@ impl Camera {
         ]
     }
 
+    /// The view matrix (world to camera), column-major 4x4.
+    pub fn view_matrix(&self) -> [f32; 16] {
+        Mat4::look_at(self.eye(), self.target, [0.0, 1.0, 0.0]).0
+    }
+
+    /// The projection matrix (camera to clip), column-major 4x4.
+    pub fn projection_matrix(&self, aspect: f32) -> [f32; 16] {
+        Mat4::perspective(self.fov, aspect.max(1e-6), self.near, self.far).0
+    }
+
     /// The view-projection matrix, column-major 4x4, ready for the shader.
     pub fn view_projection(&self, aspect: f32) -> [f32; 16] {
-        let eye = self.eye();
-        let view = Mat4::look_at(eye, self.target, [0.0, 1.0, 0.0]);
-        let proj = Mat4::perspective(self.fov, aspect.max(1e-6), self.near, self.far);
+        let view = Mat4(self.view_matrix());
+        let proj = Mat4(self.projection_matrix(aspect));
         proj.mul(&view).0
     }
 }
@@ -227,6 +236,13 @@ pub struct View {
     pub eye: [f32; 3],
     /// The view-projection matrix for this eye, column-major.
     pub view_projection: [f32; 16],
+    /// The view matrix (world to camera) alone, column-major: the real-shader path's
+    /// `unity_MatrixV` / `unity_MatrixMV` built-ins need the halves separately. A caller
+    /// that only has a combined matrix passes the identity here and the combined matrix
+    /// as [`Self::projection`], which keeps `projection * view == view_projection`.
+    pub view: [f32; 16],
+    /// The projection matrix (camera to clip) alone, column-major (`unity_MatrixP`).
+    pub projection: [f32; 16],
 }
 
 impl View {
@@ -235,6 +251,20 @@ impl View {
         Self {
             eye: camera.eye(),
             view_projection: camera.view_projection(aspect),
+            view: camera.view_matrix(),
+            projection: camera.projection_matrix(aspect),
+        }
+    }
+
+    /// A view from a combined view-projection matrix alone (a headset runtime that
+    /// hands over only the product): the view half is the identity and the projection
+    /// half is the product, so the halves still compose to the same matrix.
+    pub fn from_view_projection(eye: [f32; 3], view_projection: [f32; 16]) -> Self {
+        Self {
+            eye,
+            view_projection,
+            view: Mat4::identity().0,
+            projection: view_projection,
         }
     }
 
@@ -259,6 +289,8 @@ impl View {
         Self {
             eye,
             view_projection: proj.mul(&view).0,
+            view: view.0,
+            projection: proj.0,
         }
     }
 }

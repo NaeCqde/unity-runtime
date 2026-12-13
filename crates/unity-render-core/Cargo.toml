@@ -47,3 +47,9 @@ animation = ["bundle"]
 # hands in bytes (`load::load_bytes`), such as a WebAssembly module.
 fs = []
 
+# Retain each material's own compiled shader program (the SPIR-V keyword variant its
+# valid keywords select) and its full saved property sheet, for the renderer's
+# real-shader path. Off by default: without it the loader extracts neither, a loaded
+# scene carries no shader bytecode, and every material takes the reproduction path.
+# The renderer crate's `real-shaders` feature turns this on.
+real-shaders = ["bundle"]
