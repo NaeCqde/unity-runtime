@@ -1,7 +1,10 @@
 //! `MeshRenderer` (23), `SkinnedMeshRenderer` (137) and `MeshFilter` (33).
 
 use super::ids;
-use crate::fields::{get_bool, get_model, get_models, models_val, Model, Residual};
+use crate::fields::{
+    get_bool, get_model, get_models, i, models_val, opt_i32, opt_model, Model, Residual,
+};
+use crate::math::Vec4;
 use crate::object::Class;
 use crate::types::{opt_pptr, Aabb, PPtr};
 use anyhow::Result;
@@ -27,6 +30,17 @@ pub struct Renderer {
     pub root_bone: Option<PPtr>,
     /// `m_AABB`.
     pub aabb: Option<Aabb>,
+    /// `m_LightmapIndex`: index into `LightmapSettings`' `m_Lightmaps` array, or `None` when the
+    /// serialized form does not carry it (the editor YAML form). Unity writes `-1` (signed) or
+    /// `65535` (the unsigned sentinel) for "not lightmapped"; see [`Renderer::lightmap_index`].
+    pub lightmap_index_raw: Option<i32>,
+    /// `m_LightmapScaleOffset`: `x, y` scale and `z, w` offset mapping the mesh's second UV set
+    /// into its lightmap atlas page.
+    pub lightmap_scale_offset: Option<Vec4>,
+    /// `m_RealtimeLightmapIndex`: the realtime-GI counterpart of `m_LightmapIndex`.
+    pub realtime_lightmap_index_raw: Option<i32>,
+    /// `m_RealtimeLightmapScaleOffset`: the realtime-GI counterpart of `m_LightmapScaleOffset`.
+    pub realtime_lightmap_scale_offset: Option<Vec4>,
     /// Fields not modelled above.
     pub rest: Residual,
 }
@@ -50,12 +64,31 @@ const MODELLED: &[&str] = &[
     "m_Bones",
     "m_RootBone",
     "m_AABB",
+    "m_LightmapIndex",
+    "m_LightmapScaleOffset",
+    "m_RealtimeLightmapIndex",
+    "m_RealtimeLightmapScaleOffset",
 ];
+
+/// The unsigned "not lightmapped" sentinel Unity serializes into `m_LightmapIndex` in some
+/// forms (the signed form writes `-1`).
+pub const NO_LIGHTMAP_INDEX: i32 = 65535;
 
 impl Renderer {
     /// `true` for a `SkinnedMeshRenderer`.
     pub fn is_skinned(&self) -> bool {
         self.class_id == ids::SKINNED_MESH_RENDERER
+    }
+
+    /// The baked-lightmap atlas page this renderer samples, when it is lightmapped at all:
+    /// `None` for a missing field, `-1`, or the [`NO_LIGHTMAP_INDEX`] sentinel.
+    pub fn lightmap_index(&self) -> Option<usize> {
+        valid_lightmap_index(self.lightmap_index_raw)
+    }
+
+    /// The realtime-GI lightmap page, under the same rules as [`Renderer::lightmap_index`].
+    pub fn realtime_lightmap_index(&self) -> Option<usize> {
+        valid_lightmap_index(self.realtime_lightmap_index_raw)
     }
 
     /// Read a renderer of class `class_id` (the id is not part of the field tree).
@@ -76,6 +109,10 @@ impl Renderer {
                 Some(a) => Some(Aabb::from_val(a)?),
                 None => None,
             },
+            lightmap_index_raw: opt_i32(v, "m_LightmapIndex")?,
+            lightmap_scale_offset: opt_model(v, "m_LightmapScaleOffset")?,
+            realtime_lightmap_index_raw: opt_i32(v, "m_RealtimeLightmapIndex")?,
+            realtime_lightmap_scale_offset: opt_model(v, "m_RealtimeLightmapScaleOffset")?,
             rest: Residual::split(v, MODELLED)?,
         })
     }
@@ -110,6 +147,18 @@ impl Model for Renderer {
         if let Some(a) = &self.aabb {
             f.push(("m_AABB", a.to_val()));
         }
+        if let Some(n) = self.lightmap_index_raw {
+            f.push(("m_LightmapIndex", i(n)));
+        }
+        if let Some(st) = &self.lightmap_scale_offset {
+            f.push(("m_LightmapScaleOffset", st.to_val()));
+        }
+        if let Some(n) = self.realtime_lightmap_index_raw {
+            f.push(("m_RealtimeLightmapIndex", i(n)));
+        }
+        if let Some(st) = &self.realtime_lightmap_scale_offset {
+            f.push(("m_RealtimeLightmapScaleOffset", st.to_val()));
+        }
         self.rest.assemble(f)
     }
 }
@@ -141,4 +190,73 @@ impl Model for MeshFilter {
 
 impl Class for MeshFilter {
     const CLASS_ID: i32 = ids::MESH_FILTER;
+}
+
+/// A serialized lightmap index as an atlas-page number: `None` when absent or a "not
+/// lightmapped" sentinel (`-1` signed, [`NO_LIGHTMAP_INDEX`] unsigned).
+fn valid_lightmap_index(raw: Option<i32>) -> Option<usize> {
+    match raw {
+        Some(n) if n >= 0 && n != NO_LIGHTMAP_INDEX => Some(n as usize),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fields::obj;
+
+    fn renderer_val(extra: Vec<(&str, Val)>) -> Val {
+        let mut f = vec![
+            (
+                "m_GameObject",
+                PPtr {
+                    file_id: 0,
+                    path_id: 7,
+                }
+                .to_val(),
+            ),
+            ("m_Enabled", Val::Bool(true)),
+            ("m_Materials", Val::Arr(Vec::new())),
+        ];
+        f.extend(extra);
+        obj(f)
+    }
+
+    #[test]
+    fn reads_the_lightmap_assignment() {
+        let v = renderer_val(vec![
+            ("m_LightmapIndex", i(2)),
+            (
+                "m_LightmapScaleOffset",
+                Vec4::new(0.5, 0.25, 0.125, 0.75).to_val(),
+            ),
+            ("m_RealtimeLightmapIndex", i(0)),
+            (
+                "m_RealtimeLightmapScaleOffset",
+                Vec4::new(1.0, 1.0, 0.0, 0.0).to_val(),
+            ),
+        ]);
+        let r = Renderer::from_val(&v).expect("parse");
+        assert_eq!(r.lightmap_index(), Some(2));
+        let st = r.lightmap_scale_offset.expect("scale offset");
+        assert_eq!((st.x, st.y, st.z, st.w), (0.5, 0.25, 0.125, 0.75));
+        assert_eq!(r.realtime_lightmap_index(), Some(0));
+        let back = Renderer::from_val(&r.to_val()).expect("re-parse");
+        assert_eq!(back, r);
+    }
+
+    #[test]
+    fn missing_and_sentinel_indices_mean_not_lightmapped() {
+        let r = Renderer::from_val(&renderer_val(Vec::new())).expect("parse");
+        assert_eq!(r.lightmap_index(), None);
+        assert_eq!(r.lightmap_scale_offset, None);
+        for raw in [-1, NO_LIGHTMAP_INDEX] {
+            let v = renderer_val(vec![("m_LightmapIndex", i(raw))]);
+            let r = Renderer::from_val(&v).expect("parse");
+            assert_eq!(r.lightmap_index(), None, "raw {raw}");
+            // The raw value still round-trips so a rewrite does not invent a different sentinel.
+            assert_eq!(r.lightmap_index_raw, Some(raw));
+        }
+    }
 }

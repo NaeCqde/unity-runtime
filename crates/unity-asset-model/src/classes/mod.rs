@@ -9,6 +9,7 @@ pub mod canvas;
 pub mod font;
 pub mod game_object;
 pub mod light;
+pub mod lightmap_settings;
 pub mod material;
 pub mod mesh;
 pub mod mesh_data;
@@ -61,6 +62,8 @@ pub mod ids {
     pub const MONO_SCRIPT: i32 = 115;
     /// `Font`.
     pub const FONT: i32 = 128;
+    /// `LightmapSettings`.
+    pub const LIGHTMAP_SETTINGS: i32 = 157;
     /// `SkinnedMeshRenderer`.
     pub const SKINNED_MESH_RENDERER: i32 = 137;
     /// `Sprite`.

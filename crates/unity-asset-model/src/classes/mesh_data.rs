@@ -382,6 +382,27 @@ impl Mesh {
         Ok(out)
     }
 
+    /// The second UV set (`TexCoord1`, channel 5) as one `[u, v]` per vertex — the lightmap UVs
+    /// a baked-lighting renderer samples with. `None` when the mesh carries no such channel (or
+    /// one with fewer than two components): such a mesh cannot be lightmapped and a renderer
+    /// must fall back to ordinary lighting for it.
+    pub fn uv2_stream(&self) -> Result<Option<Vec<[f32; 2]>>> {
+        let dim = self.channel_dim(5);
+        if dim < 2 {
+            return Ok(None);
+        }
+        let values = self.channel_f32(5)?;
+        let count = self.vertex_data.vertex_count as usize;
+        let mut out = Vec::with_capacity(count);
+        for v in 0..count {
+            out.push([
+                *values.get(v * dim).unwrap_or(&0.0),
+                *values.get(v * dim + 1).unwrap_or(&0.0),
+            ]);
+        }
+        Ok(Some(out))
+    }
+
     /// The per-vertex skin weights: up to four bone indices and weights per vertex.
     ///
     /// Returns `None` when the mesh has no blend channels. The indices point into the
@@ -424,6 +445,69 @@ impl Mesh {
 #[cfg(test)]
 mod tests {
     use super::half_to_f32;
+    use crate::classes::mesh::{ChannelInfo, Mesh, VertexData};
+    use crate::classes::mesh_shapes::BlendShapeData;
+    use crate::math::Vec3;
+    use crate::types::Aabb;
+    use crate::Residual;
+
+    /// A mesh whose only channel is `TexCoord1` (index 5) with `dim` components, or no channels
+    /// at all when `dim` is 0. Stream bytes are `values` as little-endian `f32`.
+    fn uv2_mesh(dim: u8, values: &[f32]) -> Mesh {
+        let mut channels = vec![
+            ChannelInfo {
+                stream: 0,
+                offset: 0,
+                format: 0,
+                dimension: 0,
+            };
+            6
+        ];
+        if dim > 0 {
+            channels[5].dimension = dim;
+        }
+        Mesh {
+            name: "uv2".to_string(),
+            sub_meshes: Vec::new(),
+            shapes: BlendShapeData::default(),
+            bind_pose: Vec::new(),
+            bone_name_hashes: Vec::new(),
+            root_bone_name_hash: 0,
+            bones_aabb: Vec::new(),
+            mesh_compression: 0,
+            is_readable: true,
+            keep_vertices: false,
+            keep_indices: false,
+            index_format: 0,
+            index_buffer: Vec::new(),
+            vertex_data: VertexData {
+                vertex_count: 2,
+                channels,
+                data: values.iter().flat_map(|f| f.to_le_bytes()).collect(),
+            },
+            local_aabb: Aabb {
+                center: Vec3::new(0.0, 0.0, 0.0),
+                extent: Vec3::new(0.0, 0.0, 0.0),
+            },
+            rest: Residual::default(),
+        }
+    }
+
+    #[test]
+    fn uv2_stream_reads_texcoord1() {
+        let mesh = uv2_mesh(2, &[0.0, 0.0, 0.5, 1.0]);
+        assert_eq!(
+            mesh.uv2_stream().expect("uv2"),
+            Some(vec![[0.0, 0.0], [0.5, 1.0]])
+        );
+    }
+
+    #[test]
+    fn uv2_stream_is_none_without_a_second_uv_set() {
+        assert_eq!(uv2_mesh(0, &[]).uv2_stream().expect("none"), None);
+        // A one-component channel cannot address a lightmap either.
+        assert_eq!(uv2_mesh(1, &[0.25, 0.75]).uv2_stream().expect("none"), None);
+    }
 
     #[test]
     fn halves() {
