@@ -12,7 +12,9 @@ use unity_asset_model::classes::ids;
 use unity_asset_model::object::Resolver;
 
 fn main() -> anyhow::Result<()> {
-    let path = std::env::args().nth(1).expect("usage: probe_curve <file.vrca>");
+    let path = std::env::args()
+        .nth(1)
+        .expect("usage: probe_curve <file.vrca>");
     let bytes = std::fs::read(&path)?;
     let bundle = Bundle::from_bytes(&bytes)?;
     let resolver = Resolver::new(&bundle);
@@ -25,7 +27,7 @@ fn main() -> anyhow::Result<()> {
         let bindings = &clip.binding.bindings;
         let has_transform = bindings
             .iter()
-            .any(|b| matches!(b.attribute, 1 | 2 | 3) && b.script.is_null());
+            .any(|b| matches!(b.attribute, 1..=3) && b.script.is_null());
         if !has_transform {
             continue;
         }
@@ -71,10 +73,16 @@ fn main() -> anyhow::Result<()> {
         }
         // Dense samples layout: first few values.
         if !mc.clip.dense.samples.is_empty() {
-            println!("   dense samples (first 12): {:?}", &mc.clip.dense.samples[..mc.clip.dense.samples.len().min(12)]);
+            println!(
+                "   dense samples (first 12): {:?}",
+                &mc.clip.dense.samples[..mc.clip.dense.samples.len().min(12)]
+            );
         }
         if !mc.clip.constant.data.is_empty() {
-            println!("   constant data (first 12): {:?}", &mc.clip.constant.data[..mc.clip.constant.data.len().min(12)]);
+            println!(
+                "   constant data (first 12): {:?}",
+                &mc.clip.constant.data[..mc.clip.constant.data.len().min(12)]
+            );
         }
     }
     Ok(())

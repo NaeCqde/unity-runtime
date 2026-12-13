@@ -15,6 +15,11 @@
 #[cfg(feature = "window")]
 pub mod window;
 
+pub use unity_render_core::{
+    CameraPreset, LodSettings, RenderLayer, UguiEvent, UguiInteractionState, UguiScene,
+    UiDrawCommand, UiDrawList, UiTexture, UiVertex,
+};
+pub use unity_render_gpu::{FoveationConfig, FrameStats, ShaderMode};
 #[cfg(feature = "window")]
 pub use window::{
     run, run_with_custom_ui, run_with_ui, CustomUiHandler, Options, ScreenMode, UiContext,
@@ -22,8 +27,3 @@ pub use window::{
 };
 #[cfg(feature = "window")]
 pub use winit::event::WindowEvent;
-pub use unity_render_core::{
-    CameraPreset, LodSettings, RenderLayer, UguiEvent, UguiInteractionState, UguiScene,
-    UiDrawCommand, UiDrawList, UiTexture, UiVertex,
-};
-pub use unity_render_gpu::{FoveationConfig, FrameStats, ShaderMode};

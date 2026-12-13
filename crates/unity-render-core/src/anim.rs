@@ -104,7 +104,11 @@ pub fn sample_track(track: &BoneTrack, t: f32) -> BonePose {
     let t0 = track.times[i];
     let t1 = track.times[i + 1];
     let span = t1 - t0;
-    let f = if span.abs() < 1e-12 { 0.0 } else { (t - t0) / span };
+    let f = if span.abs() < 1e-12 {
+        0.0
+    } else {
+        (t - t0) / span
+    };
     let translation = if track.translations.len() == track.times.len() {
         lerp3(track.translations[i], track.translations[i + 1], f)
     } else {

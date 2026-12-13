@@ -265,16 +265,24 @@ pub fn simplify_indices(vertex_data: &[f32], indices: &[u32], grid_cells: u32) -
             continue;
         }
         let base = idx as usize * 11;
-        let gx = ((vertex_data[base] - min[0]) * scale[0]).round().clamp(0.0, (grid_cells - 1) as f32) as u32;
-        let gy = ((vertex_data[base + 1] - min[1]) * scale[1]).round().clamp(0.0, (grid_cells - 1) as f32) as u32;
-        let gz = ((vertex_data[base + 2] - min[2]) * scale[2]).round().clamp(0.0, (grid_cells - 1) as f32) as u32;
+        let gx = ((vertex_data[base] - min[0]) * scale[0])
+            .round()
+            .clamp(0.0, (grid_cells - 1) as f32) as u32;
+        let gy = ((vertex_data[base + 1] - min[1]) * scale[1])
+            .round()
+            .clamp(0.0, (grid_cells - 1) as f32) as u32;
+        let gz = ((vertex_data[base + 2] - min[2]) * scale[2])
+            .round()
+            .clamp(0.0, (grid_cells - 1) as f32) as u32;
         let rep = *cell_rep.entry((gx, gy, gz)).or_insert(idx);
         remap.insert(idx, rep);
     }
 
     let mut out = Vec::with_capacity(indices.len() / 2);
     for tri in indices.as_chunks::<3>().0 {
-        let (Some(&a), Some(&b), Some(&c)) = (remap.get(&tri[0]), remap.get(&tri[1]), remap.get(&tri[2])) else {
+        let (Some(&a), Some(&b), Some(&c)) =
+            (remap.get(&tri[0]), remap.get(&tri[1]), remap.get(&tri[2]))
+        else {
             continue;
         };
         if a != b && b != c && a != c {
@@ -347,22 +355,58 @@ mod tests {
 
         // Close: LOD 0.
         assert_eq!(
-            select_lod(BoundingSphere { center: [0.0, 0.0, 0.0], radius: 1.0 }, &view, proj_y, &settings, 3),
+            select_lod(
+                BoundingSphere {
+                    center: [0.0, 0.0, 0.0],
+                    radius: 1.0
+                },
+                &view,
+                proj_y,
+                &settings,
+                3
+            ),
             Some(0)
         );
         // Medium distance (~30m): LOD 1.
         assert_eq!(
-            select_lod(BoundingSphere { center: [0.0, 0.0, -25.0], radius: 1.0 }, &view, proj_y, &settings, 3),
+            select_lod(
+                BoundingSphere {
+                    center: [0.0, 0.0, -25.0],
+                    radius: 1.0
+                },
+                &view,
+                proj_y,
+                &settings,
+                3
+            ),
             Some(1)
         );
         // Far (~100m): LOD 2.
         assert_eq!(
-            select_lod(BoundingSphere { center: [0.0, 0.0, -95.0], radius: 1.0 }, &view, proj_y, &settings, 3),
+            select_lod(
+                BoundingSphere {
+                    center: [0.0, 0.0, -95.0],
+                    radius: 1.0
+                },
+                &view,
+                proj_y,
+                &settings,
+                3
+            ),
             Some(2)
         );
         // Very far (~2000m): distance-culled.
         assert_eq!(
-            select_lod(BoundingSphere { center: [0.0, 0.0, -2000.0], radius: 1.0 }, &view, proj_y, &settings, 3),
+            select_lod(
+                BoundingSphere {
+                    center: [0.0, 0.0, -2000.0],
+                    radius: 1.0
+                },
+                &view,
+                proj_y,
+                &settings,
+                3
+            ),
             None
         );
     }

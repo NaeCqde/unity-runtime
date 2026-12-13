@@ -2,14 +2,13 @@
 use unity_asset_io::Bundle;
 
 fn main() -> anyhow::Result<()> {
-    let path = std::env::args().nth(1).expect("usage: probe_bundle <file.vrca>");
+    let path = std::env::args()
+        .nth(1)
+        .expect("usage: probe_bundle <file.vrca>");
     let bytes = std::fs::read(&path)?;
     let bundle = Bundle::from_bytes(&bytes)?;
     let h = bundle.header();
-    println!(
-        "file={path} size={}",
-        bytes.len()
-    );
+    println!("file={path} size={}", bytes.len());
     println!(
         "bundle_version={} unity_version={} unity_revision={} files={} nodes={}",
         h.version,

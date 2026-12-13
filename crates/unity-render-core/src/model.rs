@@ -33,7 +33,9 @@ impl RenderScene {
         for mesh in &self.meshes {
             let mut v = [0.0f32; 3];
             for chunk in mesh.vertex_data.as_chunks::<11>().0 {
-                let p = mesh.transform.transform_point([chunk[0], chunk[1], chunk[2]]);
+                let p = mesh
+                    .transform
+                    .transform_point([chunk[0], chunk[1], chunk[2]]);
                 v[0] = p[0];
                 v[1] = p[1];
                 v[2] = p[2];
@@ -65,11 +67,9 @@ impl RenderScene {
                 .iter()
                 .filter(|m| !has_world || m.layer == RenderLayer::World)
                 .flat_map(|m| {
-                    m.vertex_data
-                        .as_chunks::<11>()
-                        .0
-                        .iter()
-                        .map(move |chunk| m.transform.transform_point([chunk[0], chunk[1], chunk[2]]))
+                    m.vertex_data.as_chunks::<11>().0.iter().map(move |chunk| {
+                        m.transform.transform_point([chunk[0], chunk[1], chunk[2]])
+                    })
                 }),
         )
     }
@@ -131,11 +131,7 @@ impl RenderScene {
         // The gap is a tenth of the wider model, so it looks the same for a 1.7 m avatar and a
         // 30 m world.
         let span = (max[0] - min[0]).max(other_max[0] - other_min[0]).max(0.01);
-        let offset = [
-            max[0] - other_min[0] + span * 0.1,
-            0.0,
-            0.0,
-        ];
+        let offset = [max[0] - other_min[0] + span * 0.1, 0.0, 0.0];
         let placement = crate::math::Mat4::from_trs(offset, [0.0, 0.0, 0.0, 1.0], [1.0, 1.0, 1.0]);
         self.append(other, placement);
     }

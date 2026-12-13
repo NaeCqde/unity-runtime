@@ -7,7 +7,9 @@ use unity_asset_model::scene::Scene;
 use unity_asset_model::Resolver;
 
 fn main() -> anyhow::Result<()> {
-    let path = std::env::args().nth(1).expect("usage: probe_clip_detail <file.vrca>");
+    let path = std::env::args()
+        .nth(1)
+        .expect("usage: probe_clip_detail <file.vrca>");
     let bytes = std::fs::read(&path)?;
     let bundle = Bundle::from_bytes(&bytes)?;
     let resolver = Resolver::new(&bundle);
@@ -26,23 +28,40 @@ fn main() -> anyhow::Result<()> {
             .binding
             .bindings
             .iter()
-            .filter(|b| matches!(b.attribute, 1 | 2 | 3))
+            .filter(|b| matches!(b.attribute, 1..=3))
             .count();
-        if best.map_or(true, |(bn, _)| n > bn) {
+        if best.is_none_or(|(bn, _)| n > bn) {
             best = Some((n, obj.path_id()));
         }
     }
     let (_, path_id) = best.expect("no clip with Transform bindings");
-    let obj = clips.iter().find(|o| o.path_id() == path_id).copied().expect("clip vanished");
+    let obj = clips
+        .iter()
+        .find(|o| o.path_id() == path_id)
+        .copied()
+        .expect("clip vanished");
     let clip: AnimationClip = obj.typed()?;
 
-    println!("\n== clip {:?} name={:?} start={} stop={} ==", path_id, clip.name, clip.muscle.start_time, clip.muscle.stop_time);
-    println!("compressed={} sample_rate={} wrap_mode={}", clip.compressed, clip.sample_rate, clip.wrap_mode);
-    println!("bindings={} index_array.len={}", clip.binding.bindings.len(), clip.muscle.index_array.len());
+    println!(
+        "\n== clip {:?} name={:?} start={} stop={} ==",
+        path_id, clip.name, clip.muscle.start_time, clip.muscle.stop_time
+    );
+    println!(
+        "compressed={} sample_rate={} wrap_mode={}",
+        clip.compressed, clip.sample_rate, clip.wrap_mode
+    );
+    println!(
+        "bindings={} index_array.len={}",
+        clip.binding.bindings.len(),
+        clip.muscle.index_array.len()
+    );
 
     println!("\n-- binding table --");
     for (i, b) in clip.binding.bindings.iter().enumerate() {
-        let anim_path = path_hashes.get(&b.path).map(|s| s.as_str()).unwrap_or("<unmatched>");
+        let anim_path = path_hashes
+            .get(&b.path)
+            .map(|s| s.as_str())
+            .unwrap_or("<unmatched>");
         println!(
             "  [{i}] path={:>10} attribute={:<10} type_id={:<5} custom_type={:<5} pptr={}  anim_path={:?}",
             b.path, b.attribute, b.type_id, b.custom_type, b.is_pptr_curve, anim_path
@@ -58,12 +77,19 @@ fn main() -> anyhow::Result<()> {
     }
     println!();
 
-    println!("\n-- index_array full (all {}) --", clip.muscle.index_array.len());
+    println!(
+        "\n-- index_array full (all {}) --",
+        clip.muscle.index_array.len()
+    );
     println!("{:?}", clip.muscle.index_array);
 
     // Streamed clip.
     let sc = &clip.muscle.clip.streamed;
-    println!("\n-- streamed clip: curve_count={} data.len={}", sc.curve_count, sc.data.len());
+    println!(
+        "\n-- streamed clip: curve_count={} data.len={}",
+        sc.curve_count,
+        sc.data.len()
+    );
     let frames = sc.frames()?;
     println!("frames={}", frames.len());
     for (fi, f) in frames.iter().take(4).enumerate() {
@@ -81,11 +107,20 @@ fn main() -> anyhow::Result<()> {
 
     // Dense + constant.
     let dc = &clip.muscle.clip.dense;
-    println!("\n-- dense clip: frame_count={} curve_count={} sample_rate={} begin={} samples.len={}",
-        dc.frame_count, dc.curve_count, dc.sample_rate, dc.begin_time, dc.samples.len());
+    println!(
+        "\n-- dense clip: frame_count={} curve_count={} sample_rate={} begin={} samples.len={}",
+        dc.frame_count,
+        dc.curve_count,
+        dc.sample_rate,
+        dc.begin_time,
+        dc.samples.len()
+    );
     let cc = &clip.muscle.clip.constant;
     println!("-- constant clip: data.len={}", cc.data.len());
-    println!("constant data (first 20): {:?}", &cc.data.iter().take(20).collect::<Vec<_>>());
+    println!(
+        "constant data (first 20): {:?}",
+        cc.data.iter().take(20).collect::<Vec<_>>()
+    );
 
     Ok(())
 }

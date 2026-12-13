@@ -176,7 +176,10 @@ impl GlyphAtlas {
             return Vec::new();
         }
 
-        let font_data = text.font.and_then(|idx| fonts.get(idx)).map(|f| (text.font.unwrap(), f.data.as_slice()));
+        let font_data = text
+            .font
+            .and_then(|idx| fonts.get(idx))
+            .map(|f| (text.font.unwrap(), f.data.as_slice()));
 
         // Flatten runs into per-character tokens with metrics so wrapping preserves rich-text style.
         struct ShapedChar {
@@ -714,34 +717,76 @@ fn apply_rich_tag(
     };
 
     if inner.eq_ignore_ascii_case("b") {
-        flush_current(buf, runs, color_stack, size_stack, *bold_depth, *italic_depth);
+        flush_current(
+            buf,
+            runs,
+            color_stack,
+            size_stack,
+            *bold_depth,
+            *italic_depth,
+        );
         *bold_depth += 1;
         return true;
     }
     if inner.eq_ignore_ascii_case("/b") {
-        flush_current(buf, runs, color_stack, size_stack, *bold_depth, *italic_depth);
+        flush_current(
+            buf,
+            runs,
+            color_stack,
+            size_stack,
+            *bold_depth,
+            *italic_depth,
+        );
         *bold_depth = bold_depth.saturating_sub(1);
         return true;
     }
     if inner.eq_ignore_ascii_case("i") {
-        flush_current(buf, runs, color_stack, size_stack, *bold_depth, *italic_depth);
+        flush_current(
+            buf,
+            runs,
+            color_stack,
+            size_stack,
+            *bold_depth,
+            *italic_depth,
+        );
         *italic_depth += 1;
         return true;
     }
     if inner.eq_ignore_ascii_case("/i") {
-        flush_current(buf, runs, color_stack, size_stack, *bold_depth, *italic_depth);
+        flush_current(
+            buf,
+            runs,
+            color_stack,
+            size_stack,
+            *bold_depth,
+            *italic_depth,
+        );
         *italic_depth = italic_depth.saturating_sub(1);
         return true;
     }
     if inner.eq_ignore_ascii_case("/color") {
-        flush_current(buf, runs, color_stack, size_stack, *bold_depth, *italic_depth);
+        flush_current(
+            buf,
+            runs,
+            color_stack,
+            size_stack,
+            *bold_depth,
+            *italic_depth,
+        );
         if color_stack.len() > 1 {
             color_stack.pop();
         }
         return true;
     }
     if inner.eq_ignore_ascii_case("/size") {
-        flush_current(buf, runs, color_stack, size_stack, *bold_depth, *italic_depth);
+        flush_current(
+            buf,
+            runs,
+            color_stack,
+            size_stack,
+            *bold_depth,
+            *italic_depth,
+        );
         if size_stack.len() > 1 {
             size_stack.pop();
         }
@@ -753,14 +798,28 @@ fn apply_rich_tag(
         let val = val.trim().trim_matches('"').trim_matches('\'');
         if tag.eq_ignore_ascii_case("color") {
             if let Some(c) = parse_color_value(val, base_color[3]) {
-                flush_current(buf, runs, color_stack, size_stack, *bold_depth, *italic_depth);
+                flush_current(
+                    buf,
+                    runs,
+                    color_stack,
+                    size_stack,
+                    *bold_depth,
+                    *italic_depth,
+                );
                 color_stack.push(c);
                 return true;
             }
         } else if tag.eq_ignore_ascii_case("size") {
             if let Ok(sz) = val.parse::<f32>() {
                 if sz.is_finite() && sz > 0.0 {
-                    flush_current(buf, runs, color_stack, size_stack, *bold_depth, *italic_depth);
+                    flush_current(
+                        buf,
+                        runs,
+                        color_stack,
+                        size_stack,
+                        *bold_depth,
+                        *italic_depth,
+                    );
                     size_stack.push(sz);
                     return true;
                 }
@@ -789,7 +848,12 @@ fn parse_color_value(val: &str, default_alpha: f32) -> Option<[f32; 4]> {
             Some(((v << 4) | v) as f32 / 255.0)
         };
         return match bytes.len() {
-            3 => Some([nibble(bytes[0])?, nibble(bytes[1])?, nibble(bytes[2])?, default_alpha]),
+            3 => Some([
+                nibble(bytes[0])?,
+                nibble(bytes[1])?,
+                nibble(bytes[2])?,
+                default_alpha,
+            ]),
             4 => Some([
                 nibble(bytes[0])?,
                 nibble(bytes[1])?,

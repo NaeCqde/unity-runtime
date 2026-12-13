@@ -40,7 +40,9 @@ pub mod ui;
 pub use camera::{CameraPreset, View};
 pub use culling::{BoundingSphere, Frustum, LodSettings};
 pub use math::Mat4;
-pub use model::{Animation, Bone, Material, RenderLayer, RenderMesh, RenderScene, SubMesh, Texture};
+pub use model::{
+    Animation, Bone, Material, RenderLayer, RenderMesh, RenderScene, SubMesh, Texture,
+};
 pub use primitives::Primitive;
 pub use ugui::{
     CanvasGroupData, CanvasRenderMode, CanvasScalerConfig, GlyphAtlas, RectTransformData,

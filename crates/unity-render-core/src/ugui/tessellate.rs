@@ -255,9 +255,7 @@ fn emit_image_2d(
         }
         UguiImageType::Sliced => {
             let Some(sp) = img.sprite.filter(|s| {
-                s.rect_size[0] > 0.0
-                    && s.rect_size[1] > 0.0
-                    && s.border.iter().any(|&b| b > 0.0)
+                s.rect_size[0] > 0.0 && s.rect_size[1] > 0.0 && s.border.iter().any(|&b| b > 0.0)
             }) else {
                 emit_unity_uv_quad_2d(
                     out,
@@ -353,7 +351,10 @@ fn emit_image_2d(
                     let s = (ref_ppu / ppu)
                         * img.pixels_per_unit_multiplier.max(1e-4)
                         * resolved.canvas_scale;
-                    ((sp.rect_size[0] * s).max(1.0), (sp.rect_size[1] * s).max(1.0))
+                    (
+                        (sp.rect_size[0] * s).max(1.0),
+                        (sp.rect_size[1] * s).max(1.0),
+                    )
                 }
                 _ => ((x1 - x0).max(1.0), (y1 - y0).max(1.0)),
             };
@@ -487,7 +488,9 @@ fn emit_image_2d(
                         resolved.pivot_screen,
                     );
                 }
-                UguiFillMethod::Radial90 | UguiFillMethod::Radial180 | UguiFillMethod::Radial360 => {
+                UguiFillMethod::Radial90
+                | UguiFillMethod::Radial180
+                | UguiFillMethod::Radial360 => {
                     let tris = radial_fill_unit_triangles(
                         img.fill_method,
                         img.fill_origin,
@@ -1097,9 +1100,7 @@ fn emit_image_3d(
         }
         UguiImageType::Sliced => {
             let Some(sp) = img.sprite.filter(|s| {
-                s.rect_size[0] > 0.0
-                    && s.rect_size[1] > 0.0
-                    && s.border.iter().any(|&b| b > 0.0)
+                s.rect_size[0] > 0.0 && s.rect_size[1] > 0.0 && s.border.iter().any(|&b| b > 0.0)
             }) else {
                 builder.push_clipped_quad(
                     x0,
@@ -1181,7 +1182,10 @@ fn emit_image_3d(
                 Some(sp) if sp.rect_size[0] > 0.0 && sp.rect_size[1] > 0.0 => {
                     let ppu = sp.pixels_per_unit.max(1e-4);
                     let s = (ref_ppu / ppu) * img.pixels_per_unit_multiplier.max(1e-4);
-                    ((sp.rect_size[0] * s).max(1.0), (sp.rect_size[1] * s).max(1.0))
+                    (
+                        (sp.rect_size[0] * s).max(1.0),
+                        (sp.rect_size[1] * s).max(1.0),
+                    )
                 }
                 _ => ((x1 - x0).max(1.0), (y1 - y0).max(1.0)),
             };
@@ -1298,7 +1302,9 @@ fn emit_image_3d(
                         clip,
                     );
                 }
-                UguiFillMethod::Radial90 | UguiFillMethod::Radial180 | UguiFillMethod::Radial360 => {
+                UguiFillMethod::Radial90
+                | UguiFillMethod::Radial180
+                | UguiFillMethod::Radial360 => {
                     let tris = radial_fill_unit_triangles(
                         img.fill_method,
                         img.fill_origin,
@@ -1357,9 +1363,21 @@ fn radial_fill_unit_triangles(
             let sweep = PI * amount;
             match origin.rem_euclid(4) {
                 0 => ([0.5, 0.0], if clockwise { PI } else { 0.0 }, sweep),
-                1 => ([0.0, 0.5], if clockwise { FRAC_PI_2 } else { -FRAC_PI_2 }, sweep),
+                1 => (
+                    [0.0, 0.5],
+                    if clockwise { FRAC_PI_2 } else { -FRAC_PI_2 },
+                    sweep,
+                ),
                 2 => ([0.5, 1.0], if clockwise { 0.0 } else { -PI }, sweep),
-                _ => ([1.0, 0.5], if clockwise { 3.0 * FRAC_PI_2 } else { FRAC_PI_2 }, sweep),
+                _ => (
+                    [1.0, 0.5],
+                    if clockwise {
+                        3.0 * FRAC_PI_2
+                    } else {
+                        FRAC_PI_2
+                    },
+                    sweep,
+                ),
             }
         }
         UguiFillMethod::Radial360 => {

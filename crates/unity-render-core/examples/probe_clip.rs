@@ -11,7 +11,9 @@ use unity_asset_model::object::Resolver;
 use unity_asset_model::scene::Scene;
 
 fn main() -> anyhow::Result<()> {
-    let path = std::env::args().nth(1).expect("usage: probe_clip <file.vrca>");
+    let path = std::env::args()
+        .nth(1)
+        .expect("usage: probe_clip <file.vrca>");
     let bytes = std::fs::read(&path)?;
     let bundle = Bundle::from_bytes(&bytes)?;
     let resolver = Resolver::new(&bundle);
@@ -69,7 +71,7 @@ fn main() -> anyhow::Result<()> {
                 *attr_seen.entry(b.attribute).or_default() += 1;
             }
         }
-        if best.as_ref().map_or(true, |(n, ..)| n_transform > *n) {
+        if best.as_ref().is_none_or(|(n, ..)| n_transform > *n) {
             best = Some((n_transform, obj.path_id(), clip));
         }
     }
@@ -96,7 +98,10 @@ fn main() -> anyhow::Result<()> {
         clip.muscle.stop_time,
         clip.muscle.index_array.len()
     );
-    println!("   index_array (first 40): {:?}", &clip.muscle.index_array[..40.min(clip.muscle.index_array.len())]);
+    println!(
+        "   index_array (first 40): {:?}",
+        &clip.muscle.index_array[..40.min(clip.muscle.index_array.len())]
+    );
 
     // All bindings, with resolved anim_path.
     println!("\n   -- bindings --");
@@ -134,7 +139,11 @@ fn main() -> anyhow::Result<()> {
     let dc = &m.clip.dense;
     println!(
         "   dense: frame_count={} curve_count={} sample_rate={} begin={} samples={}",
-        dc.frame_count, dc.curve_count, dc.sample_rate, dc.begin_time, dc.samples.len()
+        dc.frame_count,
+        dc.curve_count,
+        dc.sample_rate,
+        dc.begin_time,
+        dc.samples.len()
     );
     if dc.curve_count > 0 && dc.frame_count > 0 {
         println!("   dense samples (first row, {} curves):", dc.curve_count);
@@ -142,7 +151,10 @@ fn main() -> anyhow::Result<()> {
         println!("     {:?}", row);
     }
     println!("   constant: data len={}", m.clip.constant.data.len());
-    println!("   constant data: {:?}", &m.clip.constant.data[..40.min(m.clip.constant.data.len())]);
+    println!(
+        "   constant data: {:?}",
+        &m.clip.constant.data[..40.min(m.clip.constant.data.len())]
+    );
 
     // crc32 candidates for reference.
     for name in ["m_LocalPosition", "m_LocalRotation", "m_LocalScale"] {

@@ -142,7 +142,15 @@ pub fn compute_screen_layout(scene: &UguiScene, width: u32, height: u32) -> Ugui
             parent_node: None,
         };
         for &root_idx in &canvas.root_nodes {
-            walk_node(scene, root_idx, &ctx, &root_state, None, &mut layout.nodes, 0);
+            walk_node(
+                scene,
+                root_idx,
+                &ctx,
+                &root_state,
+                None,
+                &mut layout.nodes,
+                0,
+            );
         }
     }
 
@@ -181,7 +189,15 @@ pub fn compute_world_canvas_layout(scene: &UguiScene, canvas_index: usize) -> Ug
         parent_node: None,
     };
     for &root_idx in &canvas.root_nodes {
-        walk_node(scene, root_idx, &ctx, &root_state, None, &mut layout.nodes, 0);
+        walk_node(
+            scene,
+            root_idx,
+            &ctx,
+            &root_state,
+            None,
+            &mut layout.nodes,
+            0,
+        );
     }
     layout
 }
@@ -385,7 +401,15 @@ fn walk_node(
         }
     } else {
         for &child_idx in &node.children {
-            walk_node(scene, child_idx, ctx, &child_inherited, None, out, depth + 1);
+            walk_node(
+                scene,
+                child_idx,
+                ctx,
+                &child_inherited,
+                None,
+                out,
+                depth + 1,
+            );
         }
     }
 }
@@ -663,7 +687,10 @@ fn compute_linear_layout(
     let (lerp, surplus) = if available <= total_min {
         (0.0, 0.0)
     } else if available < total_pref {
-        ((available - total_min) / (total_pref - total_min).max(1e-6), 0.0)
+        (
+            (available - total_min) / (total_pref - total_min).max(1e-6),
+            0.0,
+        )
     } else {
         (1.0, available - total_pref)
     };
@@ -688,7 +715,11 @@ fn compute_linear_layout(
         };
         let slot = mn + (pf - mn) * lerp + flex_extra;
         slot_sizes.push(slot);
-        child_main_sizes.push(if control_main { slot } else { item.base[main_axis] });
+        child_main_sizes.push(if control_main {
+            slot
+        } else {
+            item.base[main_axis]
+        });
     }
 
     let total_used: f32 = slot_sizes.iter().sum::<f32>() + total_spacing;

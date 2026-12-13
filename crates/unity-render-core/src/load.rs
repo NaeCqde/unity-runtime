@@ -34,6 +34,10 @@ use anyhow::{bail, Result};
 
 #[cfg(feature = "bundle")]
 use unity_asset_io::Bundle;
+#[cfg(feature = "animation")]
+use unity_asset_model::classes::animation_clip::AnimationClip;
+#[cfg(feature = "textures")]
+use unity_asset_model::classes::texture::Texture2D;
 #[cfg(feature = "bundle")]
 use unity_asset_model::{
     classes::{
@@ -46,25 +50,21 @@ use unity_asset_model::{
     object::Resolver,
     scene::Scene,
 };
-#[cfg(feature = "animation")]
-use unity_asset_model::classes::animation_clip::AnimationClip;
-#[cfg(feature = "textures")]
-use unity_asset_model::classes::texture::Texture2D;
 #[cfg(feature = "textures")]
 use unity_asset_textures::{decode as decode_texture, Format};
 
-use crate::model::RenderScene;
 #[cfg(feature = "bundle")]
 use crate::math::Mat4;
+use crate::model::RenderScene;
+#[cfg(feature = "textures")]
+use crate::model::Texture;
+#[cfg(feature = "animation")]
+use crate::model::{Animation, BoneTrack};
 #[cfg(feature = "bundle")]
 use crate::model::{
     Bone, Material as RenderMaterial, RenderLayer, RenderMesh, SkinWeights,
     SubMesh as RenderSubMesh, Surface,
 };
-#[cfg(feature = "animation")]
-use crate::model::{Animation, BoneTrack};
-#[cfg(feature = "textures")]
-use crate::model::Texture;
 
 /// The UnityFS magic: the first four bytes of every UnityFS bundle are `UnityFS`.
 const UNITYFS_MAGIC: &[u8; 7] = b"UnityFS";
@@ -75,8 +75,7 @@ const UNITYFS_MAGIC: &[u8; 7] = b"UnityFS";
 /// bare `.assets` all load the same way.
 #[cfg(feature = "fs")]
 pub fn load_any(path: &Path) -> Result<RenderScene> {
-    let bytes = std::fs::read(path)
-        .with_context(|| format!("reading {}", path.display()))?;
+    let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
     let name = path
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
@@ -181,7 +180,14 @@ fn load_bundle(name: &str, bytes: &[u8]) -> Result<RenderScene> {
         if !renderer.enabled {
             continue;
         }
-        match add_renderer(&resolver, &scene, &mut out, &mut cache, &renderer, obj.file_index) {
+        match add_renderer(
+            &resolver,
+            &scene,
+            &mut out,
+            &mut cache,
+            &renderer,
+            obj.file_index,
+        ) {
             Ok(()) => {}
             Err(e) => {
                 // A malformed renderer should not sink the whole scene; skip it and keep going.
@@ -737,13 +743,8 @@ fn add_texture(
 
     let format = Format::from_unity_texture_format(tex.texture_format)
         .ok_or_else(|| anyhow::anyhow!("unknown texture format {}", tex.texture_format))?;
-    let data = decode_texture(
-        format,
-        tex.width as u32,
-        tex.height as u32,
-        &tex.image_data,
-    )
-    .context("decoding the texture")?;
+    let data = decode_texture(format, tex.width as u32, tex.height as u32, &tex.image_data)
+        .context("decoding the texture")?;
 
     out.textures.push(Texture {
         width: tex.width as u32,
@@ -864,7 +865,11 @@ fn build_animation(
 /// same attribute selects the curve. This is a first pass: it reads the dense/streamed curve for
 /// the binding and samples it at the clip's keyframe times.
 #[cfg(feature = "animation")]
-fn build_track(clip: &AnimationClip, node: &unity_asset_model::scene::Node, attr: u32) -> BoneTrack {
+fn build_track(
+    clip: &AnimationClip,
+    node: &unity_asset_model::scene::Node,
+    attr: u32,
+) -> BoneTrack {
     let _ = (clip, node, attr);
     BoneTrack::default()
 }
@@ -1008,7 +1013,10 @@ fn add_ugui_canvases(
                 .unwrap_or_else(|_| Mat4::identity());
             (xform, [root_rt.size_delta.x, root_rt.size_delta.y])
         } else {
-            (Mat4::identity(), [root_rt.size_delta.x, root_rt.size_delta.y])
+            (
+                Mat4::identity(),
+                [root_rt.size_delta.x, root_rt.size_delta.y],
+            )
         };
 
         let root_node_idx = walk_rect_transform(
@@ -1172,7 +1180,11 @@ fn walk_rect_transform(
             anchored_position: [rt.anchored_position.x, rt.anchored_position.y],
             size_delta: [rt.size_delta.x, rt.size_delta.y],
             pivot: [rt.pivot.x, rt.pivot.y],
-            local_position: [rt.local_position.x, rt.local_position.y, rt.local_position.z],
+            local_position: [
+                rt.local_position.x,
+                rt.local_position.y,
+                rt.local_position.z,
+            ],
             local_rotation: [
                 rt.local_rotation.x,
                 rt.local_rotation.y,
@@ -1583,7 +1595,9 @@ fn convert_canvas_scaler(
 }
 
 #[cfg(feature = "bundle")]
-fn convert_image_type(t: unity_asset_model::classes::ugui::ImageType) -> crate::ugui::UguiImageType {
+fn convert_image_type(
+    t: unity_asset_model::classes::ugui::ImageType,
+) -> crate::ugui::UguiImageType {
     use unity_asset_model::classes::ugui::ImageType as M;
     match t {
         M::Simple => crate::ugui::UguiImageType::Simple,

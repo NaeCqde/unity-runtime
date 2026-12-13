@@ -17,7 +17,10 @@ use unity_render_gpu::{FoveationConfig, Renderer, ShaderMode};
 
 /// Load a Unity input and render it, in a window, to PNG(s) or to an animated GIF.
 #[derive(Parser)]
-#[command(name = "unity-render", about = "Render any Unity input like Unity's play mode")]
+#[command(
+    name = "unity-render",
+    about = "Render any Unity input like Unity's play mode"
+)]
 struct Cli {
     /// What to render: one or more .vrca, .bundle, .assets, .unitypackage, .unity scenes or project
     /// directories. Everything after the first is placed beside the rest, so a world and several
@@ -159,8 +162,14 @@ fn main() -> anyhow::Result<()> {
             if count == 1 && !cli.turntable {
                 renderer.render_to_png(&gpu, &camera, cli.time, width, height, path)?;
             } else {
-                let schedule =
-                    build_frame_schedule(camera, cli.time, count, cli.fps, cli.speed, cli.turntable);
+                let schedule = build_frame_schedule(
+                    camera,
+                    cli.time,
+                    count,
+                    cli.fps,
+                    cli.speed,
+                    cli.turntable,
+                );
                 renderer.render_frames(&gpu, &schedule, width, height, |idx, pixels| {
                     let frame_path = sequence_path(path, idx);
                     Renderer::write_png(&frame_path, width, height, &pixels)
@@ -202,9 +211,7 @@ fn main() -> anyhow::Result<()> {
             "windowed" => unity_render_cli::ScreenMode::Windowed,
             "borderless" => unity_render_cli::ScreenMode::Borderless,
             "exclusive" => unity_render_cli::ScreenMode::Exclusive,
-            other => bail!(
-                "unknown --fullscreen {other:?}: use windowed, borderless or exclusive"
-            ),
+            other => bail!("unknown --fullscreen {other:?}: use windowed, borderless or exclusive"),
         };
         let options = unity_render_cli::Options {
             mode,
@@ -232,7 +239,9 @@ fn main() -> anyhow::Result<()> {
             foveation,
             cli.no_ugui,
         );
-        bail!("this build has no window support (enable the `window` feature, or pass --png / --gif)")
+        bail!(
+            "this build has no window support (enable the `window` feature, or pass --png / --gif)"
+        )
     }
 }
 
@@ -265,7 +274,10 @@ fn sequence_path(template: &Path, index: usize) -> PathBuf {
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("frame");
-    let ext = template.extension().and_then(|s| s.to_str()).unwrap_or("png");
+    let ext = template
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("png");
     let file_name = format!("{stem}_{index:04}.{ext}");
     match template.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent.join(file_name),

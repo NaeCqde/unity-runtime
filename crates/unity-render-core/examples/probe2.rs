@@ -7,10 +7,20 @@ fn main() -> anyhow::Result<()> {
     match unity_asset_io::Bundle::from_bytes_unparsed(&bytes) {
         Ok(b) => {
             let h = b.header();
-            println!("header unity_version={} rev={} files_parsed={}", h.unity_version, h.unity_revision, b.files().len());
+            println!(
+                "header unity_version={} rev={} files_parsed={}",
+                h.unity_version,
+                h.unity_revision,
+                b.files().len()
+            );
             println!("nodes={}", b.nodes().len());
             for (i, n) in b.nodes().iter().enumerate() {
-                println!("  node {i} path={} serialized={} size={}", n.path, n.is_serialized(), n.size);
+                println!(
+                    "  node {i} path={} serialized={} size={}",
+                    n.path,
+                    n.is_serialized(),
+                    n.size
+                );
             }
         }
         Err(e) => println!("unparsed failed: {e:#}"),

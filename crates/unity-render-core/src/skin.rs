@@ -52,7 +52,8 @@ pub fn palette_into(
     }
     // Accumulate the global matrix down the hierarchy. Resolve iteratively so any bone order works:
     // each pass resolves every bone whose parent is already resolved, until nothing progresses.
-    let mut global: Vec<Option<Mat4>> = vec![None; n];    for _ in 0..n {
+    let mut global: Vec<Option<Mat4>> = vec![None; n];
+    for _ in 0..n {
         let mut progressed = false;
         for i in 0..n {
             if global[i].is_some() {
@@ -77,12 +78,9 @@ pub fn palette_into(
     out.resize(n, [0.0f32; 16]);
     for i in 0..n {
         let g = global[i].unwrap_or(local[i]);
-        let bp = Mat4(
-            bind_poses
-                .get(i)
-                .copied()
-                .unwrap_or([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]),
-        );
+        let bp = Mat4(bind_poses.get(i).copied().unwrap_or([
+            0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+        ]));
         out[i] = g.mul(&bp).0;
     }
 }

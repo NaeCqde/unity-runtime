@@ -49,7 +49,15 @@ fn main() -> anyhow::Result<()> {
 
     // One warm-up frame, so pipeline creation and the first uploads are not in the average.
     renderer.prepare(&gpu, 0.0);
-    renderer.draw_into(&gpu, &view, &target, unity_render_gpu::wgpu::TextureFormat::Rgba8UnormSrgb, &depth, width, height)?;
+    renderer.draw_into(
+        &gpu,
+        &view,
+        &target,
+        unity_render_gpu::wgpu::TextureFormat::Rgba8UnormSrgb,
+        &depth,
+        width,
+        height,
+    )?;
 
     let mut prepare = std::time::Duration::ZERO;
     let mut draw = std::time::Duration::ZERO;
@@ -60,7 +68,15 @@ fn main() -> anyhow::Result<()> {
         renderer.prepare(&gpu, time);
         prepare += t.elapsed();
         let t = Instant::now();
-        renderer.draw_into(&gpu, &view, &target, unity_render_gpu::wgpu::TextureFormat::Rgba8UnormSrgb, &depth, width, height)?;
+        renderer.draw_into(
+            &gpu,
+            &view,
+            &target,
+            unity_render_gpu::wgpu::TextureFormat::Rgba8UnormSrgb,
+            &depth,
+            width,
+            height,
+        )?;
         // Wait for the GPU, so the timing is the frame's cost and not just its submission.
         let _ = device.poll(unity_render_gpu::wgpu::PollType::Wait {
             submission_index: None,

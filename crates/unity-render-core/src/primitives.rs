@@ -228,7 +228,13 @@ fn build_plane() -> PrimitiveMesh {
         for ix in 0..=SUBDIVS {
             let ux = ix as f32 / SUBDIVS as f32;
             let x = -half + ux * SIZE;
-            push_vertex(&mut verts, [x, 0.0, z], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [ux, vz]);
+            push_vertex(
+                &mut verts,
+                [x, 0.0, z],
+                [0.0, 1.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [ux, vz],
+            );
         }
     }
 
@@ -405,7 +411,7 @@ fn build_capsule() -> PrimitiveMesh {
     const HALF_CYL: f32 = 0.5;
 
     let mut ring_profile: Vec<(f32, f32, f32, f32)> = Vec::new(); // (y, r, ny, nr)
-    // Top hemisphere: phi from 0 (+Y pole) to PI/2 (equator at +HALF_CYL).
+                                                                  // Top hemisphere: phi from 0 (+Y pole) to PI/2 (equator at +HALF_CYL).
     for i in 0..=HEMI_RINGS {
         let phi = (i as f32 / HEMI_RINGS as f32) * std::f32::consts::FRAC_PI_2;
         let (sp, cp) = phi.sin_cos();
@@ -413,8 +419,8 @@ fn build_capsule() -> PrimitiveMesh {
     }
     // Bottom hemisphere: phi from PI/2 (equator at -HALF_CYL) to PI (-Y pole).
     for i in 0..=HEMI_RINGS {
-        let phi =
-            std::f32::consts::FRAC_PI_2 + (i as f32 / HEMI_RINGS as f32) * std::f32::consts::FRAC_PI_2;
+        let phi = std::f32::consts::FRAC_PI_2
+            + (i as f32 / HEMI_RINGS as f32) * std::f32::consts::FRAC_PI_2;
         let (sp, cp) = phi.sin_cos();
         ring_profile.push((-HALF_CYL + cp * RADIUS, sp * RADIUS, cp, sp));
     }
@@ -505,15 +511,26 @@ mod tests {
 
             for tri in mesh.indices.as_chunks::<3>().0 {
                 for &idx in tri {
-                    assert!(idx < mesh.vertex_count, "{kind:?} index {idx} out of bounds");
+                    assert!(
+                        idx < mesh.vertex_count,
+                        "{kind:?} index {idx} out of bounds"
+                    );
                 }
                 let pos = |i: u32| {
                     let o = i as usize * 11;
-                    [mesh.vertex_data[o], mesh.vertex_data[o + 1], mesh.vertex_data[o + 2]]
+                    [
+                        mesh.vertex_data[o],
+                        mesh.vertex_data[o + 1],
+                        mesh.vertex_data[o + 2],
+                    ]
                 };
                 let nrm = |i: u32| {
                     let o = i as usize * 11 + 3;
-                    [mesh.vertex_data[o], mesh.vertex_data[o + 1], mesh.vertex_data[o + 2]]
+                    [
+                        mesh.vertex_data[o],
+                        mesh.vertex_data[o + 1],
+                        mesh.vertex_data[o + 2],
+                    ]
                 };
                 let p0 = pos(tri[0]);
                 let p1 = pos(tri[1]);

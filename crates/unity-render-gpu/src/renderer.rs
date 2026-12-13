@@ -28,9 +28,7 @@ use unity_render_core::culling::{
 use unity_render_core::math::{self, Mat4};
 use unity_render_core::model::{Material, RenderLayer, RenderScene, Surface};
 use unity_render_core::skin;
-use unity_render_core::ugui::{
-    GlyphAtlas, UguiEvent, UguiInteractionState, UguiLayout, UguiScene,
-};
+use unity_render_core::ugui::{GlyphAtlas, UguiEvent, UguiInteractionState, UguiLayout, UguiScene};
 use unity_render_core::ui::{UiDrawList, UiTexture};
 use wgpu::util::DeviceExt;
 
@@ -562,12 +560,13 @@ impl Renderer {
     }
 
     fn build(adapter: wgpu::Adapter) -> Result<Self> {
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("unity-render"),
-            required_features: wgpu::Features::empty(),
-            required_limits: adapter.limits(),
-            ..Default::default()
-        }))?;
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                label: Some("unity-render"),
+                required_features: wgpu::Features::empty(),
+                required_limits: adapter.limits(),
+                ..Default::default()
+            }))?;
 
         let uniform_entry =
             |binding: u32, visibility: wgpu::ShaderStages| wgpu::BindGroupLayoutEntry {
@@ -751,15 +750,16 @@ impl Renderer {
             instance_layout,
         ];
 
-        let shadow_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("shadow"),
-            bind_group_layouts: &[
-                Some(&globals_layout),
-                Some(&draw_layout),
-                Some(&bones_layout),
-            ],
-            immediate_size: 0,
-        });
+        let shadow_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("shadow"),
+                bind_group_layouts: &[
+                    Some(&globals_layout),
+                    Some(&draw_layout),
+                    Some(&bones_layout),
+                ],
+                immediate_size: 0,
+            });
 
         let shadow_pipeline =
             |label: &str, vertex: &str, layouts: &[wgpu::VertexBufferLayout<'static>]| {
@@ -937,19 +937,18 @@ impl Renderer {
                 label: Some("ui 2d uniform"),
                 entries: &[uniform_entry(0, wgpu::ShaderStages::VERTEX)],
             });
-        let ui_2d_tex_layout =
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("ui 2d texture"),
-                entries: &[
-                    texture_entry(0),
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 1,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                        count: None,
-                    },
-                ],
-            });
+        let ui_2d_tex_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("ui 2d texture"),
+            entries: &[
+                texture_entry(0),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
         let ui_2d_pipeline_layout =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("ui 2d"),
@@ -1118,7 +1117,13 @@ impl Renderer {
         // One GPU bind group per scene material, plus a trailing default fallback.
         let mut materials = Vec::with_capacity(scene.materials.len() + 1);
         for mat in &scene.materials {
-            materials.push(self.material_group(mat, &textures, &white_srgb, &white_linear, &flat_normal));
+            materials.push(self.material_group(
+                mat,
+                &textures,
+                &white_srgb,
+                &white_linear,
+                &flat_normal,
+            ));
         }
         let default_mat_idx = materials.len();
         materials.push(self.material_group(
@@ -1207,7 +1212,9 @@ impl Renderer {
                     idx
                 };
 
-                let world_bounds = geometries[geo_idx].local_bounds.transformed(&mesh.transform);
+                let world_bounds = geometries[geo_idx]
+                    .local_bounds
+                    .transformed(&mesh.transform);
                 static_batches[batch_idx].instances.push(StaticInstance {
                     model: mesh.transform.0,
                     world_bounds,
@@ -1465,8 +1472,7 @@ impl Renderer {
             self.instance_capacity.set(new_cap);
         }
         let buf = self.instance_buffer.borrow();
-        self.queue
-            .write_buffer(&buf, 0, bytemuck::cast_slice(data));
+        self.queue.write_buffer(&buf, 0, bytemuck::cast_slice(data));
     }
 
     /// Recompute the bone palettes and draw the shadow map: the once-per-frame half of a frame.
@@ -1496,15 +1502,8 @@ impl Renderer {
         }
         let fov = self.foveation.get();
         if !fov.is_active() {
-            let stats = self.draw_layer_pass(
-                scene,
-                view,
-                RenderLayer::World,
-                color,
-                format,
-                depth,
-                true,
-            );
+            let stats =
+                self.draw_layer_pass(scene, view, RenderLayer::World, color, format, depth, true);
             self.last_stats.set(stats);
             return Ok(());
         }
@@ -1522,7 +1521,9 @@ impl Renderer {
 
         let px0 = ((cx - du) * width as f32).floor().clamp(0.0, width as f32) as u32;
         let px1 = ((cx + du) * width as f32).ceil().clamp(0.0, width as f32) as u32;
-        let py0 = ((cy - dv) * height as f32).floor().clamp(0.0, height as f32) as u32;
+        let py0 = ((cy - dv) * height as f32)
+            .floor()
+            .clamp(0.0, height as f32) as u32;
         let py1 = ((cy + dv) * height as f32).ceil().clamp(0.0, height as f32) as u32;
         let raw_inner_w = px1.saturating_sub(px0);
         let raw_inner_h = py1.saturating_sub(py0);
@@ -1653,15 +1654,8 @@ impl Renderer {
         if !scene.has_ui_layer {
             return Ok(());
         }
-        let ui_stats = self.draw_layer_pass(
-            scene,
-            view,
-            RenderLayer::Ui,
-            color,
-            format,
-            depth,
-            false,
-        );
+        let ui_stats =
+            self.draw_layer_pass(scene, view, RenderLayer::Ui, color, format, depth, false);
         let mut combined = self.last_stats.get();
         combined.total_instances += ui_stats.total_instances;
         combined.drawn_instances += ui_stats.drawn_instances;
@@ -1728,7 +1722,9 @@ impl Renderer {
 
         let mut encoder = self
             .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("ui 2d") });
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("ui 2d"),
+            });
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("ui 2d"),
@@ -1860,7 +1856,13 @@ impl Renderer {
         draw_list.clear();
         *last_layout = ugui.build_screen_ui(width, height, state, atlas, handle, draw_list);
         if atlas.version() != *atlas_version {
-            self.update_ui_texture_bytes(handle, atlas.width(), atlas.height(), false, atlas.pixels());
+            self.update_ui_texture_bytes(
+                handle,
+                atlas.width(),
+                atlas.height(),
+                false,
+                atlas.pixels(),
+            );
             *atlas_version = atlas.version();
         }
         self.draw_ui_2d_into(Some(scene), draw_list, color, format, width, height, clear)
@@ -2051,8 +2053,7 @@ impl Renderer {
                 }
                 for inst in &batch.instances {
                     stats.total_instances += 1;
-                    if lod_settings.frustum_culling
-                        && !frustum.intersects_sphere(inst.world_bounds)
+                    if lod_settings.frustum_culling && !frustum.intersects_sphere(inst.world_bounds)
                     {
                         stats.frustum_culled += 1;
                         continue;
@@ -2199,11 +2200,7 @@ impl Renderer {
                                 continue;
                             }
                             let idx_range = &lod_ranges[lod.min(lod_ranges.len() - 1)];
-                            pass.draw_indexed(
-                                idx_range.clone(),
-                                0,
-                                first_inst..first_inst + count,
-                            );
+                            pass.draw_indexed(idx_range.clone(), 0, first_inst..first_inst + count);
                             stats.draw_calls += 1;
                             stats.triangles +=
                                 ((idx_range.end - idx_range.start) / 3).saturating_mul(count);
@@ -2762,7 +2759,10 @@ impl Renderer {
     }
 
     /// Cached fullscreen foveation composite pipeline for `format` (writes both colour and depth).
-    fn foveate_pipeline(&self, format: wgpu::TextureFormat) -> std::cell::Ref<'_, wgpu::RenderPipeline> {
+    fn foveate_pipeline(
+        &self,
+        format: wgpu::TextureFormat,
+    ) -> std::cell::Ref<'_, wgpu::RenderPipeline> {
         if !self.foveate_pipelines.borrow().contains_key(&format) {
             let targets = [Some(wgpu::ColorTargetState {
                 format,
@@ -2808,7 +2808,10 @@ impl Renderer {
     }
 
     /// Cached 2D screen-space UI overlay pipeline for `format`.
-    fn ui_2d_pipeline(&self, format: wgpu::TextureFormat) -> std::cell::Ref<'_, wgpu::RenderPipeline> {
+    fn ui_2d_pipeline(
+        &self,
+        format: wgpu::TextureFormat,
+    ) -> std::cell::Ref<'_, wgpu::RenderPipeline> {
         if !self.ui_2d_pipelines.borrow().contains_key(&format) {
             let targets = [Some(wgpu::ColorTargetState {
                 format,
@@ -2925,10 +2928,14 @@ impl Renderer {
             (tex, view)
         };
 
-        let (outer_color, outer_color_view) = make_color("foveate outer color", outer_size.0, outer_size.1);
-        let (outer_depth, outer_depth_view) = make_depth("foveate outer depth", outer_size.0, outer_size.1);
-        let (inner_color, inner_color_view) = make_color("foveate inner color", inner_size.0, inner_size.1);
-        let (inner_depth, inner_depth_view) = make_depth("foveate inner depth", inner_size.0, inner_size.1);
+        let (outer_color, outer_color_view) =
+            make_color("foveate outer color", outer_size.0, outer_size.1);
+        let (outer_depth, outer_depth_view) =
+            make_depth("foveate outer depth", outer_size.0, outer_size.1);
+        let (inner_color, inner_color_view) =
+            make_color("foveate inner color", inner_size.0, inner_size.1);
+        let (inner_depth, inner_depth_view) =
+            make_depth("foveate inner depth", inner_size.0, inner_size.1);
 
         let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("foveate composite"),
@@ -3080,7 +3087,10 @@ impl Renderer {
             let mut scratch = self.instance_scratch.borrow_mut();
             scratch.clear();
             for batch in &scene.static_batches {
-                if batch.layer != RenderLayer::World || !batch.has_opaque || batch.instances.is_empty() {
+                if batch.layer != RenderLayer::World
+                    || !batch.has_opaque
+                    || batch.instances.is_empty()
+                {
                     batch_ranges.push((0, 0));
                     continue;
                 }
@@ -3153,7 +3163,9 @@ impl Renderer {
 
             let mut skinned_bound = false;
             for (mesh_idx, mesh) in scene.skinned_meshes.iter().enumerate() {
-                if mesh.layer != RenderLayer::World || !mesh.submeshes.iter().any(|s| !s.transparent) {
+                if mesh.layer != RenderLayer::World
+                    || !mesh.submeshes.iter().any(|s| !s.transparent)
+                {
                     continue;
                 }
                 if !skinned_bound {
@@ -3755,13 +3767,15 @@ mod tests {
             ..Default::default()
         };
         let positions = [
-            [0.0, 0.0, 0.0],    // close in view -> LOD0
-            [0.0, 0.0, 20.0],   // behind camera -> frustum culled
-            [0.0, 0.0, -55.0],  // far in view -> coarser LOD (LOD1 or LOD2)
+            [0.0, 0.0, 0.0],   // close in view -> LOD0
+            [0.0, 0.0, 20.0],  // behind camera -> frustum culled
+            [0.0, 0.0, -55.0], // far in view -> coarser LOD (LOD1 or LOD2)
         ];
         for p in positions {
             let m = Mat4::from_trs(p, [0.0, 0.0, 0.0, 1.0], [1.0, 1.0, 1.0]);
-            scene.meshes.push(primitives::make_mesh(Primitive::Sphere, 0, m));
+            scene
+                .meshes
+                .push(primitives::make_mesh(Primitive::Sphere, 0, m));
         }
         let gpu = renderer.upload(&scene).unwrap();
         let cam = Camera {
@@ -3809,7 +3823,8 @@ mod tests {
         };
 
         // World cube on the LEFT half at z = -1.0 (closer to camera at z = +4.0).
-        let occluder_xform = Mat4::from_trs([-0.9, 0.0, 1.0], [0.0, 0.0, 0.0, 1.0], [1.6, 2.0, 0.5]);
+        let occluder_xform =
+            Mat4::from_trs([-0.9, 0.0, 1.0], [0.0, 0.0, 0.0, 1.0], [1.6, 2.0, 0.5]);
         scene
             .meshes
             .push(primitives::make_mesh(Primitive::Cube, 0, occluder_xform));
@@ -3913,7 +3928,10 @@ mod tests {
         assert_eq!(qpx(2, 2)[3], 0, "outside quad UI must remain transparent");
         let inside_quad = qpx(20, 20);
         assert!(
-            inside_quad[0] > 200 && inside_quad[1] > 200 && inside_quad[2] < 30 && inside_quad[3] == 255,
+            inside_quad[0] > 200
+                && inside_quad[1] > 200
+                && inside_quad[2] < 30
+                && inside_quad[3] == 255,
             "expected yellow opaque custom UI texture pixel, got {inside_quad:?}"
         );
     }
@@ -4058,7 +4076,9 @@ mod tests {
         let mut state = UguiInteractionState::new();
 
         // 1) Default state: button is blue, RectMask2D clips child, Text draws bright glyphs.
-        let frame_default = renderer.render_with_ugui(&gpu, &cam, 0.0, &state, w, h).unwrap();
+        let frame_default = renderer
+            .render_with_ugui(&gpu, &cam, 0.0, &state, w, h)
+            .unwrap();
         let btn_default = px(&frame_default, 130, 40);
         assert!(
             btn_default[2] > 200 && btn_default[0] < 100 && btn_default[1] < 140,
@@ -4096,7 +4116,9 @@ mod tests {
         let (consumed, evs) = gpu.ugui_pointer_move(&mut state, 130.0, 40.0);
         assert!(consumed);
         assert!(evs.is_empty());
-        let frame_hover = renderer.render_with_ugui(&gpu, &cam, 0.0, &state, w, h).unwrap();
+        let frame_hover = renderer
+            .render_with_ugui(&gpu, &cam, 0.0, &state, w, h)
+            .unwrap();
         let btn_hover = px(&frame_hover, 130, 40);
         assert!(
             btn_hover[1] > 200 && btn_hover[0] < 100 && btn_hover[2] < 120,
@@ -4107,7 +4129,9 @@ mod tests {
         let (consumed, evs) = gpu.ugui_pointer_down(&mut state, 130.0, 40.0);
         assert!(consumed);
         assert!(evs.is_empty());
-        let frame_press = renderer.render_with_ugui(&gpu, &cam, 0.0, &state, w, h).unwrap();
+        let frame_press = renderer
+            .render_with_ugui(&gpu, &cam, 0.0, &state, w, h)
+            .unwrap();
         let btn_press = px(&frame_press, 130, 40);
         assert!(
             btn_press[0] > 200 && btn_press[1] < 100 && btn_press[2] < 100,

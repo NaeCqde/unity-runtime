@@ -307,10 +307,26 @@ fn horizontal_vertical_and_grid_layout_groups_with_layout_element() {
     let glayout = layout::compute_screen_layout(&gscene, 800, 600);
     // Row 0 (top = 190..160): col 0 x=[10..50], col 1 x=[60..100]
     // Row 1 (top = 155..125): col 0 x=[10..50], col 1 x=[60..100]
-    assert!(approx2(glayout.find_node(1).unwrap().min, [10.0, 160.0], 1e-4));
-    assert!(approx2(glayout.find_node(2).unwrap().min, [60.0, 160.0], 1e-4));
-    assert!(approx2(glayout.find_node(3).unwrap().min, [10.0, 125.0], 1e-4));
-    assert!(approx2(glayout.find_node(4).unwrap().min, [60.0, 125.0], 1e-4));
+    assert!(approx2(
+        glayout.find_node(1).unwrap().min,
+        [10.0, 160.0],
+        1e-4
+    ));
+    assert!(approx2(
+        glayout.find_node(2).unwrap().min,
+        [60.0, 160.0],
+        1e-4
+    ));
+    assert!(approx2(
+        glayout.find_node(3).unwrap().min,
+        [10.0, 125.0],
+        1e-4
+    ));
+    assert!(approx2(
+        glayout.find_node(4).unwrap().min,
+        [60.0, 125.0],
+        1e-4
+    ));
 }
 
 // ---------------------------------------------------------------------------
@@ -501,7 +517,11 @@ fn image_tiled_and_filled_modes() {
     fill_r.build_screen_ui(800, 600, &state, &mut atlas, UiTexture::Custom(0), &mut out);
     assert_eq!(out.indices.len(), 9); // 3 triangles
     for v in &out.vertices {
-        assert!(v.position[0] >= 50.0 - 1e-3, "expected right half, got {:?}", v.position);
+        assert!(
+            v.position[0] >= 50.0 - 1e-3,
+            "expected right half, got {:?}",
+            v.position
+        );
     }
 }
 
@@ -556,7 +576,11 @@ fn text_rich_text_wrapping_alignment_and_bitmap_atlas() {
     // Must have wrapped onto multiple lines (distinct Y coordinates).
     let min_y = glyphs.iter().map(|g| g.y).fold(f32::MAX, f32::min);
     let max_y = glyphs.iter().map(|g| g.y).fold(f32::MIN, f32::max);
-    assert!(max_y - min_y > 10.0, "expected wrapped lines, span={}", max_y - min_y);
+    assert!(
+        max_y - min_y > 10.0,
+        "expected wrapped lines, span={}",
+        max_y - min_y
+    );
 
     // 9-way alignment check: UpperLeft vs MiddleCenter vs LowerRight.
     let short_txt = |alignment| UguiText {
@@ -565,9 +589,24 @@ fn text_rich_text_wrapping_alignment_and_bitmap_atlas() {
         alignment,
         ..Default::default()
     };
-    let ul = atlas.layout_text(&short_txt(UguiTextAlignment::UpperLeft), &[], [200.0, 100.0], 1.0);
-    let mc = atlas.layout_text(&short_txt(UguiTextAlignment::MiddleCenter), &[], [200.0, 100.0], 1.0);
-    let lr = atlas.layout_text(&short_txt(UguiTextAlignment::LowerRight), &[], [200.0, 100.0], 1.0);
+    let ul = atlas.layout_text(
+        &short_txt(UguiTextAlignment::UpperLeft),
+        &[],
+        [200.0, 100.0],
+        1.0,
+    );
+    let mc = atlas.layout_text(
+        &short_txt(UguiTextAlignment::MiddleCenter),
+        &[],
+        [200.0, 100.0],
+        1.0,
+    );
+    let lr = atlas.layout_text(
+        &short_txt(UguiTextAlignment::LowerRight),
+        &[],
+        [200.0, 100.0],
+        1.0,
+    );
     assert!(ul[0].x < mc[0].x && mc[0].x < lr[0].x);
     assert!(ul[0].y < mc[0].y && mc[0].y < lr[0].y);
     // 2D glyph UV convention: top v < bottom v (top-down atlas).
@@ -635,9 +674,7 @@ fn rect_mask_2d_scissor_in_2d_and_software_clip_in_world_space() {
             size_delta: [40.0, 20.0],
             ..Default::default()
         },
-        mask: Some(UguiMask::RectMask2D {
-            padding: [0.0; 4],
-        }),
+        mask: Some(UguiMask::RectMask2D { padding: [0.0; 4] }),
         children: vec![1],
         ..Default::default()
     });
@@ -667,8 +704,16 @@ fn rect_mask_2d_scissor_in_2d_and_software_clip_in_world_space() {
     assert_eq!(mesh.layer, RenderLayer::Ui);
     // Every vertex must be clipped inside [-20..20] x [-10..10]!
     for v in mesh.vertex_data.as_chunks::<11>().0 {
-        assert!(v[0] >= -20.0 - 1e-4 && v[0] <= 20.0 + 1e-4, "unclipped x={}", v[0]);
-        assert!(v[1] >= -10.0 - 1e-4 && v[1] <= 10.0 + 1e-4, "unclipped y={}", v[1]);
+        assert!(
+            v[0] >= -20.0 - 1e-4 && v[0] <= 20.0 + 1e-4,
+            "unclipped x={}",
+            v[0]
+        );
+        assert!(
+            v[1] >= -10.0 - 1e-4 && v[1] <= 10.0 + 1e-4,
+            "unclipped y={}",
+            v[1]
+        );
     }
 }
 
@@ -883,7 +928,11 @@ fn bake_world_canvases_emits_ui_layer_meshes_unlit_materials_and_right_side_up_t
     UguiScene::bake_world_canvases(&mut scene);
 
     assert_eq!(scene.meshes.len(), 1);
-    assert_eq!(scene.textures.len(), 1, "expected baked WorldSpace glyph atlas");
+    assert_eq!(
+        scene.textures.len(),
+        1,
+        "expected baked WorldSpace glyph atlas"
+    );
     assert_eq!(scene.textures[0].name, "ugui_world_glyph_atlas");
 
     let mesh = &scene.meshes[0];

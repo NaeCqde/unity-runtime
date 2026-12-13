@@ -350,7 +350,10 @@ mod tests {
         let mut cam = Camera::default();
         cam.apply_preset(CameraPreset::Top);
         assert!(cam.pitch > 1.4);
-        assert_eq!(CameraPreset::from_name("iso"), Some(CameraPreset::Isometric));
+        assert_eq!(
+            CameraPreset::from_name("iso"),
+            Some(CameraPreset::Isometric)
+        );
         assert_eq!(CameraPreset::from_name("unknown"), None);
 
         cam.adjust_speed(2.0);

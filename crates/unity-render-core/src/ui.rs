@@ -124,7 +124,9 @@ impl UiDrawList {
                 }
             }
             let start = cmd.index_start as usize;
-            let end = start.saturating_add(cmd.index_count as usize).min(self.indices.len());
+            let end = start
+                .saturating_add(cmd.index_count as usize)
+                .min(self.indices.len());
             let mut i = start;
             while i + 2 < end {
                 let a = self.vertices.get(self.indices[i] as usize);
@@ -341,9 +343,8 @@ pub fn make_world_panel(
         ([-hw, hh, 0.0], [0.0, 0.0]),
     ];
     for (p, uv) in front {
-        vertex_data.extend_from_slice(&[
-            p[0], p[1], p[2], 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, uv[0], uv[1],
-        ]);
+        vertex_data
+            .extend_from_slice(&[p[0], p[1], p[2], 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, uv[0], uv[1]]);
     }
     indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
 

@@ -288,7 +288,11 @@ fn find_controlling_selectable(
     scene: &UguiScene,
     node_index: usize,
 ) -> Option<(usize, &UguiSelectable)> {
-    if let Some(sel) = scene.nodes.get(node_index).and_then(|n| n.selectable.as_ref()) {
+    if let Some(sel) = scene
+        .nodes
+        .get(node_index)
+        .and_then(|n| n.selectable.as_ref())
+    {
         if sel.target_graphic_node.is_none() || sel.target_graphic_node == Some(node_index) {
             return Some((node_index, sel));
         }

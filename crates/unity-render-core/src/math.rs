@@ -124,8 +124,22 @@ impl Mat4 {
         let x = normalize(cross(up, z));
         let y = cross(z, x);
         Mat4([
-            x[0], y[0], z[0], 0.0, x[1], y[1], z[1], 0.0, x[2], y[2], z[2], 0.0, -dot(x, eye),
-            -dot(y, eye), -dot(z, eye), 1.0,
+            x[0],
+            y[0],
+            z[0],
+            0.0,
+            x[1],
+            y[1],
+            z[1],
+            0.0,
+            x[2],
+            y[2],
+            z[2],
+            0.0,
+            -dot(x, eye),
+            -dot(y, eye),
+            -dot(z, eye),
+            1.0,
         ])
     }
 

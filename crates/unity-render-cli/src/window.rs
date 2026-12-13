@@ -201,12 +201,7 @@ pub fn run(scene: &RenderScene, camera: Camera, options: Options) -> Result<()> 
 /// and ScreenSpace uGUI have rendered, so custom UI is always drawn on top at full native
 /// resolution. Any non-passthrough geometry drawn into [`UiContext::ui`] also automatically blocks
 /// pointer events from reaching uGUI or camera controls underneath.
-pub fn run_with_ui<F>(
-    scene: &RenderScene,
-    camera: Camera,
-    options: Options,
-    on_ui: F,
-) -> Result<()>
+pub fn run_with_ui<F>(scene: &RenderScene, camera: Camera, options: Options, on_ui: F) -> Result<()>
 where
     F: FnMut(&mut UiContext<'_>),
 {
@@ -567,12 +562,7 @@ impl<H: CustomUiHandler> ApplicationHandler for App<'_, H> {
         }
     }
 
-    fn window_event(
-        &mut self,
-        event_loop: &ActiveEventLoop,
-        _id: WindowId,
-        event: WindowEvent,
-    ) {
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         // Keep essential cursor/modifier tracking up to date even when custom UI consumes an event.
         match &event {
             WindowEvent::ModifiersChanged(modifiers) => self.modifiers = modifiers.state(),
@@ -690,7 +680,11 @@ impl<H: CustomUiHandler> ApplicationHandler for App<'_, H> {
                         self.sync_renderer_settings();
                         eprintln!(
                             "unity-render: frustum culling = {}",
-                            if self.lod.frustum_culling { "on" } else { "off" }
+                            if self.lod.frustum_culling {
+                                "on"
+                            } else {
+                                "off"
+                            }
                         );
                     }
                     // Distance LOD toggle.
