@@ -9,7 +9,9 @@ publish.workspace = true
 [features]
 # PNG and GIF output from `Renderer::render_to_png` / `render_to_gif`. The CLI turns them on;
 # anything that only draws to a window (or to its own image buffer) does not need the encoders.
-default = []
+# Scene lighting and fog from the input (lights, fog, ambient, skybox material index). Turns on the
+# matching extraction in unity-render-core so `Renderer::upload` can capture it.
+world = ["unity-render-core/world"]
 png = ["dep:png"]
 gif = ["dep:gif"]
 

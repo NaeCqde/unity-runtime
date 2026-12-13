@@ -2,6 +2,25 @@
 // GPU instancing and GPU skinning. Shares the exact same bind-group layout as `sample.wgsl` so the
 // renderer can switch between PBR and Lite at zero resource cost.
 
+// The scene-wide lighting extras: up to 8 lights beyond the single key light plus fog. Every field
+// is zero when the input carried none, which keeps shading identical to the pre-world-lighting path.
+struct WorldGlobals {
+    // xyz position, w kind flag (0 spot, 1 directional, 2 point, 3 rectangle).
+    lights_pos: array<vec4<f32>, 8>,
+    // rgb colour times intensity, w range (0 = unlimited).
+    lights_color: array<vec4<f32>, 8>,
+    // x outer cone angle rad, y inner cone angle rad, zw unused.
+    lights_cone: array<vec4<f32>, 8>,
+    // xyz forward axis in world space, w unused.
+    lights_forward: array<vec4<f32>, 8>,
+    // x light count, yzw unused.
+    count_and_flags: vec4<f32>,
+    // rgb fog colour at full density, w enabled flag.
+    fog_color: vec4<f32>,
+    // x density, y linear start, z linear end, w mode as float (0 none .. 4 exp2).
+    fog_params: vec4<f32>,
+};
+
 struct Globals {
     view_proj: mat4x4<f32>,
     light_view: mat4x4<f32>,
@@ -9,6 +28,8 @@ struct Globals {
     light_dir: vec4<f32>,
     params: vec4<f32>,
     shadow: vec4<f32>,
+    // Scene lights and fog; the lite shader reads only the fog block from it.
+    world: WorldGlobals,
 };
 
 struct MaterialUniform {

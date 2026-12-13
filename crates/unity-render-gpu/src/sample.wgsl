@@ -3,6 +3,25 @@
 //
 // The same vertex entry points also drive the depth-only shadow pass.
 
+// The scene-wide lighting extras: up to 8 lights beyond the single key light plus fog. Every field
+// is zero when the input carried none, which keeps shading identical to the pre-world-lighting path.
+struct WorldGlobals {
+    // xyz position, w kind flag (0 spot, 1 directional, 2 point, 3 rectangle).
+    lights_pos: array<vec4<f32>, 8>,
+    // rgb colour times intensity, w range (0 = unlimited).
+    lights_color: array<vec4<f32>, 8>,
+    // x outer cone angle rad, y inner cone angle rad, zw unused.
+    lights_cone: array<vec4<f32>, 8>,
+    // xyz forward axis in world space, w unused.
+    lights_forward: array<vec4<f32>, 8>,
+    // x light count, yzw unused.
+    count_and_flags: vec4<f32>,
+    // rgb fog colour at full density, w enabled flag.
+    fog_color: vec4<f32>,
+    // x density, y linear start, z linear end, w mode as float (0 none .. 4 exp2).
+    fog_params: vec4<f32>,
+};
+
 struct Globals {
     view_proj: mat4x4<f32>,
     light_view: mat4x4<f32>,
@@ -12,6 +31,8 @@ struct Globals {
     params: vec4<f32>,
     // x = shadow texel size, y = depth bias, z = shadows enabled, w = unused.
     shadow: vec4<f32>,
+    // Scene lights and fog; zero when the input carried none.
+    world: WorldGlobals,
 };
 
 // Material parameters shared across every instance using the same material.
@@ -215,7 +236,70 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
     let env_spec = mix(f0, f0 * 0.35 + vec3<f32>(0.02), rough);
     let ambient = diffuse_color * ambient_light + env_spec * ambient_light * 2.0;
 
-    let color = direct + ambient + emission;
+    var color = direct + ambient + emission;
+
+    // Extra scene lights beyond the key light: point and spot with range attenuation and cone falloff,
+    // plus any directional light the scene itself carries. Skipped entirely when the input had none.
+    let light_count = u32(globals.world.count_and_flags.x);
+    for (var i = 0u; i < light_count && i < 8u; i++) {
+        let kind = globals.world.lights_pos[i].w;
+        let lp = globals.world.lights_pos[i].xyz;
+        let lc = globals.world.lights_color[i];
+        let range = lc.w;
+        var atten = 1.0;
+        var dir_to_light = vec3<f32>(0.0);
+        if (kind > 0.5 && kind < 1.5) {
+            // A second directional light: same treatment as the key light but without its own direction.
+            dir_to_light = normalize(-globals.light_dir.xyz);
+        } else {
+            let to_light = lp - in.world;
+            let dist = length(to_light);
+            dir_to_light = to_light / max(dist, 1e-4);
+            if (range > 0.0) {
+                atten = clamp(1.0 - dist / range, 0.0, 1.0);
+                atten = atten * atten;
+            } else {
+                atten = 1.0 / (1.0 + dist * dist * 0.02);
+            }
+            if (kind < 0.5) {
+                // Spot cone: full intensity inside the inner angle, fading to zero at the outer angle.
+                let fwd = globals.world.lights_forward[i].xyz;
+                let cos_angle = dot(-dir_to_light, fwd);
+                let cos_outer = cos(globals.world.lights_cone[i].x * 0.5);
+                let cos_inner = cos(globals.world.lights_cone[i].y * 0.5);
+                atten *= smoothstep(cos_outer, cos_inner, cos_angle);
+            }
+        }
+        let n_dot_l2 = max(dot(n, dir_to_light), 0.0);
+        if (n_dot_l2 <= 0.0 || atten <= 0.0) {
+            continue;
+        }
+        let h2 = normalize(dir_to_light + v);
+        let n_dot_h2 = max(dot(n, h2), 0.0);
+        let f2 = fresnel_schlick(max(dot(h2, v), 0.0), f0);
+        let spec2 = distribution_ggx(n_dot_h2, rough) * geometry_smith(n_dot_v, n_dot_l2, rough)
+            * f2 / max(4.0 * n_dot_v * n_dot_l2, 1e-4);
+        let kd2 = vec3<f32>(1.0) - f2;
+        color += (kd2 * diffuse_color / PI + spec2) * lc.rgb * atten * n_dot_l2;
+    }
+
+    // Distance fog in the mode the scene's RenderSettings asked for.
+    if (globals.world.fog_color.w > 0.5) {
+        let dist = length(globals.cam_pos.xyz - in.world);
+        var factor = 0.0;
+        let mode = globals.world.fog_params.w;
+        if (mode < 1.5 && mode > 0.5) {
+            // Linear between start and end.
+            factor = clamp((dist - globals.world.fog_params.y)
+                / max(globals.world.fog_params.z - globals.world.fog_params.y, 1e-4), 0.0, 1.0);
+        } else if (mode > 1.5) {
+            // Exponential in distance, squared for exp2.
+            let d = dist * globals.world.fog_params.x;
+            factor = 1.0 - exp(-(d * d) * select(0.6931, 1.0, mode > 2.5));
+        }
+        color = mix(color, globals.world.fog_color.rgb, clamp(factor, 0.0, 1.0));
+    }
+
     if (mat.emission.w > 0.5) {
         return vec4<f32>(color, base.a);
     }

@@ -181,6 +181,8 @@ struct Globals {
     params: [f32; 4],
     /// `x` = shadow texel size, `y` = depth bias, `z` = shadows on, `w` = unused.
     shadow: [f32; 4],
+    /// Scene lights and fog; zero when the input carried none.
+    world: WorldGlobals,
 }
 
 /// Per-material uniform constants (shared across every instance that uses the material).
@@ -195,6 +197,38 @@ struct MaterialUniform {
     /// `x` = unlit (1 bypasses lighting and shadows), `yzw` = unused.
     flags: [f32; 4],
 }
+
+/// The scene-wide lighting extras every mesh shader reads: up to [`MAX_LIGHTS`] point/spot/directional
+/// lights beyond the single key light, plus fog. All zero when the input carried none, which keeps
+/// the shading identical to what it was before world lighting existed.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable, Default)]
+struct WorldGlobals {
+    /// `xyz` position, `w` kind flag (0 spot, 1 directional, 2 point, 3 rectangle).
+    lights_pos: [[f32; 4]; MAX_LIGHTS],
+    /// `rgb` colour times intensity, `w` range (0 = unlimited).
+    lights_color: [[f32; 4]; MAX_LIGHTS],
+    /// `x` outer cone angle rad, `y` inner cone angle rad, `z` unused, `w` unused.
+    lights_cone: [[f32; 4]; MAX_LIGHTS],
+    /// `xyz` forward axis of each light in world space, `w` unused.
+    lights_forward: [[f32; 4]; MAX_LIGHTS],
+    /// `x` light count, `yzw` unused.
+    count_and_flags: [f32; 4],
+    /// `rgb` fog colour at full density, `w` enabled flag.
+    fog_color: [f32; 4],
+    /// `x` density, `y` linear start, `z` linear end, `w` mode as float (0 none .. 4 exp2).
+    fog_params: [f32; 4],
+}
+
+impl WorldGlobals {
+    /// An all-zero world block: no extra lights and no fog.
+    fn zeroed() -> WorldGlobals {
+        WorldGlobals::default()
+    }
+}
+
+/// The most lights one frame carries into the shader; extras are dropped with a warning at upload.
+const MAX_LIGHTS: usize = 8;
 
 /// Uniform parameters for the foveated composite pass (`foveate_composite.wgsl`).
 #[repr(C)]
@@ -861,6 +895,7 @@ impl Renderer {
                 light_dir: [LIGHT_DIR[0], LIGHT_DIR[1], LIGHT_DIR[2], 0.0],
                 params: [0.0; 4],
                 shadow: [0.0; 4],
+                world: WorldGlobals::zeroed(),
             }),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
@@ -1346,6 +1381,7 @@ impl Renderer {
                 light_dir: [LIGHT_DIR[0], LIGHT_DIR[1], LIGHT_DIR[2], 0.0],
                 params: [0.0; 4],
                 shadow: [0.0; 4],
+                world: WorldGlobals::zeroed(),
             }),
         );
 
@@ -1353,6 +1389,79 @@ impl Renderer {
             .iter()
             .map(|view| self.ui_texture_group(view))
             .collect();
+
+        // Scene lighting snapshot for the shader's extra-light loop and fog mix.
+        #[cfg(feature = "world")]
+        let (
+            world_lights_pos,
+            world_lights_color,
+            world_lights_cone,
+            world_lights_forward,
+            world_fog,
+        ) = {
+            let mut pos = Vec::new();
+            let mut color = Vec::new();
+            let mut cone = Vec::new();
+            let mut forward = Vec::new();
+            for light in &scene.world.lights {
+                if pos.len() >= MAX_LIGHTS {
+                    eprintln!("unity-render-gpu: dropping lights beyond {MAX_LIGHTS}");
+                    break;
+                }
+                let kind_flag = match light.kind {
+                    unity_render_core::world::LightKind::Spot => 0.0,
+                    unity_render_core::world::LightKind::Directional => 1.0,
+                    unity_render_core::world::LightKind::Point => 2.0,
+                    unity_render_core::world::LightKind::Rectangle => 3.0,
+                };
+                pos.push([
+                    light.position[0],
+                    light.position[1],
+                    light.position[2],
+                    kind_flag,
+                ]);
+                color.push([
+                    light.color[0] * light.intensity,
+                    light.color[1] * light.intensity,
+                    light.color[2] * light.intensity,
+                    light.range,
+                ]);
+                cone.push([
+                    light.spot_angle_deg.to_radians(),
+                    light.inner_spot_angle_deg.to_radians(),
+                    0.0,
+                    0.0,
+                ]);
+                let f = quat_rotate(light.rotation, [0.0, 0.0, 1.0]);
+                forward.push([f[0], f[1], f[2], 0.0]);
+            }
+            let fog = &scene.world.fog;
+            let mode = match fog.mode {
+                unity_render_core::world::FogMode::None => 0.0,
+                unity_render_core::world::FogMode::Linear => 1.0,
+                unity_render_core::world::FogMode::Exponential => 2.0,
+                unity_render_core::world::FogMode::Exponential2 => 3.0,
+            };
+            let world_fog = [
+                fog.color[0],
+                fog.color[1],
+                fog.color[2],
+                if fog.enabled { 1.0 } else { 0.0 },
+                fog.density,
+                fog.linear_start,
+                fog.linear_end,
+                mode,
+            ];
+            (pos, color, cone, forward, world_fog)
+        };
+        #[cfg(not(feature = "world"))]
+        let (
+            world_lights_pos,
+            world_lights_color,
+            world_lights_cone,
+            world_lights_forward,
+            world_fog,
+        ) = { (Vec::new(), Vec::new(), Vec::new(), Vec::new(), [0.0f32; 8]) };
 
         Ok(GpuScene {
             geometries,
@@ -1369,6 +1478,16 @@ impl Renderer {
             shadow_view,
             shadow_group,
             light_view,
+            #[cfg(feature = "world")]
+            world_lights_pos,
+            #[cfg(feature = "world")]
+            world_lights_color,
+            #[cfg(feature = "world")]
+            world_lights_cone,
+            #[cfg(feature = "world")]
+            world_lights_forward,
+            #[cfg(feature = "world")]
+            world_fog,
             _shadow_texture: shadow_texture,
         })
     }
@@ -2030,6 +2149,7 @@ impl Renderer {
                     if is_ui { 0.0 } else { 1.0 },
                     0.0,
                 ],
+                world: world_globals_for(scene),
             }),
         );
 
@@ -3442,6 +3562,43 @@ impl Default for GpuUguiRuntime {
 
 /// The GPU copy of a scene: shared static geometries, instanced batches, skinned meshes,
 /// deduplicated materials and shadow map.
+/// Rotate `v` by the quaternion `q` (w-last order), used to turn a light's rotation into its forward axis.
+#[cfg(feature = "world")]
+fn quat_rotate(q: [f32; 4], v: [f32; 3]) -> [f32; 3] {
+    let (x, y, z, w) = (q[0], q[1], q[2], q[3]);
+    let tx = 2.0 * (y * v[2] - z * v[1]);
+    let ty = 2.0 * (z * v[0] - x * v[2]);
+    let tz = 2.0 * (x * v[1] - y * v[0]);
+    [
+        v[0] + w * tx + y * tz - z * ty,
+        v[1] + w * ty + z * tx - x * tz,
+        v[2] + w * tz + x * ty - y * tx,
+    ]
+}
+
+/// Pack the uploaded scene snapshot into the per-frame [`WorldGlobals`] block.
+#[cfg(feature = "world")]
+fn world_globals_for(scene: &GpuScene) -> WorldGlobals {
+    let mut world = WorldGlobals::zeroed();
+    let count = scene.world_lights_pos.len().min(MAX_LIGHTS);
+    for i in 0..count {
+        world.lights_pos[i] = scene.world_lights_pos[i];
+        world.lights_color[i] = scene.world_lights_color[i];
+        world.lights_cone[i] = scene.world_lights_cone[i];
+        world.lights_forward[i] = scene.world_lights_forward[i];
+    }
+    world.count_and_flags[0] = count as f32;
+    world.fog_color[..4].copy_from_slice(&scene.world_fog[..4]);
+    world.fog_params.copy_from_slice(&scene.world_fog[4..8]);
+    world
+}
+
+/// An empty world block for builds without the `world` feature or scenes without lights.
+#[cfg(not(feature = "world"))]
+fn world_globals_for(_scene: &GpuScene) -> WorldGlobals {
+    WorldGlobals::zeroed()
+}
+
 pub struct GpuScene {
     geometries: Vec<GpuGeometry>,
     static_batches: Vec<GpuStaticBatch>,
@@ -3457,6 +3614,18 @@ pub struct GpuScene {
     shadow_view: wgpu::TextureView,
     shadow_group: wgpu::BindGroup,
     light_view: [f32; 16],
+    /// The scene lights and fog captured at upload time; empty when the `world` feature is off or the
+    /// input carried none.
+    #[cfg(feature = "world")]
+    world_lights_pos: Vec<[f32; 4]>,
+    #[cfg(feature = "world")]
+    world_lights_color: Vec<[f32; 4]>,
+    #[cfg(feature = "world")]
+    world_lights_cone: Vec<[f32; 4]>,
+    #[cfg(feature = "world")]
+    world_lights_forward: Vec<[f32; 4]>,
+    #[cfg(feature = "world")]
+    world_fog: [f32; 8],
     _shadow_texture: wgpu::Texture,
 }
 
@@ -3763,6 +3932,60 @@ mod tests {
             scene.meshes.push(primitives::make_mesh(kind, 0, m));
         }
         scene
+    }
+
+    /// The world snapshot must survive upload and pack into the shader block the same way.
+    #[cfg(feature = "world")]
+    #[test]
+    fn world_lights_and_fog_reach_the_shader_block() {
+        let mut scene = primitive_grid_scene(1, Primitive::Cube);
+        scene.world.lights.push(unity_render_core::world::Light {
+            kind: unity_render_core::world::LightKind::Point,
+            color: [1.0, 0.5, 0.25, 1.0],
+            intensity: 2.0,
+            range: 12.0,
+            spot_angle_deg: 0.0,
+            inner_spot_angle_deg: 0.0,
+            position: [1.0, 2.0, 3.0],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            casts_shadows: false,
+        });
+        scene.world.fog.enabled = true;
+        scene.world.fog.mode = unity_render_core::world::FogMode::Linear;
+        scene.world.fog.linear_start = 4.0;
+        scene.world.fog.linear_end = 40.0;
+
+        let renderer = Renderer::new().expect("device");
+        let gpu = renderer.upload(&scene).expect("upload");
+        assert_eq!(gpu.world_lights_pos.len(), 1);
+        assert_eq!(
+            gpu.world_lights_pos[0][3], 2.0,
+            "point lights carry kind flag 2"
+        );
+        assert_eq!(
+            gpu.world_lights_color[0][3], 12.0,
+            "range travels in colour.w"
+        );
+
+        let block = world_globals_for(&gpu);
+        assert_eq!(block.count_and_flags[0], 1.0);
+        assert_eq!(
+            block.fog_color[3], 1.0,
+            "fog enabled flag travels in fog_color.w"
+        );
+        assert_eq!(block.fog_params[1], 4.0);
+        assert_eq!(block.fog_params[2], 40.0);
+        assert_eq!(block.fog_params[3], 1.0, "linear fog is mode 1");
+
+        // A scene without lights or fog packs an all-zero block, which is what keeps avatar renders
+        // byte-identical to the pre-world-lighting shader path.
+        let bare = primitive_grid_scene(1, Primitive::Cube);
+        let bare_gpu = renderer.upload(&bare).expect("upload bare");
+        let bare_block = world_globals_for(&bare_gpu);
+        assert_eq!(bare_block.count_and_flags[0], 0.0);
+        // The default fog colour still travels, but its enabled flag is off so the shader ignores it.
+        assert_eq!(bare_block.fog_color[3], 0.0);
+        assert_eq!(bare_block.lights_pos[7], [0.0; 4]);
     }
 
     #[test]

@@ -27,7 +27,7 @@ winit = { workspace = true, optional = true }
 
 [features]
 # What a full desktop build wants: the interactive window plus decoded textures and animation.
-default = ["window", "textures", "animation"]
+default = ["window", "textures", "animation", "world"]
 
 # The winit window and its frame loop. Without it the binary only renders stills (`--png`), which
 # is what a headless machine or a CI runner needs.
@@ -35,6 +35,9 @@ window = ["dep:winit"]
 
 # Forwarded to unity-render-core: decode the materials' textures to RGBA8.
 textures = ["unity-render-core/textures"]
+
+# Forwarded to both crates: scene lights, fog, ambient and the skybox material index from the input.
+world = ["unity-render-core/world", "unity-render-gpu/world"]
 
 # Forwarded to unity-render-core: extract animation clips from the input. The per-frame
 # evaluation over them lives in unity-scene and needs no feature of its own (it links no extra
