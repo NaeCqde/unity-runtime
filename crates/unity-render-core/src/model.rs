@@ -103,9 +103,37 @@ impl RenderScene {
                 *index += texture_offset;
             }
         }
+        // Lightmap pages merge with the textures they index: renumber the incoming pages'
+        // texture slots and every mesh assignment that selects one, so an appended world keeps
+        // its baked lighting instead of sampling this scene's first page.
+        #[cfg(feature = "world")]
+        let lightmap_offset = self.world.lightmaps.len();
+        #[cfg(feature = "world")]
+        {
+            if self.world.lightmaps.is_empty() {
+                self.world.lightmap_mode = other.world.lightmap_mode;
+            }
+            for page in &mut other.world.lightmaps {
+                for index in [
+                    &mut page.color_texture,
+                    &mut page.direction_texture,
+                    &mut page.shadow_mask_texture,
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    *index += texture_offset;
+                }
+            }
+            self.world.lightmaps.append(&mut other.world.lightmaps);
+        }
         for mesh in &mut other.meshes {
             for submesh in &mut mesh.submeshes {
                 submesh.material += material_offset;
+            }
+            #[cfg(feature = "world")]
+            if let Some(assignment) = &mut mesh.lightmap {
+                assignment.index += lightmap_offset;
             }
             mesh.transform = placement.mul(&mesh.transform);
         }
@@ -194,6 +222,50 @@ pub struct RenderMesh {
     pub geometry_id: Option<u64>,
     /// Which render layer this mesh belongs to ([`RenderLayer::World`] or [`RenderLayer::Ui`]).
     pub layer: RenderLayer,
+    /// The second UV set (Unity `TexCoord1`), one `[u, v]` per vertex: the lightmap UVs. Empty
+    /// when the source mesh carried no second UV set, in which case the mesh cannot be
+    /// lightmapped however it was assigned (see [`RenderMesh::lightmap_assignment`]).
+    pub uv2: Vec<[f32; 2]>,
+    /// The baked-lightmap page this mesh samples, from its renderer's `m_LightmapIndex` /
+    /// `m_LightmapScaleOffset`; `None` when the renderer was not lightmapped. Only populated
+    /// under the `world` feature, which is also where the pages themselves live.
+    pub lightmap: Option<LightmapAssignment>,
+}
+
+/// A mesh's baked-lightmap assignment: which atlas page it samples and how its second UV set
+/// maps into that page.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LightmapAssignment {
+    /// Index into the scene's lightmap pages (`WorldLights::lightmaps` under the `world`
+    /// feature), from the renderer's `m_LightmapIndex`.
+    pub index: usize,
+    /// `x, y` scale and `z, w` offset (`m_LightmapScaleOffset`): the sampled lightmap UV is
+    /// `uv2 * scale + offset`.
+    pub scale_offset: [f32; 4],
+}
+
+impl LightmapAssignment {
+    /// The identity assignment for page `index`: the whole page, unscaled.
+    pub fn identity(index: usize) -> LightmapAssignment {
+        LightmapAssignment {
+            index,
+            scale_offset: [1.0, 1.0, 0.0, 0.0],
+        }
+    }
+
+    /// Map one second-UV-set coordinate into the atlas page.
+    pub fn apply(&self, uv2: [f32; 2]) -> [f32; 2] {
+        [
+            uv2[0] * self.scale_offset[0] + self.scale_offset[2],
+            uv2[1] * self.scale_offset[1] + self.scale_offset[3],
+        ]
+    }
+}
+
+impl Default for LightmapAssignment {
+    fn default() -> Self {
+        LightmapAssignment::identity(0)
+    }
 }
 
 impl RenderMesh {
@@ -216,7 +288,27 @@ impl RenderMesh {
         for &i in &self.indices {
             mix(&mut h, u64::from(i));
         }
+        // The second UV set is part of the geometry a lightmapped draw uploads: two meshes that
+        // differ only there must not share a GPU buffer.
+        mix(&mut h, self.uv2.len() as u64);
+        for uv in &self.uv2 {
+            mix(&mut h, u64::from(uv[0].to_bits()));
+            mix(&mut h, u64::from(uv[1].to_bits()));
+        }
         h
+    }
+
+    /// Whether this mesh carries a usable second UV set (one coordinate per vertex).
+    pub fn has_uv2(&self) -> bool {
+        self.vertex_count > 0 && self.uv2.len() == self.vertex_count as usize
+    }
+
+    /// The lightmap assignment that can actually shade this mesh: the renderer's assignment,
+    /// but only when the mesh has the second UV set to sample with. A mesh assigned a page
+    /// without UV2 (or with a truncated set) falls back to ordinary lighting, which is what
+    /// `None` means to the renderer.
+    pub fn lightmap_assignment(&self) -> Option<LightmapAssignment> {
+        self.lightmap.filter(|_| self.has_uv2())
     }
 
     /// The mesh's local-space bounding sphere.
@@ -239,6 +331,8 @@ impl Default for RenderMesh {
             transform: crate::math::Mat4::identity(),
             geometry_id: None,
             layer: RenderLayer::World,
+            uv2: Vec::new(),
+            lightmap: None,
         }
     }
 }
@@ -545,5 +639,58 @@ mod shader_family_tests {
         );
         // The default variant is Other, so a material literal that forgets the field stays lite.
         assert_eq!(ShaderFamily::default(), ShaderFamily::Other);
+    }
+}
+
+#[cfg(test)]
+mod lightmap_model_tests {
+    use super::{LightmapAssignment, RenderMesh};
+
+    fn mesh(vertex_count: u32, uv2: Vec<[f32; 2]>) -> RenderMesh {
+        RenderMesh {
+            vertex_count,
+            uv2,
+            lightmap: Some(LightmapAssignment {
+                index: 1,
+                scale_offset: [0.5, 0.25, 0.125, 0.75],
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn scale_offset_maps_uv2_into_the_page() {
+        let a = LightmapAssignment {
+            index: 0,
+            scale_offset: [0.5, 0.25, 0.125, 0.75],
+        };
+        assert_eq!(a.apply([0.0, 0.0]), [0.125, 0.75]);
+        assert_eq!(a.apply([1.0, 1.0]), [0.625, 1.0]);
+        assert_eq!(
+            LightmapAssignment::identity(3).apply([0.3, 0.7]),
+            [0.3, 0.7]
+        );
+    }
+
+    #[test]
+    fn an_assignment_without_uv2_falls_back_to_ordinary_lighting() {
+        assert!(mesh(2, vec![[0.0, 0.0], [1.0, 1.0]])
+            .lightmap_assignment()
+            .is_some());
+        // No second UV set at all.
+        assert!(mesh(2, Vec::new()).lightmap_assignment().is_none());
+        // A truncated set is just as unusable.
+        assert!(mesh(2, vec![[0.0, 0.0]]).lightmap_assignment().is_none());
+        // And an unassigned mesh stays unassigned however good its UV2 is.
+        let mut unassigned = mesh(1, vec![[0.5, 0.5]]);
+        unassigned.lightmap = None;
+        assert!(unassigned.lightmap_assignment().is_none());
+    }
+
+    #[test]
+    fn uv2_is_part_of_the_geometry_identity() {
+        let a = mesh(1, vec![[0.0, 0.0]]);
+        let b = mesh(1, vec![[0.5, 0.5]]);
+        assert_ne!(a.content_geometry_id(), b.content_geometry_id());
     }
 }

@@ -55,11 +55,42 @@ struct MaterialUniform {
 @group(3) @binding(0) var shadow_map: texture_depth_2d;
 @group(3) @binding(1) var shadow_sampler: sampler_comparison;
 
+// The baked-lightmap page this draw samples. One bind group per atlas page; the disabled group
+// (params.x = 0) is bound for unlightmapped meshes, the UI layer and quality tiers without
+// lightmaps, so the branch below is uniform and costs nothing when off.
+struct LightmapUniform {
+    // x = enabled, y = directional (sample the dominant-direction texture), z = intensity, w unused.
+    params: vec4<f32>,
+};
+@group(4) @binding(0) var<uniform> lightmap: LightmapUniform;
+@group(4) @binding(1) var lightmap_color: texture_2d<f32>;
+@group(4) @binding(2) var lightmap_dir: texture_2d<f32>;
+@group(4) @binding(3) var lightmap_sampler: sampler;
+
+// Baked irradiance at `lm_uv`, with the dominant-direction correction Unity applies in
+// CombinedDirectional mode: half-Lambert against the stored direction, divided by the stored
+// magnitude so a flat surface keeps the colour page's value. Returns w = 0 when lightmaps are
+// off for this draw, so the caller keeps its analytic ambient term instead.
+fn baked_light(n: vec3<f32>, lm_uv: vec2<f32>) -> vec4<f32> {
+    if (lightmap.params.x < 0.5) {
+        return vec4<f32>(0.0, 0.0, 0.0, 0.0);
+    }
+    var color = textureSample(lightmap_color, lightmap_sampler, lm_uv).rgb * lightmap.params.z;
+    if (lightmap.params.y > 0.5) {
+        let dir_tex = textureSample(lightmap_dir, lightmap_sampler, lm_uv);
+        let half_lambert = dot(n, dir_tex.xyz - vec3<f32>(0.5)) + 0.5;
+        color = color * half_lambert / max(dir_tex.w, 1e-4);
+    }
+    return vec4<f32>(color, 1.0);
+}
+
 struct InstanceIn {
     @location(6) model_0: vec4<f32>,
     @location(7) model_1: vec4<f32>,
     @location(8) model_2: vec4<f32>,
     @location(9) model_3: vec4<f32>,
+    // xy scale, zw offset mapping uv2 into this instance's lightmap atlas page.
+    @location(11) lightmap_st: vec4<f32>,
 };
 
 struct VsIn {
@@ -67,6 +98,8 @@ struct VsIn {
     @location(1) normal: vec3<f32>,
     @location(2) tangent: vec3<f32>,
     @location(3) uv: vec2<f32>,
+    // The second UV set (lightmap UVs); zeros for meshes that carry none.
+    @location(10) uv2: vec2<f32>,
 };
 
 struct VsInSkinned {
@@ -76,6 +109,7 @@ struct VsInSkinned {
     @location(3) uv: vec2<f32>,
     @location(4) bone_indices: vec4<u32>,
     @location(5) bone_weights: vec4<f32>,
+    @location(10) uv2: vec2<f32>,
 };
 
 struct VsOut {
@@ -83,6 +117,7 @@ struct VsOut {
     @location(0) normal: vec3<f32>,
     @location(1) uv: vec2<f32>,
     @location(2) world: vec3<f32>,
+    @location(4) lightmap_uv: vec2<f32>,
 };
 
 @vertex
@@ -94,6 +129,7 @@ fn vs_static(in: VsIn, inst: InstanceIn) -> VsOut {
     out.world = world.xyz;
     out.normal = (model * vec4<f32>(in.normal, 0.0)).xyz;
     out.uv = in.uv;
+    out.lightmap_uv = in.uv2 * inst.lightmap_st.xy + inst.lightmap_st.zw;
     return out;
 }
 
@@ -117,6 +153,7 @@ fn vs_skinned(in: VsInSkinned, inst: InstanceIn) -> VsOut {
     out.world = world.xyz;
     out.normal = (model * vec4<f32>(skinned_normal, 0.0)).xyz;
     out.uv = in.uv;
+    out.lightmap_uv = in.uv2 * inst.lightmap_st.xy + inst.lightmap_st.zw;
     return out;
 }
 
@@ -228,7 +265,12 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
     // The key light stays shadowed and analytic; scene lights add on top without any shadow term so a
     // low-spec machine pays one extra loop of at most LITE_MAX_LIGHTS iterations instead of more.
     let extra = scene_lights(in.world, n, v);
-    let color = base.rgb * (ambient + direct) + base.rgb * extra + vec3<f32>(spec) + mat.emission.rgb;
+    // Baked light replaces the hemispheric ambient term (it is the indirect light, measured
+    // instead of guessed); the analytic direct terms stay, which is Unity's mixed-lighting
+    // arrangement. Unlightmapped draws keep the ambient scalar exactly as before.
+    let baked = baked_light(n, in.lightmap_uv);
+    let indirect = select(vec3<f32>(ambient), baked.rgb, baked.w > 0.5);
+    let color = base.rgb * (indirect + vec3<f32>(direct) + extra) + vec3<f32>(spec) + mat.emission.rgb;
     if (mat.emission.w > 0.5) {
         return vec4<f32>(color, base.a);
     }

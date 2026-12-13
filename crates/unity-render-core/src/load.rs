@@ -136,6 +136,48 @@ struct CachedMesh {
     indices: Vec<u32>,
     submesh_counts: Vec<u32>,
     geometry_id: u64,
+    /// The second UV set (lightmap UVs), empty when the mesh has none or the `world` feature
+    /// that consumes it is off.
+    uv2: Vec<[f32; 2]>,
+}
+
+/// The lightmap assignment and second UV set one renderer/mesh pair carries into the scene.
+///
+/// Both halves are needed to shade from a lightmap: the renderer's `m_LightmapIndex` /
+/// `m_LightmapScaleOffset` select and place the atlas page, and the mesh's `TexCoord1` channel
+/// addresses it. A renderer assigned a page whose mesh has no second UV set keeps its assignment
+/// but no UVs, and [`crate::model::RenderMesh::lightmap_assignment`] turns that into the
+/// ordinary-lighting fallback. Without the `world` feature neither half is extracted, so an
+/// avatar-only build pays for neither the parsing nor the memory.
+#[cfg(all(feature = "bundle", feature = "world"))]
+fn lightmap_parts(
+    renderer: &Renderer,
+    mesh: &Mesh,
+) -> (Option<crate::model::LightmapAssignment>, Vec<[f32; 2]>) {
+    let Some(index) = renderer.lightmap_index() else {
+        return (None, Vec::new());
+    };
+    let scale_offset = renderer
+        .lightmap_scale_offset
+        .map(|st| [st.x, st.y, st.z, st.w])
+        .unwrap_or([1.0, 1.0, 0.0, 0.0]);
+    let uv2 = mesh.uv2_stream().ok().flatten().unwrap_or_default();
+    (
+        Some(crate::model::LightmapAssignment {
+            index,
+            scale_offset,
+        }),
+        uv2,
+    )
+}
+
+/// Without the `world` feature there are no lightmap pages to sample, so nothing is extracted.
+#[cfg(all(feature = "bundle", not(feature = "world")))]
+fn lightmap_parts(
+    _renderer: &Renderer,
+    _mesh: &Mesh,
+) -> (Option<crate::model::LightmapAssignment>, Vec<[f32; 2]>) {
+    (None, Vec::new())
 }
 
 /// If `ptr` points into Unity's external `Library/unity default resources` (or
@@ -263,6 +305,9 @@ fn add_renderer(
             transform: world_matrix(resolver, renderer.game_object, from_file)?,
             geometry_id: Some(primitive.geometry_id()),
             layer: game_object_layer(resolver, renderer.game_object, from_file),
+            // A synthesized primitive has no second UV set, so it is never lightmapped.
+            uv2: Vec::new(),
+            lightmap: None,
         });
         return Ok(());
     }
@@ -281,10 +326,14 @@ fn add_renderer(
             let vertex_count = mesh.vertex_data.vertex_count;
             let indices = mesh.indices().context("reading the index buffer")?;
             let submesh_counts: Vec<u32> = mesh.sub_meshes.iter().map(|s| s.index_count).collect();
+            // The UV2 half of the lightmap assignment is a property of the mesh, so it caches
+            // with the geometry; the index/scale-offset half is per renderer and read below.
+            let (_, uv2) = lightmap_parts(renderer, &mesh);
             let tmp = RenderMesh {
                 vertex_data,
                 vertex_count,
                 indices,
+                uv2: uv2.clone(),
                 ..Default::default()
             };
             let geometry_id = tmp.content_geometry_id();
@@ -294,6 +343,7 @@ fn add_renderer(
                 indices: tmp.indices,
                 submesh_counts,
                 geometry_id,
+                uv2,
             };
             cache.meshes.insert(cache_key, entry.clone());
             entry
@@ -315,12 +365,14 @@ fn add_renderer(
         let skin = mesh
             .skin_weights()?
             .map(|(indices, weights)| SkinWeights { indices, weights });
+        let (_, uv2) = lightmap_parts(renderer, &mesh);
         let entry = CachedMesh {
             vertex_data,
             vertex_count,
             indices,
             submesh_counts,
             geometry_id: 0,
+            uv2,
         };
         (entry, bind_poses, skin)
     };
@@ -362,6 +414,37 @@ fn add_renderer(
         Vec::new()
     };
 
+    // The assignment half is per renderer; the UV2 half came with the (possibly cached)
+    // geometry. When this renderer is assigned a page but the cached geometry was first read
+    // through an unassigned renderer — so no UV2 was extracted — read the mesh once more for
+    // its second UV set rather than silently dropping this renderer's baked lighting.
+    #[cfg(feature = "world")]
+    let lightmap = renderer
+        .lightmap_index()
+        .map(|index| crate::model::LightmapAssignment {
+            index,
+            scale_offset: renderer
+                .lightmap_scale_offset
+                .map(|st| [st.x, st.y, st.z, st.w])
+                .unwrap_or([1.0, 1.0, 0.0, 0.0]),
+        });
+    #[cfg(not(feature = "world"))]
+    let lightmap = None;
+    let mut uv2 = cached.uv2;
+    let mut geometry_id = (!skinned).then_some(cached.geometry_id);
+    if lightmap.is_some() && uv2.is_empty() {
+        if let Ok(mesh) = resolver.typed::<Mesh>(from_file, mesh_ptr) {
+            let (_, fresh) = lightmap_parts(renderer, &mesh);
+            if !fresh.is_empty() {
+                uv2 = fresh;
+                // The cached geometry id was hashed without this UV2; drop it so the renderer
+                // hashes the full vertex content (UV2 included) and does not share a GPU
+                // buffer whose UV2 stream is zeros.
+                geometry_id = None;
+            }
+        }
+    }
+
     out.meshes.push(RenderMesh {
         vertex_data: cached.vertex_data,
         vertex_count: cached.vertex_count,
@@ -372,8 +455,10 @@ fn add_renderer(
         animations: Vec::new(),
         bind_poses,
         transform: world_matrix(resolver, renderer.game_object, from_file)?,
-        geometry_id: (!skinned).then_some(cached.geometry_id),
+        geometry_id,
         layer: game_object_layer(resolver, renderer.game_object, from_file),
+        uv2,
+        lightmap,
     });
     Ok(())
 }
@@ -1547,6 +1632,11 @@ fn add_world(resolver: &Resolver<'_>, out: &mut RenderScene, cache: &mut LoadCac
         });
     }
 
+    // Baked lightmaps: the single LightmapSettings object of the bundle, when there is one.
+    // Read before the atmosphere so a bundle with lightmaps but no RenderSettings still gets
+    // its baked lighting.
+    add_lightmaps(resolver, out, cache);
+
     // Atmosphere: the single RenderSettings object of the bundle, when there is one.
     let settings_objects = resolver.of_class(ids::RENDER_SETTINGS);
     let Some(settings_obj) = settings_objects.first() else {
@@ -1603,6 +1693,65 @@ fn add_world(resolver: &Resolver<'_>, out: &mut RenderScene, cache: &mut LoadCac
             Err(e) => eprintln!("unity-render: skipping skybox material: {e:#}"),
         }
     }
+}
+
+/// Extract the baked lightmap pages from the bundle's `LightmapSettings` object.
+///
+/// Page order is preserved exactly as serialized — a renderer's `m_LightmapIndex` is an index
+/// into this array — so a page whose colour texture is missing or fails to decode still occupies
+/// its slot (with `color_texture: None`) and only its own meshes fall back to ordinary lighting.
+///
+/// Lightmap textures are decoded through the same RGBA8 path as material textures. That clamps
+/// HDR encodings (BC6H, RGBM) to LDR range; the decode multiplier Unity applies per encoding is
+/// not modelled yet, so very bright baked areas saturate instead of blooming.
+#[cfg(feature = "world")]
+fn add_lightmaps(resolver: &Resolver<'_>, out: &mut RenderScene, cache: &mut LoadCache) {
+    use unity_asset_model::classes::lightmap_settings::LightmapSettings;
+
+    let settings_objects = resolver.of_class(ids::LIGHTMAP_SETTINGS);
+    let Some(settings_obj) = settings_objects.first() else {
+        return;
+    };
+    let settings = match settings_obj.typed::<LightmapSettings>() {
+        Ok(settings) => settings,
+        Err(e) => {
+            eprintln!("unity-render: skipping lightmap settings: {e:#}");
+            return;
+        }
+    };
+    let from_file = settings_obj.file_index;
+    out.world.lightmap_mode = crate::world::LightmapMode::from_unity(settings.mode());
+    // A lightmap colour/direction/shadow-mask texture, decoded linear (lightmaps are data, not
+    // sRGB colour). Null or undecodable references become `None`, never an error: one broken
+    // page must not sink the scene.
+    let mut texture = |ptr: &Option<unity_asset_model::types::PPtr>| -> Option<usize> {
+        let ptr = (*ptr)?;
+        if ptr.is_null() {
+            return None;
+        }
+        match add_texture(resolver, out, cache, &ptr, from_file, false) {
+            // `add_texture` reports the would-be index even in a build without texture
+            // decoders; only a real entry in the texture list counts as decoded.
+            Ok(index) if index < out.textures.len() => Some(index),
+            Ok(_) => None,
+            Err(e) => {
+                eprintln!("unity-render: skipping lightmap texture: {e:#}");
+                None
+            }
+        }
+    };
+    let mut pages = Vec::with_capacity(settings.lightmaps.len());
+    for page in &settings.lightmaps {
+        let color_texture = texture(&page.color);
+        let direction_texture = texture(&page.direction);
+        let shadow_mask_texture = texture(&page.shadow_mask);
+        pages.push(crate::world::Lightmap {
+            color_texture,
+            direction_texture,
+            shadow_mask_texture,
+        });
+    }
+    out.world.lightmaps = pages;
 }
 
 #[cfg(test)]

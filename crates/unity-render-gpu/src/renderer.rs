@@ -7,7 +7,13 @@
 //!   formats, so switching at runtime requires no re-upload.
 //! - **GPU instancing**: static meshes that share geometry and material slots upload their vertex
 //!   and index buffers once and draw all visible instances in a single instanced draw call per
-//!   LOD bucket via a per-instance `mat4x4<f32>` vertex buffer (`VertexStepMode::Instance`).
+//!   LOD bucket via a per-instance vertex buffer (`VertexStepMode::Instance`) carrying the model
+//!   matrix and the instance's lightmap scale/offset.
+//! - **Baked lightmaps**: a mesh with a second UV set and a lightmap assignment samples its atlas
+//!   page (colour, plus the dominant-direction texture in CombinedDirectional scenes) in place of
+//!   the ambient term, in both shaders. The quality tier gates it like shadow sampling: off at
+//!   [`QualityTier::Low`], on at Medium and High; a mesh without UV2 always falls back to the
+//!   analytic ambient term.
 //! - **Frustum culling & distance LOD**: each static instance (and skinned mesh) is tested against
 //!   the view frustum every frame, and large static meshes automatically generate spatial-clustered
 //!   LOD1/LOD2 index ranges sharing the original vertex buffer.
@@ -213,6 +219,36 @@ struct MaterialUniform {
     flags: [f32; 4],
 }
 
+/// Per-lightmap-page uniform constants: one bind group per atlas page, plus a disabled dummy
+/// bound for unlightmapped draws so both shaders keep one bind-group layout.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct LightmapUniform {
+    /// `x` = enabled, `y` = directional, `z` = intensity multiplier, `w` = unused.
+    params: [f32; 4],
+}
+
+impl LightmapUniform {
+    /// The disabled page: the shaders keep their analytic ambient term.
+    fn disabled() -> LightmapUniform {
+        LightmapUniform {
+            params: [0.0, 0.0, 1.0, 0.0],
+        }
+    }
+}
+
+/// One per-instance vertex record: the model matrix plus the lightmap scale/offset (`xy` scale,
+/// `zw` offset) mapping the instance's second UV set into its atlas page.
+type InstanceRecord = [f32; 20];
+
+/// Build one [`InstanceRecord`] from a model matrix and a lightmap scale/offset.
+fn instance_record(model: [f32; 16], lightmap_st: [f32; 4]) -> InstanceRecord {
+    let mut record = [0.0; 20];
+    record[..16].copy_from_slice(&model);
+    record[16..].copy_from_slice(&lightmap_st);
+    record
+}
+
 /// The scene-wide lighting extras every mesh shader reads: up to [`MAX_LIGHTS`] point/spot/directional
 /// lights beyond the single key light, plus fog. All zero when the input carried none, which keeps
 /// the shading identical to what it was before world lighting existed.
@@ -313,6 +349,16 @@ pub struct Renderer {
     draw_layout: wgpu::BindGroupLayout,
     bones_layout: wgpu::BindGroupLayout,
     shadow_layout: wgpu::BindGroupLayout,
+    /// Kept for building per-page groups at upload; unused in a build without the world feature.
+    _lightmap_layout: wgpu::BindGroupLayout,
+    /// The disabled lightmap page, bound whenever a draw does not sample a baked page.
+    dummy_lightmap: wgpu::BindGroup,
+    _dummy_lightmap_views: [wgpu::TextureView; 2],
+    /// A 1x1 depth texture bound as the shadow map during the shadow pass itself, whose
+    /// pipeline layout includes the shadow group (the real shadow map is the depth target
+    /// there and cannot also be sampled).
+    dummy_shadow: wgpu::BindGroup,
+    _dummy_shadow_view: wgpu::TextureView,
     pipeline_layout: wgpu::PipelineLayout,
     pbr_module: wgpu::ShaderModule,
     lite_module: wgpu::ShaderModule,
@@ -333,7 +379,7 @@ pub struct Renderer {
     instance_buffer: RefCell<wgpu::Buffer>,
     instance_capacity: Cell<usize>,
     /// CPU scratch space reused across frames.
-    instance_scratch: RefCell<Vec<[f32; 16]>>,
+    instance_scratch: RefCell<Vec<InstanceRecord>>,
     palette: RefCell<Vec<[f32; 16]>>,
     palette_flat: RefCell<Vec<f32>>,
     /// CPU/GPU evaluation switch for skinning (see [`SkinningMode`]).
@@ -751,6 +797,21 @@ impl Renderer {
             ],
         });
 
+        let lightmap_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("lightmap"),
+            entries: &[
+                uniform_entry(0, wgpu::ShaderStages::FRAGMENT),
+                texture_entry(1),
+                texture_entry(2),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+
         let compile_shader = |label: &str, src: &str| -> Result<wgpu::ShaderModule> {
             let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
             let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -776,6 +837,7 @@ impl Renderer {
                 Some(&draw_layout),
                 Some(&bones_layout),
                 Some(&shadow_layout),
+                Some(&lightmap_layout),
             ],
             immediate_size: 0,
         });
@@ -806,8 +868,19 @@ impl Renderer {
                 },
             ],
         };
+        // The second UV set (lightmap UVs) travels in its own buffer so meshes without one
+        // upload zeros instead of widening the interleaved vertex stream every consumer shares.
+        let uv2_layout = wgpu::VertexBufferLayout {
+            array_stride: 8,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &[wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x2,
+                offset: 0,
+                shader_location: 10,
+            }],
+        };
         let instance_layout = wgpu::VertexBufferLayout {
-            array_stride: 64,
+            array_stride: 80,
             step_mode: wgpu::VertexStepMode::Instance,
             attributes: &[
                 wgpu::VertexAttribute {
@@ -830,11 +903,19 @@ impl Renderer {
                     offset: 48,
                     shader_location: 9,
                 },
+                wgpu::VertexAttribute {
+                    format: wgpu::VertexFormat::Float32x4,
+                    offset: 64,
+                    shader_location: 11,
+                },
             ],
         };
 
-        let static_buffers: Vec<wgpu::VertexBufferLayout<'static>> =
-            vec![vertex_layout.clone(), instance_layout.clone()];
+        let static_buffers: Vec<wgpu::VertexBufferLayout<'static>> = vec![
+            vertex_layout.clone(),
+            uv2_layout.clone(),
+            instance_layout.clone(),
+        ];
         let skinned_buffers: Vec<wgpu::VertexBufferLayout<'static>> = vec![
             vertex_layout,
             wgpu::VertexBufferLayout {
@@ -855,6 +936,7 @@ impl Renderer {
                     shader_location: 5,
                 }],
             },
+            uv2_layout,
             instance_layout,
         ];
 
@@ -865,6 +947,8 @@ impl Renderer {
                     Some(&globals_layout),
                     Some(&draw_layout),
                     Some(&bones_layout),
+                    Some(&shadow_layout),
+                    Some(&lightmap_layout),
                 ],
                 immediate_size: 0,
             });
@@ -985,7 +1069,7 @@ impl Renderer {
         let initial_cap = 256usize;
         let instance_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("instances"),
-            size: (initial_cap * 64) as u64,
+            size: (initial_cap * std::mem::size_of::<InstanceRecord>()) as u64,
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -1001,6 +1085,53 @@ impl Renderer {
             mipmap_filter: wgpu::MipmapFilterMode::Linear,
             ..Default::default()
         });
+        // The disabled lightmap page every unlightmapped draw binds: 1x1 black colour and
+        // direction textures behind a uniform whose enabled flag is off.
+        let dummy_lightmap_views = [
+            flat_view(&device, &queue, [0, 0, 0, 255]),
+            flat_view(&device, &queue, [128, 128, 128, 255]),
+        ];
+        let dummy_lightmap = make_lightmap_group(
+            &device,
+            &lightmap_layout,
+            &clamp_sampler,
+            &dummy_lightmap_views[0],
+            &dummy_lightmap_views[1],
+            LightmapUniform::disabled(),
+        );
+
+        let dummy_shadow_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("shadow dummy"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: DEPTH_FORMAT,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let dummy_shadow_view =
+            dummy_shadow_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let dummy_shadow = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("shadow dummy"),
+            layout: &shadow_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&dummy_shadow_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&shadow_sampler),
+                },
+            ],
+        });
+
         #[cfg(feature = "vr")]
         let depth_tex_entry = |binding: u32| wgpu::BindGroupLayoutEntry {
             binding,
@@ -1152,6 +1283,11 @@ impl Renderer {
             draw_layout,
             bones_layout,
             shadow_layout,
+            _lightmap_layout: lightmap_layout,
+            dummy_lightmap,
+            _dummy_lightmap_views: dummy_lightmap_views,
+            dummy_shadow,
+            _dummy_shadow_view: dummy_shadow_view,
             pipeline_layout,
             pbr_module,
             lite_module,
@@ -1267,7 +1403,10 @@ impl Renderer {
         let mut geometries: Vec<GpuGeometry> = Vec::new();
         let mut geo_by_id: HashMap<(u64, RenderLayer), usize> = HashMap::new();
         let mut static_batches: Vec<GpuStaticBatch> = Vec::new();
-        let mut batch_by_key: HashMap<(usize, RenderLayer, Vec<usize>), usize> = HashMap::new();
+        // A batch shares one lightmap bind group, so the atlas page is part of the batch key;
+        // the per-instance scale/offset still varies freely inside the batch.
+        let mut batch_by_key: HashMap<(usize, RenderLayer, Vec<usize>, Option<usize>), usize> =
+            HashMap::new();
         let mut skinned_meshes: Vec<GpuSkinnedMesh> = Vec::new();
         let mut has_ui_layer = false;
 
@@ -1310,7 +1449,15 @@ impl Renderer {
                     continue;
                 }
 
-                let batch_key = (geo_idx, mesh.layer, mat_list.clone());
+                // `lightmap_assignment` is `None` for a mesh without UV2 however it was
+                // assigned, which is the ordinary-lighting fallback.
+                let assignment = mesh.lightmap_assignment();
+                let batch_key = (
+                    geo_idx,
+                    mesh.layer,
+                    mat_list.clone(),
+                    assignment.map(|a| a.index),
+                );
                 let batch_idx = if let Some(&idx) = batch_by_key.get(&batch_key) {
                     idx
                 } else {
@@ -1337,6 +1484,7 @@ impl Renderer {
                         has_opaque,
                         has_transparent,
                         instances: Vec::new(),
+                        lightmap: assignment.map(|a| a.index),
                     });
                     batch_by_key.insert(batch_key, idx);
                     idx
@@ -1348,6 +1496,9 @@ impl Renderer {
                 static_batches[batch_idx].instances.push(StaticInstance {
                     model: mesh.transform.0,
                     world_bounds,
+                    lightmap_st: assignment
+                        .map(|a| a.scale_offset)
+                        .unwrap_or([1.0, 1.0, 0.0, 0.0]),
                 });
             } else {
                 let vertex = self
@@ -1380,6 +1531,8 @@ impl Renderer {
                             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
                         });
 
+                let uv2 = self.upload_uv2(mesh);
+                let assignment = mesh.lightmap_assignment();
                 let count = mesh.bones.len().max(1);
                 let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("bones"),
@@ -1415,6 +1568,11 @@ impl Renderer {
                 let world_bounds = local_bounds.transformed(&mesh.transform).expanded(2.0);
                 skinned_meshes.push(GpuSkinnedMesh {
                     vertex,
+                    uv2,
+                    lightmap: assignment.map(|a| a.index),
+                    lightmap_st: assignment
+                        .map(|a| a.scale_offset)
+                        .unwrap_or([1.0, 1.0, 0.0, 0.0]),
                     vertex_data: mesh.vertex_data.clone(),
                     skin_indices: skin_data.indices.clone(),
                     skin_weights: skin_data.weights.clone(),
@@ -1488,6 +1646,50 @@ impl Renderer {
             .map(|view| self.ui_texture_group(view))
             .collect();
 
+        // One bind group per baked lightmap page, in page order. A page whose colour texture
+        // did not decode gets the disabled group, so only its meshes fall back. Without the
+        // `world` feature there are no pages and every draw binds the dummy.
+        #[cfg(feature = "world")]
+        let lightmap_groups: Vec<wgpu::BindGroup> = scene
+            .world
+            .lightmaps
+            .iter()
+            .map(|page| {
+                let Some(color) = page.color_texture.and_then(|i| textures.get(i)) else {
+                    return make_lightmap_group(
+                        &self.device,
+                        &self._lightmap_layout,
+                        &self.clamp_sampler,
+                        &white_linear,
+                        &white_linear,
+                        LightmapUniform::disabled(),
+                    );
+                };
+                let direction = page.direction_texture.and_then(|i| textures.get(i));
+                make_lightmap_group(
+                    &self.device,
+                    &self._lightmap_layout,
+                    &self.clamp_sampler,
+                    color,
+                    direction.unwrap_or(&white_linear),
+                    LightmapUniform {
+                        params: [
+                            1.0,
+                            if scene.world.lightmap_mode.is_directional() && direction.is_some() {
+                                1.0
+                            } else {
+                                0.0
+                            },
+                            1.0,
+                            0.0,
+                        ],
+                    },
+                )
+            })
+            .collect();
+        #[cfg(not(feature = "world"))]
+        let lightmap_groups: Vec<wgpu::BindGroup> = Vec::new();
+
         // Scene lighting snapshot for the shader's extra-light loop and fog mix.
         #[cfg(feature = "world")]
         let (
@@ -1524,6 +1726,7 @@ impl Renderer {
             #[cfg(feature = "world")]
             world_fog,
             material_families,
+            lightmap_groups,
             _shadow_texture: shadow_texture,
         })
     }
@@ -1541,6 +1744,7 @@ impl Renderer {
                 contents: bytemuck::cast_slice(&mesh.vertex_data),
                 usage: wgpu::BufferUsages::VERTEX,
             });
+        let uv2 = self.upload_uv2(mesh);
 
         // Pack LOD0 + optional LOD1/LOD2 into one index buffer per shared geometry.
         let mut combined_indices: Vec<u32> = Vec::with_capacity(mesh.indices.len() * 2);
@@ -1604,6 +1808,7 @@ impl Renderer {
 
         GpuGeometry {
             vertex,
+            uv2,
             index,
             submesh_lods,
             max_lods,
@@ -1613,7 +1818,7 @@ impl Renderer {
     }
 
     /// Ensure the dynamic GPU instance buffer holds at least `count` matrices and upload `data`.
-    fn upload_instances(&self, data: &[[f32; 16]]) {
+    fn upload_instances(&self, data: &[InstanceRecord]) {
         if data.is_empty() {
             return;
         }
@@ -1621,7 +1826,7 @@ impl Renderer {
             let new_cap = data.len().next_power_of_two().max(256);
             let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("instances"),
-                size: (new_cap * 64) as u64,
+                size: (new_cap * std::mem::size_of::<InstanceRecord>()) as u64,
                 usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
@@ -1630,6 +1835,42 @@ impl Renderer {
         }
         let buf = self.instance_buffer.borrow();
         self.queue.write_buffer(&buf, 0, bytemuck::cast_slice(data));
+    }
+
+    /// Upload a mesh's second UV set, or zeros when it has none: the vertex layout always
+    /// carries the attribute, and an unlightmapped mesh's zeros are never sampled because its
+    /// draw binds the disabled lightmap group.
+    fn upload_uv2(&self, mesh: &unity_render_core::RenderMesh) -> wgpu::Buffer {
+        let zeros;
+        let data: &[[f32; 2]] = if mesh.has_uv2() {
+            &mesh.uv2
+        } else {
+            zeros = vec![[0.0; 2]; mesh.vertex_count.max(1) as usize];
+            &zeros
+        };
+        self.device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("uv2"),
+                contents: bytemuck::cast_slice(data),
+                usage: wgpu::BufferUsages::VERTEX,
+            })
+    }
+
+    /// The lightmap bind group one draw binds: the scene page when the tier samples lightmaps
+    /// and the draw was assigned a usable page, the disabled dummy otherwise.
+    fn lightmap_group<'a>(
+        &'a self,
+        scene: &'a GpuScene,
+        page: Option<usize>,
+        is_ui: bool,
+        tier: QualityTier,
+    ) -> &'a wgpu::BindGroup {
+        if lightmap_sampling_enabled(is_ui, tier) {
+            if let Some(group) = page.and_then(|i| scene.lightmap_groups.get(i)) {
+                return group;
+            }
+        }
+        &self.dummy_lightmap
     }
 
     /// Recompute the bone palettes and draw the shadow map: the once-per-frame half of a frame.
@@ -2218,7 +2459,7 @@ impl Renderer {
         {
             let mut scratch = self.instance_scratch.borrow_mut();
             scratch.clear();
-            let mut buckets: [Vec<[f32; 16]>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+            let mut buckets: [Vec<InstanceRecord>; 3] = [Vec::new(), Vec::new(), Vec::new()];
 
             for batch in &scene.static_batches {
                 if batch.layer != layer {
@@ -2252,7 +2493,7 @@ impl Renderer {
                         };
                         chosen.min(2)
                     };
-                    buckets[lod].push(inst.model);
+                    buckets[lod].push(instance_record(inst.model, inst.lightmap_st));
                     stats.drawn_instances += 1;
                     stats.lod_counts[lod] += 1;
                 }
@@ -2278,7 +2519,7 @@ impl Renderer {
                     continue;
                 }
                 let first = scratch.len() as u32;
-                scratch.push(mesh.model);
+                scratch.push(instance_record(mesh.model, mesh.lightmap_st));
                 skinned_plans.push((mesh_idx, first));
                 stats.drawn_instances += 1;
             }
@@ -2359,13 +2600,19 @@ impl Renderer {
                     }
                     if !static_bound {
                         pass.set_pipeline(static_pipe);
-                        pass.set_vertex_buffer(1, instance_buf.slice(..));
+                        pass.set_vertex_buffer(2, instance_buf.slice(..));
                         pass.set_bind_group(2, &self.dummy_bones, &[]);
                         static_bound = true;
                     }
                     let geo = &scene.geometries[batch.geo_idx];
                     pass.set_vertex_buffer(0, geo.vertex.slice(..));
+                    pass.set_vertex_buffer(1, geo.uv2.slice(..));
                     pass.set_index_buffer(geo.index.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.set_bind_group(
+                        4,
+                        self.lightmap_group(scene, batch.lightmap, is_ui, tier),
+                        &[],
+                    );
 
                     for sub in &batch.submeshes {
                         if sub.transparent != blend {
@@ -2400,14 +2647,20 @@ impl Renderer {
                     }
                     if !skinned_bound {
                         pass.set_pipeline(skinned_pipe);
-                        pass.set_vertex_buffer(3, instance_buf.slice(..));
+                        pass.set_vertex_buffer(4, instance_buf.slice(..));
                         skinned_bound = true;
                     }
                     pass.set_vertex_buffer(0, mesh.vertex.slice(..));
                     pass.set_vertex_buffer(1, mesh.bone_attrs.0.slice(..));
                     pass.set_vertex_buffer(2, mesh.bone_attrs.1.slice(..));
+                    pass.set_vertex_buffer(3, mesh.uv2.slice(..));
                     pass.set_index_buffer(mesh.index.slice(..), wgpu::IndexFormat::Uint32);
                     pass.set_bind_group(2, &mesh.bones.group, &[]);
+                    pass.set_bind_group(
+                        4,
+                        self.lightmap_group(scene, mesh.lightmap, is_ui, tier),
+                        &[],
+                    );
                     for sub in &mesh.submeshes {
                         if sub.transparent != blend {
                             continue;
@@ -3365,7 +3618,7 @@ impl Renderer {
                 }
                 let first = scratch.len() as u32;
                 for inst in &batch.instances {
-                    scratch.push(inst.model);
+                    scratch.push(instance_record(inst.model, inst.lightmap_st));
                 }
                 batch_ranges.push((first, batch.instances.len() as u32));
             }
@@ -3375,7 +3628,7 @@ impl Renderer {
                     continue;
                 }
                 let first = scratch.len() as u32;
-                scratch.push(mesh.model);
+                scratch.push(instance_record(mesh.model, mesh.lightmap_st));
                 skinned_starts.push(first);
             }
             self.upload_instances(&scratch);
@@ -3404,6 +3657,10 @@ impl Renderer {
                 multiview_mask: None,
             });
             pass.set_bind_group(0, &self.shadow_globals_group, &[]);
+            // The shadow pass runs the colour vertex shaders, whose layout includes the
+            // lightmap group; it binds the disabled dummy and never samples it.
+            pass.set_bind_group(3, &self.dummy_shadow, &[]);
+            pass.set_bind_group(4, &self.dummy_lightmap, &[]);
 
             let mut static_bound = false;
             for (batch_idx, batch) in scene.static_batches.iter().enumerate() {
@@ -3413,12 +3670,13 @@ impl Renderer {
                 }
                 if !static_bound {
                     pass.set_pipeline(&self.shadow_static);
-                    pass.set_vertex_buffer(1, instance_buf.slice(..));
+                    pass.set_vertex_buffer(2, instance_buf.slice(..));
                     pass.set_bind_group(2, &self.dummy_bones, &[]);
                     static_bound = true;
                 }
                 let geo = &scene.geometries[batch.geo_idx];
                 pass.set_vertex_buffer(0, geo.vertex.slice(..));
+                pass.set_vertex_buffer(1, geo.uv2.slice(..));
                 pass.set_index_buffer(geo.index.slice(..), wgpu::IndexFormat::Uint32);
                 for sub in &batch.submeshes {
                     if sub.transparent {
@@ -3439,13 +3697,14 @@ impl Renderer {
                 }
                 if !skinned_bound {
                     pass.set_pipeline(&self.shadow_skinned);
-                    pass.set_vertex_buffer(3, instance_buf.slice(..));
+                    pass.set_vertex_buffer(4, instance_buf.slice(..));
                     skinned_bound = true;
                 }
                 let first = skinned_starts[mesh_idx];
                 pass.set_vertex_buffer(0, mesh.vertex.slice(..));
                 pass.set_vertex_buffer(1, mesh.bone_attrs.0.slice(..));
                 pass.set_vertex_buffer(2, mesh.bone_attrs.1.slice(..));
+                pass.set_vertex_buffer(3, mesh.uv2.slice(..));
                 pass.set_index_buffer(mesh.index.slice(..), wgpu::IndexFormat::Uint32);
                 pass.set_bind_group(2, &mesh.bones.group, &[]);
                 for sub in &mesh.submeshes {
@@ -3829,6 +4088,94 @@ pub(crate) fn shadow_enabled_flag(is_ui: bool, tier: QualityTier) -> f32 {
     }
 }
 
+/// Whether one draw pass samples baked lightmaps at all.
+///
+/// The reproduction path gates lightmaps by quality tier exactly like shadow sampling
+/// ([`QualityTier::lightmaps`]): at Low every draw binds the disabled dummy group and shades
+/// from the analytic lights alone, so the lite shader on a low-spec machine pays no lightmap
+/// texture fetch. The UI layer never samples a lightmap at any tier.
+pub(crate) fn lightmap_sampling_enabled(is_ui: bool, tier: QualityTier) -> bool {
+    !is_ui && tier.lightmaps()
+}
+
+/// A 1x1 linear texture view of one colour, for fallback bind groups.
+fn flat_view(device: &wgpu::Device, queue: &wgpu::Queue, rgba: [u8; 4]) -> wgpu::TextureView {
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("flat"),
+        size: wgpu::Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        &rgba,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(4),
+            rows_per_image: Some(1),
+        },
+        wgpu::Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
+    );
+    texture.create_view(&wgpu::TextureViewDescriptor::default())
+}
+
+/// One lightmap-page bind group: the uniform, the colour page, the direction page and the
+/// clamp sampler (atlas pages must not wrap into a neighbouring chart).
+fn make_lightmap_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    sampler: &wgpu::Sampler,
+    color: &wgpu::TextureView,
+    direction: &wgpu::TextureView,
+    uniform: LightmapUniform,
+) -> wgpu::BindGroup {
+    let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("lightmap uniform"),
+        contents: bytemuck::bytes_of(&uniform),
+        usage: wgpu::BufferUsages::UNIFORM,
+    });
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("lightmap"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(color),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::TextureView(direction),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+        ],
+    })
+}
+
 /// Decide which reproduction shader one draw pass uses.
 ///
 /// An explicit override wins outright. Otherwise the quality tier sets the baseline — lite at Low
@@ -3889,6 +4236,9 @@ pub struct GpuScene {
     /// the default fallback group. The draw path reads this to decide per pass whether the heavy
     /// PBR reproduction shader is allowed at all (see `Renderer::pass_shader_mode`).
     material_families: Vec<ShaderFamily>,
+    /// One bind group per baked lightmap page, in page order; empty without the `world`
+    /// feature or when the input carried no lightmaps.
+    lightmap_groups: Vec<wgpu::BindGroup>,
     has_ui_layer: bool,
     ui_scene_groups: Vec<wgpu::BindGroup>,
     ugui: Option<UguiScene>,
@@ -3915,6 +4265,11 @@ pub struct GpuScene {
 }
 
 impl GpuScene {
+    /// How many baked lightmap pages this scene carries (usable or not).
+    pub fn lightmap_page_count(&self) -> usize {
+        self.lightmap_groups.len()
+    }
+
     /// Whether this scene contains any 3D world-space UI meshes (`RenderLayer::Ui`).
     pub fn has_ui_layer(&self) -> bool {
         self.has_ui_layer
@@ -4040,6 +4395,8 @@ impl GpuScene {
 
 struct GpuGeometry {
     vertex: wgpu::Buffer,
+    /// The second UV set (lightmap UVs), or zeros for a mesh without one.
+    uv2: wgpu::Buffer,
     index: wgpu::Buffer,
     /// Per submesh: LOD index ranges `[LOD0, optional LOD1, optional LOD2]`.
     submesh_lods: Vec<Vec<Range<u32>>>,
@@ -4052,6 +4409,8 @@ struct GpuGeometry {
 struct StaticInstance {
     model: [f32; 16],
     world_bounds: BoundingSphere,
+    /// Lightmap scale/offset for this instance (`xy` scale, `zw` offset).
+    lightmap_st: [f32; 4],
 }
 
 struct GpuStaticBatch {
@@ -4061,6 +4420,8 @@ struct GpuStaticBatch {
     has_opaque: bool,
     has_transparent: bool,
     instances: Vec<StaticInstance>,
+    /// The lightmap atlas page every instance in this batch samples, when lightmapped.
+    lightmap: Option<usize>,
 }
 
 struct GpuBatchSubmesh {
@@ -4076,6 +4437,12 @@ struct GpuMaterial {
 
 struct GpuSkinnedMesh {
     vertex: wgpu::Buffer,
+    /// The second UV set (lightmap UVs), or zeros for a mesh without one.
+    uv2: wgpu::Buffer,
+    /// The lightmap atlas page this mesh samples, when lightmapped.
+    lightmap: Option<usize>,
+    /// Lightmap scale/offset for this mesh (`xy` scale, `zw` offset).
+    lightmap_st: [f32; 4],
     /// Source interleaved vertex stream, kept for the CPU skinning path.
     vertex_data: Vec<f32>,
     /// Source bone indices/weights, kept for the CPU path and for restoring GPU weights.
@@ -4344,6 +4711,22 @@ mod tests {
     }
 
     #[test]
+    fn lightmap_sampling_follows_the_tier_and_never_runs_for_ui() {
+        // Low binds the disabled dummy group; Medium and High sample the baked pages.
+        assert!(!lightmap_sampling_enabled(false, QualityTier::Low));
+        assert!(lightmap_sampling_enabled(false, QualityTier::Medium));
+        assert!(lightmap_sampling_enabled(false, QualityTier::High));
+        assert!(!lightmap_sampling_enabled(true, QualityTier::High));
+    }
+
+    #[test]
+    fn instance_records_carry_the_lightmap_scale_offset() {
+        let record = instance_record(IDENTITY, [0.5, 0.25, 0.125, 0.75]);
+        assert_eq!(&record[..16], &IDENTITY[..]);
+        assert_eq!(&record[16..], &[0.5, 0.25, 0.125, 0.75]);
+    }
+
+    #[test]
     fn pass_mode_selection_table_covers_every_tier_and_family() {
         use unity_render_core::model::ShaderFamily;
 
@@ -4433,6 +4816,80 @@ mod tests {
         assert_eq!(pbr_pixels.len(), lite_pixels.len());
         // Both shaders must draw non-background pixels and differ visibly in shading.
         assert_ne!(pbr_pixels, lite_pixels);
+    }
+
+    /// A lightmapped mesh samples its baked page at Medium and above, shades analytically at
+    /// Low (the tier gate), and a mesh assigned a page without UV2 falls back at every tier.
+    #[cfg(feature = "world")]
+    #[test]
+    fn lightmaps_sample_by_tier_and_fall_back_without_uv2() {
+        let Ok(renderer) = Renderer::new() else {
+            return; // skip if no GPU adapter on CI
+        };
+        let scene_with = |with_uv2: bool| {
+            let mut scene = primitive_grid_scene(1, Primitive::Cube);
+            scene.materials[0].color = [1.0, 1.0, 1.0, 1.0];
+            // One red baked page: indirect light is pure red wherever it is sampled.
+            scene.textures.push(unity_render_core::Texture {
+                width: 1,
+                height: 1,
+                data: vec![255, 0, 0, 255],
+                name: "lightmap".into(),
+                srgb: false,
+            });
+            scene
+                .world
+                .lightmaps
+                .push(unity_render_core::world::Lightmap {
+                    color_texture: Some(0),
+                    ..Default::default()
+                });
+            let mesh = &mut scene.meshes[0];
+            if with_uv2 {
+                mesh.uv2 = vec![[0.5, 0.5]; mesh.vertex_count as usize];
+            }
+            mesh.lightmap = Some(unity_render_core::LightmapAssignment::identity(0));
+            scene
+        };
+        // Mean colour over the frame: the cube need not cover the centre pixel exactly.
+        let centre = |pixels: &[u8], _w: usize, _h: usize| {
+            let n = (pixels.len() / 4) as u64;
+            let mut sum = [0u64; 3];
+            for px in pixels.as_chunks::<4>().0 {
+                for c in 0..3 {
+                    sum[c] += u64::from(px[c]);
+                }
+            }
+            [(sum[0] / n) as u8, (sum[1] / n) as u8, (sum[2] / n) as u8]
+        };
+
+        let scene = scene_with(true);
+        let gpu = renderer.upload(&scene).unwrap();
+        assert_eq!(gpu.lightmap_page_count(), 1);
+        let cam = unity_scene::framing::frame_scene(&scene);
+        renderer.set_quality(QualityTier::Low);
+        let low = renderer.render(&gpu, &cam, 0.0, 64, 64).unwrap();
+        renderer.set_quality(QualityTier::Medium);
+        let medium = renderer.render(&gpu, &cam, 0.0, 64, 64).unwrap();
+        let (low_c, medium_c) = (centre(&low, 64, 64), centre(&medium, 64, 64));
+        assert!(
+            medium_c[0] > low_c[0] && medium_c[1] < low_c[1],
+            "baked red page should redden the centre pixel: low {low_c:?} medium {medium_c:?}"
+        );
+
+        // Assigned a page but no second UV set: ordinary lighting even at Medium, so the
+        // centre pixel matches the Low render of the lightmapped scene's analytic shading
+        // in hue (no red cast).
+        let bare = scene_with(false);
+        let gpu = renderer.upload(&bare).unwrap();
+        let cam = unity_scene::framing::frame_scene(&bare);
+        renderer.set_quality(QualityTier::Medium);
+        let fallback = renderer.render(&gpu, &cam, 0.0, 64, 64).unwrap();
+        let fallback_c = centre(&fallback, 64, 64);
+        assert!(
+            fallback_c[1] >= medium_c[1],
+            "without UV2 there is no baked red cast: fallback {fallback_c:?} medium {medium_c:?}"
+        );
     }
 
     #[test]

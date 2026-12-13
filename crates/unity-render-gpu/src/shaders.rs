@@ -105,10 +105,12 @@ pub const UI_2D_FRAGMENT: &str = "fs_ui";
 /// see the module docs of this file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum QualityTier {
-    /// Two extra lights, no shadow map sampling, no post-process, lite shading for every family.
+    /// Two extra lights, no shadow map sampling, no lightmap sampling, no post-process, lite shading
+    /// for every family.
     #[default]
     Low,
-    /// Four extra lights, shadow map sampling on, still lite shading unless a mode is forced.
+    /// Four extra lights, shadow map and lightmap sampling on, still lite shading unless a mode is
+    /// forced.
     Medium,
     /// All eight extra lights, shadows on, and PBR shading allowed for PBR-capable surface shaders.
     High,
@@ -137,6 +139,17 @@ impl QualityTier {
     /// Whether the shadow map is sampled at all. At [`QualityTier::Low`] the renderer writes the
     /// existing "shadows off" flag instead of recompiling anything, so the PCF branch costs nothing.
     pub fn shadows(self) -> bool {
+        match self {
+            QualityTier::Low => false,
+            QualityTier::Medium | QualityTier::High => true,
+        }
+    }
+
+    /// Whether baked lightmaps are sampled. At [`QualityTier::Low`] the draw path binds the
+    /// disabled lightmap group instead of a scene page, so the lite shader's baked-light branch
+    /// costs nothing and a low-spec machine shades from the analytic lights alone — the same
+    /// mechanism [`QualityTier::shadows`] uses.
+    pub fn lightmaps(self) -> bool {
         match self {
             QualityTier::Low => false,
             QualityTier::Medium | QualityTier::High => true,
@@ -182,6 +195,9 @@ mod quality_tier_tests {
         assert!(!QualityTier::Low.shadows());
         assert!(QualityTier::Medium.shadows());
         assert!(QualityTier::High.shadows());
+        assert!(!QualityTier::Low.lightmaps());
+        assert!(QualityTier::Medium.lightmaps());
+        assert!(QualityTier::High.lightmaps());
         assert!(!QualityTier::Low.post_process());
         assert!(!QualityTier::Medium.post_process());
         assert!(!QualityTier::High.post_process());

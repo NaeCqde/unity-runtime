@@ -1,10 +1,10 @@
 //! The scene-wide lighting and atmosphere a Unity world carries with it: the light list, the fog,
 //! the ambient gradient and the skybox material index.
 //!
-//! Everything here is extracted by [`crate::load`] from the bundle's `Light` components and its single
-//! `RenderSettings` object, and consumed by the renderer to shade meshes beyond the one directional
-//! key light it has always used. The whole module sits behind the crate's `world` feature so a build
-//! that only draws avatars never pays for it.
+//! Everything here is extracted by [`crate::load`] from the bundle's `Light` components, its single
+//! `RenderSettings` object and its single `LightmapSettings` object, and consumed by the renderer
+//! to shade meshes beyond the one directional key light it has always used. The whole module sits
+//! behind the crate's `world` feature so a build that only draws avatars never pays for it.
 
 /// How a light falls off over distance and direction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -183,8 +183,60 @@ impl AmbientMode {
     }
 }
 
-/// Everything non-mesh the scene carries: lights, fog, ambient and the skybox material index into
-/// [`crate::RenderScene::materials`].
+/// How the scene's lightmaps were baked (`LightmapSettings.m_LightmapsMode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LightmapMode {
+    /// Colour only: the lightmap holds baked irradiance with no direction information.
+    #[default]
+    NonDirectional,
+    /// Colour plus a dominant-direction texture per lightmap, so baked light still reacts to
+    /// the surface normal.
+    CombinedDirectional,
+}
+
+impl LightmapMode {
+    /// Map Unity's serialized `m_LightmapsMode`; unknown values become
+    /// [`LightmapMode::NonDirectional`] so a newer bake mode degrades to plain baked colour.
+    pub fn from_unity(value: i32) -> LightmapMode {
+        use unity_asset_model::classes::lightmap_settings::lightmaps_mode;
+        match value {
+            lightmaps_mode::COMBINED_DIRECTIONAL => LightmapMode::CombinedDirectional,
+            _ => LightmapMode::NonDirectional,
+        }
+    }
+
+    /// Whether lightmaps in this mode carry a dominant-direction texture worth sampling.
+    pub fn is_directional(&self) -> bool {
+        matches!(self, LightmapMode::CombinedDirectional)
+    }
+}
+
+/// One baked lightmap atlas page: indices into [`crate::RenderScene::textures`].
+///
+/// A mesh selects a page through its [`crate::model::LightmapAssignment`]; the page order here is
+/// the bundle's `m_Lightmaps` order, preserved even when a page's texture failed to decode (its
+/// slot is then `None` and meshes assigned to it fall back to ordinary lighting).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Lightmap {
+    /// The baked irradiance texture (`m_LightmapColor`).
+    pub color_texture: Option<usize>,
+    /// The dominant-direction texture (`m_LightmapDir`), in
+    /// [`LightmapMode::CombinedDirectional`] scenes.
+    pub direction_texture: Option<usize>,
+    /// The baked shadow-mask texture (`m_ShadowMask`); carried for the shadow stage, not sampled
+    /// yet.
+    pub shadow_mask_texture: Option<usize>,
+}
+
+impl Lightmap {
+    /// Whether this page can actually shade a mesh (its colour texture decoded).
+    pub fn is_usable(&self) -> bool {
+        self.color_texture.is_some()
+    }
+}
+
+/// Everything non-mesh the scene carries: lights, fog, ambient, the skybox material index into
+/// [`crate::RenderScene::materials`] and the baked lightmap pages.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct WorldLights {
     /// Every enabled light in the bundle, in table order.
@@ -195,6 +247,10 @@ pub struct WorldLights {
     pub fog: Fog,
     /// The scene ambient light.
     pub ambient: Ambient,
+    /// The baked lightmap atlas pages, in `m_LightmapIndex` order.
+    pub lightmaps: Vec<Lightmap>,
+    /// How those pages were baked.
+    pub lightmap_mode: LightmapMode,
 }
 
 impl WorldLights {
@@ -209,5 +265,49 @@ impl WorldLights {
         self.lights
             .iter()
             .find(|l| l.kind == LightKind::Directional)
+    }
+
+    /// Whether any lightmap page can shade a mesh.
+    pub fn has_lightmaps(&self) -> bool {
+        self.lightmaps.iter().any(Lightmap::is_usable)
+    }
+
+    /// The lightmap page at `index`, when it exists and is usable.
+    pub fn lightmap(&self, index: usize) -> Option<&Lightmap> {
+        self.lightmaps.get(index).filter(|l| l.is_usable())
+    }
+}
+
+#[cfg(test)]
+mod lightmap_tests {
+    use super::{Lightmap, LightmapMode, WorldLights};
+
+    #[test]
+    fn modes_map_from_unity_and_unknowns_degrade_to_colour_only() {
+        assert_eq!(LightmapMode::from_unity(0), LightmapMode::NonDirectional);
+        assert_eq!(
+            LightmapMode::from_unity(1),
+            LightmapMode::CombinedDirectional
+        );
+        assert_eq!(LightmapMode::from_unity(7), LightmapMode::NonDirectional);
+        assert!(!LightmapMode::NonDirectional.is_directional());
+        assert!(LightmapMode::CombinedDirectional.is_directional());
+        assert_eq!(LightmapMode::default(), LightmapMode::NonDirectional);
+    }
+
+    #[test]
+    fn only_pages_with_a_colour_texture_are_usable() {
+        let mut world = WorldLights::default();
+        assert!(!world.has_lightmaps());
+        world.lightmaps.push(Lightmap::default());
+        assert!(!world.has_lightmaps());
+        assert!(world.lightmap(0).is_none());
+        world.lightmaps.push(Lightmap {
+            color_texture: Some(3),
+            ..Default::default()
+        });
+        assert!(world.has_lightmaps());
+        assert_eq!(world.lightmap(1).map(|l| l.color_texture), Some(Some(3)));
+        assert!(world.lightmap(2).is_none());
     }
 }
