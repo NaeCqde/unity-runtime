@@ -1648,6 +1648,10 @@ fn add_world(resolver: &Resolver<'_>, out: &mut RenderScene, cache: &mut LoadCac
     // its baked lighting.
     add_lightmaps(resolver, out, cache);
 
+    // Reflection and light probes, likewise before the atmosphere early-return below: a
+    // bundle with probes but no RenderSettings still gets its baked environment.
+    add_probes(resolver, out);
+
     // Atmosphere: the single RenderSettings object of the bundle, when there is one.
     let settings_objects = resolver.of_class(ids::RENDER_SETTINGS);
     let Some(settings_obj) = settings_objects.first() else {
@@ -1763,6 +1767,215 @@ fn add_lightmaps(resolver: &Resolver<'_>, out: &mut RenderScene, cache: &mut Loa
         });
     }
     out.world.lightmaps = pages;
+}
+
+/// Extract the reflection probes (with their cubemaps decoded) and the baked light probes.
+///
+/// A probe whose cubemap is missing, realtime-only or in a format the texture decoders
+/// cannot read keeps its box and importance with `cubemap: None`, so selection simply
+/// never picks it; one broken probe must not sink the scene. Cubemap faces decode through
+/// the same RGBA8 path as material textures (six face slices of the pixel bytes, each
+/// face's mip chain contiguous), which clamps HDR encodings (BC6H, RGBM) to LDR range —
+/// the decode multiplier Unity applies per encoding is not modelled yet, so very bright
+/// captures saturate instead of blooming, as with the lightmaps.
+#[cfg(feature = "world")]
+fn add_probes(resolver: &Resolver<'_>, out: &mut RenderScene) {
+    use unity_asset_model::classes::light_probes::LightProbes;
+    use unity_asset_model::classes::reflection_probe::ReflectionProbe;
+
+    // Reflection probes: every enabled probe component, positioned through its GameObject's
+    // transform chain like the lights. Probes sharing one cubemap decode it once.
+    let mut cubemap_cache: std::collections::HashMap<(usize, i32, i64), Option<usize>> =
+        std::collections::HashMap::new();
+    for obj in resolver.of_class(ids::REFLECTION_PROBE) {
+        let probe = match obj.typed::<ReflectionProbe>() {
+            Ok(probe) => probe,
+            Err(e) => {
+                eprintln!(
+                    "unity-render: skipping reflection probe {}: {e:#}",
+                    obj.path_id()
+                );
+                continue;
+            }
+        };
+        if !probe.enabled {
+            continue;
+        }
+        let from_file = obj.file_index;
+        let position = world_matrix(resolver, probe.game_object, from_file)
+            .map(|m| crate::math::decompose_trs(&m).0)
+            .unwrap_or([0.0; 3]);
+        let cubemap = probe.cubemap().and_then(|ptr| {
+            let key = (from_file, ptr.file_id, ptr.path_id);
+            if let Some(&cached) = cubemap_cache.get(&key) {
+                return cached;
+            }
+            let decoded = match add_cubemap(resolver, out, from_file, &ptr) {
+                Ok(index) => Some(index),
+                Err(e) => {
+                    eprintln!("unity-render: skipping reflection cubemap: {e:#}");
+                    None
+                }
+            };
+            cubemap_cache.insert(key, decoded);
+            decoded
+        });
+        out.world
+            .reflection_probes
+            .push(crate::world::ReflectionProbe {
+                position,
+                box_size: probe.box_size.map(|v| [v.x, v.y, v.z]).unwrap_or([10.0; 3]),
+                box_offset: probe
+                    .box_offset
+                    .map(|v| [v.x, v.y, v.z])
+                    .unwrap_or([0.0; 3]),
+                importance: probe.effective_importance(),
+                intensity: probe.effective_intensity(),
+                blend_distance: probe.blend_distance.unwrap_or(0.0),
+                box_projection: probe.box_projection.unwrap_or(false),
+                cubemap,
+            });
+    }
+
+    // Light probes: the object LightmapSettings points at, else the first LightProbes
+    // object in the bundle (a bundle whose settings object is missing still shades its
+    // dynamic objects from the baked probes it carries).
+    let mut light_probes: Option<LightProbes> = None;
+    if let Some(settings_obj) = resolver.of_class(ids::LIGHTMAP_SETTINGS).first() {
+        if let Ok(settings) =
+            settings_obj.typed::<unity_asset_model::classes::lightmap_settings::LightmapSettings>()
+        {
+            if let Some(ptr) = settings.light_probes.filter(|p| !p.is_null()) {
+                match resolver.typed::<LightProbes>(settings_obj.file_index, ptr) {
+                    Ok(probes) => light_probes = Some(probes),
+                    Err(e) => eprintln!("unity-render: skipping light probes: {e:#}"),
+                }
+            }
+        }
+    }
+    if light_probes.is_none() {
+        for obj in resolver.of_class(ids::LIGHT_PROBES) {
+            match obj.typed::<LightProbes>() {
+                Ok(probes) if probes.is_usable() => {
+                    light_probes = Some(probes);
+                    break;
+                }
+                Ok(_) => {}
+                Err(e) => eprintln!("unity-render: skipping light probes: {e:#}"),
+            }
+        }
+    }
+    if let Some(probes) = light_probes {
+        let count = probes
+            .probe_positions
+            .len()
+            .min(probes.baked_coefficients.len());
+        out.world.light_probes = crate::world::LightProbes {
+            positions: probes.probe_positions[..count]
+                .iter()
+                .map(|v| [v.x, v.y, v.z])
+                .collect(),
+            coefficients: probes.baked_coefficients[..count]
+                .iter()
+                .map(|sh| sh.sh)
+                .collect(),
+            // Only cells Unity marked valid (or left unmarked) with in-range indices:
+            // hull cells would interpolate across the outside of the probe volume.
+            tetrahedra: probes
+                .tetrahedra()
+                .iter()
+                .filter(|t| t.valid != Some(false))
+                .filter(|t| t.indices.iter().all(|&i| i >= 0 && (i as usize) < count))
+                .map(|t| t.indices.map(|i| i as u32))
+                .collect(),
+        };
+    }
+}
+
+/// Decode one cubemap's six faces to RGBA8 and add it to the scene, returning its index
+/// into [`crate::world::WorldLights::cubemaps`].
+#[cfg(all(feature = "world", feature = "textures"))]
+fn add_cubemap(
+    resolver: &Resolver<'_>,
+    out: &mut RenderScene,
+    from_file: usize,
+    ptr: &unity_asset_model::types::PPtr,
+) -> Result<usize> {
+    use unity_asset_model::classes::cubemap::Cubemap;
+
+    let cube: &Cubemap = &resolver
+        .typed::<Cubemap>(from_file, *ptr)
+        .with_context(|| "reading the cubemap")?;
+    if !cube.is_usable() || cube.width != cube.height {
+        bail!(
+            "cubemap {} is {}x{} with {} faces, not a square six-face capture",
+            cube.name,
+            cube.width,
+            cube.height,
+            cube.image_count
+        );
+    }
+    let format = Format::from_unity_texture_format(cube.texture_format)
+        .ok_or_else(|| anyhow::anyhow!("unknown texture format {}", cube.texture_format))?;
+    // Inline or streamed, exactly as a Texture2D: the six faces lie back to back in the
+    // pixel bytes, each face's mip chain contiguous, so one face is a sixth of the bytes
+    // and decoding it reads its first mip level.
+    let pixels: &[u8] = if !cube.image_data.is_empty() {
+        &cube.image_data
+    } else if let Some(stream) = &cube.stream_data {
+        if stream.size == 0 || stream.path.is_empty() {
+            &[]
+        } else {
+            let start = stream.offset as usize;
+            let end = start.saturating_add(stream.size as usize);
+            resolver
+                .resource(&stream.path)
+                .and_then(|res| res.get(start..end))
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "streamed cubemap {} ({} bytes at offset {} in {:?}) is not in the bundle",
+                        cube.name,
+                        stream.size,
+                        stream.offset,
+                        stream.path
+                    )
+                })?
+        }
+    } else {
+        &[]
+    };
+    let face_bytes = pixels.len() / 6;
+    if face_bytes == 0 {
+        bail!("cubemap {} carries no pixel data", cube.name);
+    }
+    let mut data = Vec::with_capacity((cube.width as usize) * (cube.height as usize) * 4 * 6);
+    for face in 0..6 {
+        let raw = pixels
+            .get(face * face_bytes..(face + 1) * face_bytes)
+            .ok_or_else(|| anyhow::anyhow!("cubemap {} face {face} is truncated", cube.name))?;
+        let rgba = decode_texture(format, cube.width as u32, cube.height as u32, raw)
+            .with_context(|| format!("decoding cubemap face {face}"))?;
+        data.extend_from_slice(&rgba);
+    }
+    out.world.cubemaps.push(crate::world::CubeTexture {
+        size: cube.width as u32,
+        data,
+        srgb: cube.is_srgb(),
+        name: cube.name.clone(),
+    });
+    Ok(out.world.cubemaps.len() - 1)
+}
+
+/// A build without the texture decoders: reflection probes keep their boxes but no cubemap
+/// pixels, so selection never picks them and the analytic environment term stays.
+#[cfg(all(feature = "world", not(feature = "textures")))]
+fn add_cubemap(
+    _resolver: &Resolver<'_>,
+    _out: &mut RenderScene,
+    _from_file: usize,
+    _ptr: &unity_asset_model::types::PPtr,
+) -> Result<usize> {
+    bail!("texture decoders are disabled in this build")
 }
 
 #[cfg(test)]

@@ -1,4 +1,5 @@
-// Lightweight shader (Lambert + Blinn-Phong + hemispheric ambient + cascaded directional
+// Lightweight shader (Lambert + Blinn-Phong + hemispheric ambient / light-probe SH +
+// one reflection-probe cubemap fetch + cascaded directional
 // shadow map with 2x2 PCF for soft shadows), with GPU instancing and GPU skinning. Shares the exact same bind-group layout as `sample.wgsl` so the
 // renderer can switch between PBR and Lite at zero resource cost.
 //
@@ -84,6 +85,47 @@ struct LightmapUniform {
 @group(4) @binding(2) var lightmap_dir: texture_2d<f32>;
 @group(4) @binding(3) var lightmap_sampler: sampler;
 @group(4) @binding(4) var shadow_mask_tex: texture_2d<f32>;
+// The reflection probe this draw samples: one bind group per probe, plus the disabled
+// dummy (params.x = 0) bound for objects outside every probe box, the UI layer and
+// quality tiers without probes, so the branch below is uniform and costs nothing when off.
+struct ProbeUniform {
+    // x = enabled, y = intensity, z = box projection, w = highest cubemap mip level.
+    params: vec4<f32>,
+    // xyz = capture position, w unused.
+    probe_pos: vec4<f32>,
+    // xyz = influence box minimum corner, w unused.
+    box_min: vec4<f32>,
+    // xyz = influence box maximum corner, w unused.
+    box_max: vec4<f32>,
+};
+@group(5) @binding(0) var<uniform> probe: ProbeUniform;
+@group(5) @binding(1) var probe_cube: texture_cube<f32>;
+@group(5) @binding(2) var probe_sampler: sampler;
+
+// Environment reflection from the bound probe along `reflect_dir`, box-projected onto the
+// influence box when the probe asks for it (parallax correction: the sample direction is
+// re-aimed from the capture point through where the reflection ray leaves the box).
+// Returns w = 0 when no probe is bound, so the caller keeps its analytic environment term.
+fn reflection_env(reflect_dir: vec3<f32>, world_pos: vec3<f32>, roughness: f32) -> vec4<f32> {
+    if (probe.params.x < 0.5) {
+        return vec4<f32>(0.0, 0.0, 0.0, 0.0);
+    }
+    var dir = reflect_dir;
+    if (probe.params.z > 0.5) {
+        let safe_dir = reflect_dir + vec3<f32>(1e-6);
+        let rb_max = (probe.box_max.xyz - world_pos) / safe_dir;
+        let rb_min = (probe.box_min.xyz - world_pos) / safe_dir;
+        let rb = select(rb_max, rb_min, reflect_dir > vec3<f32>(0.0));
+        let fa = min(min(rb.x, rb.y), rb.z);
+        if (fa > 0.0) {
+            dir = world_pos + reflect_dir * fa - probe.probe_pos.xyz;
+        }
+    }
+    let mip = clamp(roughness, 0.0, 1.0) * probe.params.w;
+    let color = textureSampleLevel(probe_cube, probe_sampler, dir, mip).rgb;
+    return vec4<f32>(color * probe.params.y, 1.0);
+}
+
 
 // Baked occlusion of the mixed key light at `lm_uv` (1 = lit, 0 = shadowed), or -1 when
 // this draw has no shadow mask. The first mixed light's occlusion lives in the R channel.
@@ -118,6 +160,15 @@ struct InstanceIn {
     @location(9) model_3: vec4<f32>,
     // xy scale, zw offset mapping uv2 into this instance's lightmap atlas page.
     @location(11) lightmap_st: vec4<f32>,
+    // The object's packed light-probe SH (unity-scene evaluated it per object; the last
+    // record's w is the enabled flag, 0 for an object with no probe).
+    @location(12) sh0: vec4<f32>,
+    @location(13) sh1: vec4<f32>,
+    @location(14) sh2: vec4<f32>,
+    @location(15) sh3: vec4<f32>,
+    @location(16) sh4: vec4<f32>,
+    @location(17) sh5: vec4<f32>,
+    @location(18) sh6: vec4<f32>,
 };
 
 struct VsIn {
@@ -145,7 +196,30 @@ struct VsOut {
     @location(1) uv: vec2<f32>,
     @location(2) world: vec3<f32>,
     @location(4) lightmap_uv: vec2<f32>,
+    @location(5) sh0: vec4<f32>,
+    @location(6) sh1: vec4<f32>,
+    @location(7) sh2: vec4<f32>,
+    @location(8) sh3: vec4<f32>,
+    @location(9) sh4: vec4<f32>,
+    @location(10) sh5: vec4<f32>,
+    @location(11) sh6: vec4<f32>,
 };
+
+
+// Baked light-probe irradiance for normal `n` from the packed per-instance SH records
+// (the polynomial unity-scene's pack_sh prepares). Returns w = 0 when the object carries
+// no probe, so the caller keeps its analytic ambient term.
+fn light_probe_irradiance(in: VsOut, n: vec3<f32>) -> vec4<f32> {
+    if (in.sh6.w < 0.5) {
+        return vec4<f32>(0.0, 0.0, 0.0, 0.0);
+    }
+    let vb = n.xyzz * n.yzzx;
+    let vc = n.x * n.x - n.y * n.y;
+    let x1 = vec3<f32>(dot(in.sh0, vec4<f32>(n, 1.0)), dot(in.sh1, vec4<f32>(n, 1.0)),
+        dot(in.sh2, vec4<f32>(n, 1.0)));
+    let x2 = vec3<f32>(dot(in.sh3, vb), dot(in.sh4, vb), dot(in.sh5, vb));
+    return vec4<f32>(max(x1 + x2 + in.sh6.xyz * vc, vec3<f32>(0.0)), 1.0);
+}
 
 @vertex
 fn vs_static(in: VsIn, inst: InstanceIn) -> VsOut {
@@ -156,7 +230,14 @@ fn vs_static(in: VsIn, inst: InstanceIn) -> VsOut {
     out.world = world.xyz;
     out.normal = (model * vec4<f32>(in.normal, 0.0)).xyz;
     out.uv = in.uv;
-    out.lightmap_uv = in.uv2 * inst.lightmap_st.xy + inst.lightmap_st.zw;
+        out.lightmap_uv = in.uv2 * inst.lightmap_st.xy + inst.lightmap_st.zw;
+    out.sh0 = inst.sh0;
+    out.sh1 = inst.sh1;
+    out.sh2 = inst.sh2;
+    out.sh3 = inst.sh3;
+    out.sh4 = inst.sh4;
+    out.sh5 = inst.sh5;
+    out.sh6 = inst.sh6;
     return out;
 }
 
@@ -180,7 +261,14 @@ fn vs_skinned(in: VsInSkinned, inst: InstanceIn) -> VsOut {
     out.world = world.xyz;
     out.normal = (model * vec4<f32>(skinned_normal, 0.0)).xyz;
     out.uv = in.uv;
-    out.lightmap_uv = in.uv2 * inst.lightmap_st.xy + inst.lightmap_st.zw;
+        out.lightmap_uv = in.uv2 * inst.lightmap_st.xy + inst.lightmap_st.zw;
+    out.sh0 = inst.sh0;
+    out.sh1 = inst.sh1;
+    out.sh2 = inst.sh2;
+    out.sh3 = inst.sh3;
+    out.sh4 = inst.sh4;
+    out.sh5 = inst.sh5;
+    out.sh6 = inst.sh6;
     return out;
 }
 
@@ -327,8 +415,20 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
     // instead of guessed); the analytic direct terms stay, which is Unity's mixed-lighting
     // arrangement. Unlightmapped draws keep the ambient scalar exactly as before.
     let baked = baked_light(n, in.lightmap_uv);
-    let indirect = select(vec3<f32>(ambient), baked.rgb, baked.w > 0.5);
-    let color = base.rgb * (indirect + direct + extra) + spec + mat.emission.rgb;
+    // A dynamic object (no lightmap) takes its indirect light from the light probes
+    // instead of the guessed gradient; a lightmapped object keeps its baked page.
+    let probe_irr = light_probe_irradiance(in, n);
+    var indirect = vec3<f32>(ambient);
+    if (baked.w > 0.5) {
+        indirect = baked.rgb;
+    } else if (probe_irr.w > 0.5) {
+        indirect = probe_irr.rgb;
+    }
+    // One reflection-probe cubemap fetch for environment specular, scaled by smoothness;
+    // the disabled dummy (Low tier, no probe) returns w = 0 and costs nothing.
+    let env = reflection_env(reflect(-v, n), in.world, 1.0 - clamp(mat.params.w, 0.0, 1.0));
+    let env_term = env.rgb * (0.05 + 0.45 * clamp(mat.params.w, 0.0, 1.0)) * env.w;
+    let color = base.rgb * (indirect + direct + extra) + spec + env_term + mat.emission.rgb;
     if (mat.emission.w > 0.5) {
         return vec4<f32>(color, base.a);
     }

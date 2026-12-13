@@ -2,7 +2,8 @@
 //! the ambient gradient and the skybox material index.
 //!
 //! Everything here is extracted by [`crate::load`] from the bundle's `Light` components, its single
-//! `RenderSettings` object and its single `LightmapSettings` object, and consumed by the renderer
+//! `RenderSettings` object, its single `LightmapSettings` object and its reflection / light
+//! probes, and consumed by the renderer
 //! to shade meshes beyond the one directional key light it has always used. The whole module sits
 //! behind the crate's `world` feature so a build that only draws avatars never pays for it.
 
@@ -399,8 +400,176 @@ impl Lightmap {
     }
 }
 
+/// One decoded cubemap: six square RGBA8 faces (`+X, -X, +Y, -Y, +Z, -Z`, Unity's face order)
+/// concatenated in [`CubeTexture::data`], each face `size * size * 4` bytes, rows bottom-up as
+/// Unity stores them (the same orientation the 2D texture path uploads).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct CubeTexture {
+    /// One face's width and height in texels.
+    pub size: u32,
+    /// The six faces' RGBA8 pixels, concatenated in face order.
+    pub data: Vec<u8>,
+    /// Whether the pixels are sRGB colour (a reflection capture) or linear data.
+    pub srgb: bool,
+    /// The cubemap name, for debugging.
+    pub name: String,
+}
+
+impl CubeTexture {
+    /// Whether all six faces are present at the declared size.
+    pub fn is_usable(&self) -> bool {
+        self.size > 0 && self.data.len() >= (self.size as usize) * (self.size as usize) * 4 * 6
+    }
+
+    /// One face's RGBA8 pixels (`face` 0..6 in `+X, -X, +Y, -Y, +Z, -Z` order).
+    pub fn face(&self, face: usize) -> Option<&[u8]> {
+        let bytes = (self.size as usize) * (self.size as usize) * 4;
+        self.data.get(face * bytes..(face + 1) * bytes)
+    }
+}
+
+/// One reflection probe: an influence box plus the cubemap captured inside it.
+///
+/// The renderer selects, per object, the usable probe whose box contains the object (highest
+/// [`ReflectionProbe::importance`] first, then the smallest box), and samples its cubemap for
+/// environment reflections, with box projection when the probe asks for it. Selection itself
+/// is evaluation and lives in `unity-scene`; this is only the data.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReflectionProbe {
+    /// World-space position of the probe's transform origin (the capture point).
+    pub position: [f32; 3],
+    /// Full size of the influence box (`m_BoxSize`).
+    pub box_size: [f32; 3],
+    /// Offset of the influence box centre from [`ReflectionProbe::position`] (`m_BoxOffset`).
+    pub box_offset: [f32; 3],
+    /// `m_Importance`: higher wins where boxes overlap.
+    pub importance: i32,
+    /// `m_Intensity`: multiplier on the captured cubemap.
+    pub intensity: f32,
+    /// `m_BlendDistance`: how far outside the box the probe still blends in.
+    pub blend_distance: f32,
+    /// `m_BoxProjection`: project reflections onto the box (parallax correction).
+    pub box_projection: bool,
+    /// Index into [`WorldLights::cubemaps`]; `None` when the cubemap was missing or failed
+    /// to decode, in which case the probe cannot shade anything.
+    pub cubemap: Option<usize>,
+}
+
+impl Default for ReflectionProbe {
+    fn default() -> ReflectionProbe {
+        ReflectionProbe {
+            position: [0.0; 3],
+            box_size: [10.0; 3],
+            box_offset: [0.0; 3],
+            importance: 0,
+            intensity: 1.0,
+            blend_distance: 0.0,
+            box_projection: false,
+            cubemap: None,
+        }
+    }
+}
+
+impl ReflectionProbe {
+    /// The influence box centre in world space.
+    pub fn box_center(&self) -> [f32; 3] {
+        [
+            self.position[0] + self.box_offset[0],
+            self.position[1] + self.box_offset[1],
+            self.position[2] + self.box_offset[2],
+        ]
+    }
+
+    /// The influence box's minimum corner.
+    pub fn box_min(&self) -> [f32; 3] {
+        let c = self.box_center();
+        [
+            c[0] - self.box_size[0].abs() * 0.5,
+            c[1] - self.box_size[1].abs() * 0.5,
+            c[2] - self.box_size[2].abs() * 0.5,
+        ]
+    }
+
+    /// The influence box's maximum corner.
+    pub fn box_max(&self) -> [f32; 3] {
+        let c = self.box_center();
+        [
+            c[0] + self.box_size[0].abs() * 0.5,
+            c[1] + self.box_size[1].abs() * 0.5,
+            c[2] + self.box_size[2].abs() * 0.5,
+        ]
+    }
+
+    /// Whether `point` lies inside the influence box.
+    pub fn contains(&self, point: [f32; 3]) -> bool {
+        let min = self.box_min();
+        let max = self.box_max();
+        (0..3).all(|k| point[k] >= min[k] && point[k] <= max[k])
+    }
+
+    /// Distance from `point` to the influence box surface; 0 inside the box.
+    pub fn distance_to_box(&self, point: [f32; 3]) -> f32 {
+        let min = self.box_min();
+        let max = self.box_max();
+        let mut sum = 0.0f32;
+        for k in 0..3 {
+            let d = (min[k] - point[k]).max(point[k] - max[k]).max(0.0);
+            sum += d * d;
+        }
+        sum.sqrt()
+    }
+
+    /// The influence box volume, for preferring the most local probe where boxes overlap.
+    pub fn box_volume(&self) -> f32 {
+        self.box_size[0].abs() * self.box_size[1].abs() * self.box_size[2].abs()
+    }
+
+    /// Whether this probe can shade anything: it has a decoded cubemap in `cubemaps`.
+    pub fn is_usable(&self, cubemaps: &[CubeTexture]) -> bool {
+        self.cubemap
+            .and_then(|i| cubemaps.get(i))
+            .is_some_and(CubeTexture::is_usable)
+    }
+}
+
+/// The scene's baked light probes: positions with second-order spherical-harmonics
+/// coefficients, plus the tetrahedralization over the positions.
+///
+/// Dynamic objects (no lightmap assignment) take their indirect light from these: evaluation
+/// interpolates the coefficients at the object's position (barycentrically inside a
+/// tetrahedron, nearest probe outside the hull) and evaluates the SH for the surface normal.
+/// That evaluation lives in `unity-scene`; this is only the data.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct LightProbes {
+    /// World-space probe positions.
+    pub positions: Vec<[f32; 3]>,
+    /// One 27-coefficient SH record per position (channel-major, Unity's
+    /// `SphericalHarmonicsL2` order: L0, L1 y/z/x, L2 xy/yz/3z²−1/xz/x²−y² per channel).
+    pub coefficients: Vec<[f32; 27]>,
+    /// Interpolation cells: four indices into [`LightProbes::positions`] each. Empty when
+    /// the bundle carried no tetrahedralization (evaluation falls back to nearest probe).
+    pub tetrahedra: Vec<[u32; 4]>,
+}
+
+impl LightProbes {
+    /// Whether the data can shade anything: at least one position with a coefficient.
+    pub fn is_usable(&self) -> bool {
+        !self.positions.is_empty() && self.coefficients.len() >= self.positions.len()
+    }
+
+    /// How many probes carry both a position and coefficients.
+    pub fn len(&self) -> usize {
+        self.positions.len().min(self.coefficients.len())
+    }
+
+    /// Whether there are no usable probes.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
 /// Everything non-mesh the scene carries: lights, fog, ambient, the skybox material index into
-/// [`crate::RenderScene::materials`] and the baked lightmap pages.
+/// [`crate::RenderScene::materials`], the baked lightmap pages and the reflection / light probes.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct WorldLights {
     /// Every enabled light in the bundle, in table order.
@@ -415,6 +584,13 @@ pub struct WorldLights {
     pub lightmaps: Vec<Lightmap>,
     /// How those pages were baked.
     pub lightmap_mode: LightmapMode,
+    /// Every enabled reflection probe in the bundle, in table order.
+    pub reflection_probes: Vec<ReflectionProbe>,
+    /// The decoded cubemaps the reflection probes sample, indexed by
+    /// [`ReflectionProbe::cubemap`].
+    pub cubemaps: Vec<CubeTexture>,
+    /// The baked light probes for dynamic objects.
+    pub light_probes: LightProbes,
 }
 
 impl WorldLights {
@@ -462,6 +638,18 @@ impl WorldLights {
     /// The lightmap page at `index`, when it exists and is usable.
     pub fn lightmap(&self, index: usize) -> Option<&Lightmap> {
         self.lightmaps.get(index).filter(|l| l.is_usable())
+    }
+
+    /// Whether any reflection probe has a decoded cubemap to sample.
+    pub fn has_reflection_probes(&self) -> bool {
+        self.reflection_probes
+            .iter()
+            .any(|p| p.is_usable(&self.cubemaps))
+    }
+
+    /// Whether the scene carries baked light probes for dynamic objects.
+    pub fn has_light_probes(&self) -> bool {
+        self.light_probes.is_usable()
     }
 }
 
@@ -592,5 +780,67 @@ mod lightmap_tests {
         assert!(world.has_lightmaps());
         assert_eq!(world.lightmap(1).map(|l| l.color_texture), Some(Some(3)));
         assert!(world.lightmap(2).is_none());
+    }
+}
+
+#[cfg(test)]
+mod probe_tests {
+    use super::{CubeTexture, LightProbes, ReflectionProbe, WorldLights};
+
+    fn cubemap(size: u32) -> CubeTexture {
+        CubeTexture {
+            size,
+            data: vec![255; (size * size * 4 * 6) as usize],
+            srgb: true,
+            name: "probe".into(),
+        }
+    }
+
+    #[test]
+    fn a_cubemap_needs_all_six_faces() {
+        assert!(cubemap(2).is_usable());
+        assert_eq!(cubemap(2).face(5).map(<[u8]>::len), Some(16));
+        assert!(cubemap(2).face(6).is_none());
+        let mut short = cubemap(2);
+        short.data.truncate(20);
+        assert!(!short.is_usable());
+        assert!(!CubeTexture::default().is_usable());
+    }
+
+    #[test]
+    fn the_influence_box_is_centred_on_position_plus_offset() {
+        let probe = ReflectionProbe {
+            position: [1.0, 2.0, 3.0],
+            box_size: [10.0, 4.0, 6.0],
+            box_offset: [0.0, 1.0, 0.0],
+            ..Default::default()
+        };
+        assert_eq!(probe.box_center(), [1.0, 3.0, 3.0]);
+        assert_eq!(probe.box_min(), [-4.0, 1.0, 0.0]);
+        assert_eq!(probe.box_max(), [6.0, 5.0, 6.0]);
+        assert!(probe.contains([6.0, 5.0, 6.0]));
+        assert!(!probe.contains([6.1, 3.0, 3.0]));
+        assert_eq!(probe.distance_to_box([1.0, 3.0, 3.0]), 0.0);
+        assert_eq!(probe.distance_to_box([9.0, 3.0, 3.0]), 3.0);
+        assert_eq!(probe.box_volume(), 240.0);
+    }
+
+    #[test]
+    fn only_probes_with_a_decoded_cubemap_are_usable() {
+        let mut world = WorldLights::default();
+        assert!(!world.has_reflection_probes());
+        assert!(!world.has_light_probes());
+        world.reflection_probes.push(ReflectionProbe::default());
+        assert!(!world.has_reflection_probes(), "no cubemap decoded yet");
+        world.cubemaps.push(cubemap(1));
+        world.reflection_probes[0].cubemap = Some(0);
+        assert!(world.has_reflection_probes());
+        world.light_probes = LightProbes {
+            positions: vec![[0.0; 3]],
+            coefficients: vec![[0.0; 27]],
+            tetrahedra: Vec::new(),
+        };
+        assert!(world.has_light_probes());
+        assert_eq!(world.light_probes.len(), 1);
     }
 }

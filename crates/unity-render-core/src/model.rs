@@ -127,6 +127,54 @@ impl RenderScene {
             }
             self.world.lightmaps.append(&mut other.world.lightmaps);
         }
+        // Reflection probes merge with the cubemaps they index, and both probe kinds move
+        // with the placement: positions transform as points, the influence box scales by
+        // the placement's axis lengths (a rotated box stays axis-aligned here, which is
+        // the approximation the box model itself makes).
+        #[cfg(feature = "world")]
+        {
+            let cubemap_offset = self.world.cubemaps.len();
+            let axis_scale = [
+                crate::math::length([placement.0[0], placement.0[1], placement.0[2]]),
+                crate::math::length([placement.0[4], placement.0[5], placement.0[6]]),
+                crate::math::length([placement.0[8], placement.0[9], placement.0[10]]),
+            ];
+            for probe in &mut other.world.reflection_probes {
+                probe.position = placement.transform_point(probe.position);
+                for k in 0..3 {
+                    probe.box_size[k] *= axis_scale[k];
+                    probe.box_offset[k] *= axis_scale[k];
+                }
+                if let Some(index) = &mut probe.cubemap {
+                    *index += cubemap_offset;
+                }
+            }
+            self.world
+                .reflection_probes
+                .append(&mut other.world.reflection_probes);
+            self.world.cubemaps.append(&mut other.world.cubemaps);
+            let probe_offset = self.world.light_probes.positions.len() as u32;
+            for position in &mut other.world.light_probes.positions {
+                *position = placement.transform_point(*position);
+            }
+            for tetra in &mut other.world.light_probes.tetrahedra {
+                for index in tetra.iter_mut() {
+                    *index += probe_offset;
+                }
+            }
+            self.world
+                .light_probes
+                .positions
+                .append(&mut other.world.light_probes.positions);
+            self.world
+                .light_probes
+                .coefficients
+                .append(&mut other.world.light_probes.coefficients);
+            self.world
+                .light_probes
+                .tetrahedra
+                .append(&mut other.world.light_probes.tetrahedra);
+        }
         for mesh in &mut other.meshes {
             for submesh in &mut mesh.submeshes {
                 submesh.material += material_offset;

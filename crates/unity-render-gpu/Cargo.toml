@@ -16,7 +16,7 @@ vr = []
 # anything that only draws to a window (or to its own image buffer) does not need the encoders.
 # Scene lighting and fog from the input (lights, fog, ambient, skybox material index). Turns on the
 # matching extraction in unity-render-core so `Renderer::upload` can capture it.
-world = ["unity-render-core/world"]
+world = ["unity-render-core/world", "unity-scene/world"]
 png = ["dep:png"]
 gif = ["dep:gif"]
 

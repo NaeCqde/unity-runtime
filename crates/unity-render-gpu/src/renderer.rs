@@ -23,6 +23,12 @@
 //!   honoured under that ceiling. A fully baked directional contributes neither direct light
 //!   nor a shadow map (both are in the lightmaps), and a mixed directional's baked shadow
 //!   mask replaces the realtime cascade for lightmapped receivers.
+//! - **Reflection / light probes**: each object samples the reflection probe whose
+//!   influence box contains it (selected per object by `unity-scene` at upload; the batch
+//!   key carries the probe like the lightmap page) for environment specular in both
+//!   shaders, with box projection, and dynamic objects carry their light-probe SH as seven
+//!   packed per-instance `vec4`s for indirect diffuse. The tier gates both: off at
+//!   [`QualityTier::Low`] (disabled dummy group, zero SH record), on at Medium and High.
 //! - **Frustum culling & distance LOD**: each static instance (and skinned mesh) is tested against
 //!   the view frustum every frame, and large static meshes automatically generate spatial-clustered
 //!   LOD1/LOD2 index ranges sharing the original vertex buffer.
@@ -361,15 +367,55 @@ impl LightmapUniform {
     }
 }
 
-/// One per-instance vertex record: the model matrix plus the lightmap scale/offset (`xy` scale,
-/// `zw` offset) mapping the instance's second UV set into its atlas page.
-type InstanceRecord = [f32; 20];
+/// Per-reflection-probe uniform constants: one bind group per probe, plus a disabled
+/// dummy bound for objects outside every probe box so both shaders keep one layout.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct ProbeUniform {
+    /// `x` = enabled, `y` = intensity, `z` = box projection, `w` = highest cubemap mip.
+    params: [f32; 4],
+    /// `xyz` = capture position, `w` unused.
+    probe_pos: [f32; 4],
+    /// `xyz` = influence box minimum corner, `w` unused.
+    box_min: [f32; 4],
+    /// `xyz` = influence box maximum corner, `w` unused.
+    box_max: [f32; 4],
+}
 
-/// Build one [`InstanceRecord`] from a model matrix and a lightmap scale/offset.
-fn instance_record(model: [f32; 16], lightmap_st: [f32; 4]) -> InstanceRecord {
-    let mut record = [0.0; 20];
+impl ProbeUniform {
+    /// The disabled probe: the shaders keep their analytic environment term.
+    fn disabled() -> ProbeUniform {
+        ProbeUniform {
+            params: [0.0, 1.0, 0.0, 0.0],
+            probe_pos: [0.0; 4],
+            box_min: [0.0; 4],
+            box_max: [0.0; 4],
+        }
+    }
+}
+
+/// One object's packed light-probe SH: the seven `vec4`s `unity_scene::probes::pack_sh`
+/// prepares (the last record's `w` is the enabled flag).
+type ShRecord = [[f32; 4]; 7];
+
+/// The SH record of an object with no light probe (or a tier that does not sample them):
+/// all zero, enabled flag off.
+const NO_SH: ShRecord = [[0.0; 4]; 7];
+
+/// One per-instance vertex record: the model matrix, the lightmap scale/offset (`xy`
+/// scale, `zw` offset) mapping the instance's second UV set into its atlas page, and the
+/// packed light-probe SH record.
+type InstanceRecord = [f32; 48];
+
+/// Build one [`InstanceRecord`] from a model matrix, a lightmap scale/offset and the
+/// object's packed light-probe SH.
+fn instance_record(model: [f32; 16], lightmap_st: [f32; 4], sh: ShRecord) -> InstanceRecord {
+    let mut record = [0.0; 48];
     record[..16].copy_from_slice(&model);
-    record[16..].copy_from_slice(&lightmap_st);
+    record[16..20].copy_from_slice(&lightmap_st);
+    for (i, row) in sh.iter().enumerate() {
+        record[20 + i * 4..24 + i * 4].copy_from_slice(row);
+    }
     record
 }
 
@@ -478,6 +524,11 @@ pub struct Renderer {
     /// The disabled lightmap page, bound whenever a draw does not sample a baked page.
     dummy_lightmap: wgpu::BindGroup,
     _dummy_lightmap_views: [wgpu::TextureView; 3],
+    /// Kept for building per-probe groups at upload; unused without the world feature.
+    _probe_layout: wgpu::BindGroupLayout,
+    /// The disabled reflection probe, bound whenever a draw samples no probe cubemap.
+    dummy_probe: wgpu::BindGroup,
+    _dummy_probe_view: wgpu::TextureView,
     /// A 1x1 depth texture array bound as the shadow map during the shadow pass itself,
     /// whose pipeline layout includes the shadow group (the real shadow map is the depth
     /// target there and cannot also be sampled).
@@ -942,6 +993,29 @@ impl Renderer {
             ],
         });
 
+        let probe_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("reflection probe"),
+            entries: &[
+                uniform_entry(0, wgpu::ShaderStages::FRAGMENT),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::Cube,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+
         let compile_shader = |label: &str, src: &str| -> Result<wgpu::ShaderModule> {
             let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
             let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -968,6 +1042,7 @@ impl Renderer {
                 Some(&bones_layout),
                 Some(&shadow_layout),
                 Some(&lightmap_layout),
+                Some(&probe_layout),
             ],
             immediate_size: 0,
         });
@@ -1010,7 +1085,7 @@ impl Renderer {
             }],
         };
         let instance_layout = wgpu::VertexBufferLayout {
-            array_stride: 80,
+            array_stride: 192,
             step_mode: wgpu::VertexStepMode::Instance,
             attributes: &[
                 wgpu::VertexAttribute {
@@ -1037,6 +1112,42 @@ impl Renderer {
                     format: wgpu::VertexFormat::Float32x4,
                     offset: 64,
                     shader_location: 11,
+                },
+                // The packed light-probe SH record (seven vec4s).
+                wgpu::VertexAttribute {
+                    format: wgpu::VertexFormat::Float32x4,
+                    offset: 80,
+                    shader_location: 12,
+                },
+                wgpu::VertexAttribute {
+                    format: wgpu::VertexFormat::Float32x4,
+                    offset: 96,
+                    shader_location: 13,
+                },
+                wgpu::VertexAttribute {
+                    format: wgpu::VertexFormat::Float32x4,
+                    offset: 112,
+                    shader_location: 14,
+                },
+                wgpu::VertexAttribute {
+                    format: wgpu::VertexFormat::Float32x4,
+                    offset: 128,
+                    shader_location: 15,
+                },
+                wgpu::VertexAttribute {
+                    format: wgpu::VertexFormat::Float32x4,
+                    offset: 144,
+                    shader_location: 16,
+                },
+                wgpu::VertexAttribute {
+                    format: wgpu::VertexFormat::Float32x4,
+                    offset: 160,
+                    shader_location: 17,
+                },
+                wgpu::VertexAttribute {
+                    format: wgpu::VertexFormat::Float32x4,
+                    offset: 176,
+                    shader_location: 18,
                 },
             ],
         };
@@ -1079,6 +1190,7 @@ impl Renderer {
                     Some(&bones_layout),
                     Some(&shadow_layout),
                     Some(&lightmap_layout),
+                    Some(&probe_layout),
                 ],
                 immediate_size: 0,
             });
@@ -1227,6 +1339,17 @@ impl Renderer {
             &dummy_lightmap_views[1],
             &dummy_lightmap_views[2],
             LightmapUniform::disabled(),
+        );
+
+        // The disabled reflection probe every probe-less draw binds: a 1x1 black cubemap
+        // behind a uniform whose enabled flag is off.
+        let dummy_probe_view = flat_cube_view(&device, &queue, [0, 0, 0, 255]);
+        let dummy_probe = make_probe_group(
+            &device,
+            &probe_layout,
+            &clamp_sampler,
+            &dummy_probe_view,
+            ProbeUniform::disabled(),
         );
 
         let dummy_shadow_texture = device.create_texture(&wgpu::TextureDescriptor {
@@ -1417,6 +1540,9 @@ impl Renderer {
             _lightmap_layout: lightmap_layout,
             dummy_lightmap,
             _dummy_lightmap_views: dummy_lightmap_views,
+            _probe_layout: probe_layout,
+            dummy_probe,
+            _dummy_probe_view: dummy_probe_view,
             dummy_shadow,
             _dummy_shadow_view: dummy_shadow_view,
             pipeline_layout,
@@ -1534,10 +1660,12 @@ impl Renderer {
         let mut geometries: Vec<GpuGeometry> = Vec::new();
         let mut geo_by_id: HashMap<(u64, RenderLayer), usize> = HashMap::new();
         let mut static_batches: Vec<GpuStaticBatch> = Vec::new();
-        // A batch shares one lightmap bind group, so the atlas page is part of the batch key;
-        // the per-instance scale/offset still varies freely inside the batch.
-        let mut batch_by_key: HashMap<(usize, RenderLayer, Vec<usize>, Option<usize>), usize> =
-            HashMap::new();
+        // A batch shares one lightmap bind group and one reflection-probe bind group, so
+        // the atlas page and the probe are part of the batch key; the per-instance
+        // scale/offset and light-probe SH still vary freely inside the batch.
+        // (geometry, layer, materials, lightmap page, reflection probe)
+        type BatchKey = (usize, RenderLayer, Vec<usize>, Option<usize>, Option<usize>);
+        let mut batch_by_key: HashMap<BatchKey, usize> = HashMap::new();
         let mut skinned_meshes: Vec<GpuSkinnedMesh> = Vec::new();
         let mut has_ui_layer = false;
 
@@ -1583,11 +1711,23 @@ impl Renderer {
                 // `lightmap_assignment` is `None` for a mesh without UV2 however it was
                 // assigned, which is the ordinary-lighting fallback.
                 let assignment = mesh.lightmap_assignment();
+                let world_bounds = geometries[geo_idx]
+                    .local_bounds
+                    .transformed(&mesh.transform);
+                // Probe evaluation is per object, at its world centre: which reflection
+                // probe it samples, and the light-probe SH a dynamic (unlightmapped)
+                // object carries. UI meshes sample neither.
+                let (reflection_probe, sh) = if mesh.layer == RenderLayer::World {
+                    probe_for_mesh(scene, world_bounds.center, assignment.is_some())
+                } else {
+                    (None, NO_SH)
+                };
                 let batch_key = (
                     geo_idx,
                     mesh.layer,
                     mat_list.clone(),
                     assignment.map(|a| a.index),
+                    reflection_probe,
                 );
                 let batch_idx = if let Some(&idx) = batch_by_key.get(&batch_key) {
                     idx
@@ -1616,20 +1756,19 @@ impl Renderer {
                         has_transparent,
                         instances: Vec::new(),
                         lightmap: assignment.map(|a| a.index),
+                        reflection_probe,
                     });
                     batch_by_key.insert(batch_key, idx);
                     idx
                 };
 
-                let world_bounds = geometries[geo_idx]
-                    .local_bounds
-                    .transformed(&mesh.transform);
                 static_batches[batch_idx].instances.push(StaticInstance {
                     model: mesh.transform.0,
                     world_bounds,
                     lightmap_st: assignment
                         .map(|a| a.scale_offset)
                         .unwrap_or([1.0, 1.0, 0.0, 0.0]),
+                    sh,
                 });
             } else {
                 let vertex = self
@@ -1697,6 +1836,13 @@ impl Renderer {
 
                 // Expand skinned bounding sphere conservatively so animated limbs are never culled.
                 let world_bounds = local_bounds.transformed(&mesh.transform).expanded(2.0);
+                // A skinned mesh is a dynamic object: it takes light-probe SH at its root
+                // centre (unless lightmapped) and the reflection probe containing it.
+                let (reflection_probe, sh) = if mesh.layer == RenderLayer::World {
+                    probe_for_mesh(scene, world_bounds.center, assignment.is_some())
+                } else {
+                    (None, NO_SH)
+                };
                 skinned_meshes.push(GpuSkinnedMesh {
                     vertex,
                     uv2,
@@ -1704,6 +1850,8 @@ impl Renderer {
                     lightmap_st: assignment
                         .map(|a| a.scale_offset)
                         .unwrap_or([1.0, 1.0, 0.0, 0.0]),
+                    reflection_probe,
+                    sh,
                     vertex_data: mesh.vertex_data.clone(),
                     skin_indices: skin_data.indices.clone(),
                     skin_weights: skin_data.weights.clone(),
@@ -1839,6 +1987,83 @@ impl Renderer {
         #[cfg(not(feature = "world"))]
         let lightmap_groups: Vec<wgpu::BindGroup> = Vec::new();
 
+        // One bind group per reflection probe, in probe order, over the cubemaps decoded
+        // at load. A probe whose cubemap did not decode gets the disabled group, so only
+        // its objects fall back to the analytic environment term. Without the `world`
+        // feature there are no probes and every draw binds the dummy.
+        #[cfg(feature = "world")]
+        let (probe_groups, probe_cube_views): (
+            Vec<wgpu::BindGroup>,
+            Vec<wgpu::TextureView>,
+        ) = {
+            let cube_views: Vec<Option<wgpu::TextureView>> = scene
+                .world
+                .cubemaps
+                .iter()
+                .map(|cube| cube.is_usable().then(|| self.upload_cube_texture(cube)))
+                .collect();
+            let groups = scene
+                .world
+                .reflection_probes
+                .iter()
+                .map(|probe| {
+                    let view = probe
+                        .cubemap
+                        .and_then(|i| cube_views.get(i).cloned().flatten());
+                    match view {
+                        Some(view) => {
+                            let size = probe
+                                .cubemap
+                                .and_then(|i| scene.world.cubemaps.get(i))
+                                .map(|c| c.size)
+                                .unwrap_or(1);
+                            make_probe_group(
+                                &self.device,
+                                &self._probe_layout,
+                                &self.clamp_sampler,
+                                &view,
+                                ProbeUniform {
+                                    params: [
+                                        1.0,
+                                        probe.intensity,
+                                        if probe.box_projection { 1.0 } else { 0.0 },
+                                        (cube_mip_count(size) - 1) as f32,
+                                    ],
+                                    probe_pos: [
+                                        probe.position[0],
+                                        probe.position[1],
+                                        probe.position[2],
+                                        0.0,
+                                    ],
+                                    box_min: {
+                                        let m = probe.box_min();
+                                        [m[0], m[1], m[2], 0.0]
+                                    },
+                                    box_max: {
+                                        let m = probe.box_max();
+                                        [m[0], m[1], m[2], 0.0]
+                                    },
+                                },
+                            )
+                        }
+                        None => make_probe_group(
+                            &self.device,
+                            &self._probe_layout,
+                            &self.clamp_sampler,
+                            &self._dummy_probe_view,
+                            ProbeUniform::disabled(),
+                        ),
+                    }
+                })
+                .collect();
+            (groups, cube_views.into_iter().flatten().collect())
+        };
+        #[cfg(not(feature = "world"))]
+        let (probe_groups, probe_cube_views): (
+            Vec<wgpu::BindGroup>,
+            Vec<wgpu::TextureView>,
+        ) = (Vec::new(), Vec::new());
+
         // Scene lighting snapshot for the shader's extra-light loop and fog mix.
         #[cfg(feature = "world")]
         let (
@@ -1880,6 +2105,8 @@ impl Renderer {
             world_fog,
             material_families,
             lightmap_groups,
+            probe_groups,
+            _probe_cube_views: probe_cube_views,
             _shadow_texture: shadow_texture,
         })
     }
@@ -2024,6 +2251,23 @@ impl Renderer {
             }
         }
         &self.dummy_lightmap
+    }
+
+    /// The reflection-probe bind group one draw binds: the object's probe when the tier
+    /// samples probes, the disabled dummy otherwise.
+    fn probe_group<'a>(
+        &'a self,
+        scene: &'a GpuScene,
+        probe: Option<usize>,
+        is_ui: bool,
+        tier: QualityTier,
+    ) -> &'a wgpu::BindGroup {
+        if probe_sampling_enabled(is_ui, tier) {
+            if let Some(group) = probe.and_then(|i| scene.probe_groups.get(i)) {
+                return group;
+            }
+        }
+        &self.dummy_probe
     }
 
     /// Recompute the bone palettes for `time`: the once-per-frame half of a frame. The
@@ -2677,7 +2921,14 @@ impl Renderer {
                         };
                         chosen.min(2)
                     };
-                    buckets[lod].push(instance_record(inst.model, inst.lightmap_st));
+                    // At Low the SH record is zeroed: the lite shader's probe branch stays
+                    // off and the analytic ambient term applies, as with lightmaps.
+                    let sh = if probe_sampling_enabled(is_ui, tier) {
+                        inst.sh
+                    } else {
+                        NO_SH
+                    };
+                    buckets[lod].push(instance_record(inst.model, inst.lightmap_st, sh));
                     stats.drawn_instances += 1;
                     stats.lod_counts[lod] += 1;
                 }
@@ -2703,7 +2954,12 @@ impl Renderer {
                     continue;
                 }
                 let first = scratch.len() as u32;
-                scratch.push(instance_record(mesh.model, mesh.lightmap_st));
+                let sh = if probe_sampling_enabled(is_ui, tier) {
+                    mesh.sh
+                } else {
+                    NO_SH
+                };
+                scratch.push(instance_record(mesh.model, mesh.lightmap_st, sh));
                 skinned_plans.push((mesh_idx, first));
                 stats.drawn_instances += 1;
             }
@@ -2797,6 +3053,11 @@ impl Renderer {
                         self.lightmap_group(scene, batch.lightmap, is_ui, tier),
                         &[],
                     );
+                    pass.set_bind_group(
+                        5,
+                        self.probe_group(scene, batch.reflection_probe, is_ui, tier),
+                        &[],
+                    );
 
                     for sub in &batch.submeshes {
                         if sub.transparent != blend {
@@ -2843,6 +3104,11 @@ impl Renderer {
                     pass.set_bind_group(
                         4,
                         self.lightmap_group(scene, mesh.lightmap, is_ui, tier),
+                        &[],
+                    );
+                    pass.set_bind_group(
+                        5,
+                        self.probe_group(scene, mesh.reflection_probe, is_ui, tier),
                         &[],
                     );
                     for sub in &mesh.submeshes {
@@ -3804,7 +4070,7 @@ impl Renderer {
                 }
                 let first = scratch.len() as u32;
                 for inst in &batch.instances {
-                    scratch.push(instance_record(inst.model, inst.lightmap_st));
+                    scratch.push(instance_record(inst.model, inst.lightmap_st, NO_SH));
                 }
                 batch_ranges.push((first, batch.instances.len() as u32));
             }
@@ -3814,7 +4080,7 @@ impl Renderer {
                     continue;
                 }
                 let first = scratch.len() as u32;
-                scratch.push(instance_record(mesh.model, mesh.lightmap_st));
+                scratch.push(instance_record(mesh.model, mesh.lightmap_st, NO_SH));
                 skinned_starts.push(first);
             }
             self.upload_instances(&scratch);
@@ -3865,6 +4131,7 @@ impl Renderer {
                 // lightmap group; it binds the disabled dummy and never samples it.
                 pass.set_bind_group(3, &self.dummy_shadow, &[]);
                 pass.set_bind_group(4, &self.dummy_lightmap, &[]);
+                pass.set_bind_group(5, &self.dummy_probe, &[]);
 
                 let mut static_bound = false;
                 for (batch_idx, batch) in scene.static_batches.iter().enumerate() {
@@ -4002,6 +4269,80 @@ impl Renderer {
             std::mem::swap(&mut previous, &mut next);
         }
         gpu.create_view(&wgpu::TextureViewDescriptor::default())
+    }
+
+    /// Upload one decoded cubemap as a cube texture with a full mip chain per face, so
+    /// the shaders can pick a mip by roughness. Faces upload in Unity's order
+    /// (`+X, -X, +Y, -Y, +Z, -Z`), rows as stored, matching the 2D texture path.
+    #[cfg(feature = "world")]
+    fn upload_cube_texture(
+        &self,
+        cube: &unity_render_core::world::CubeTexture,
+    ) -> wgpu::TextureView {
+        let size = cube.size.max(1);
+        let mips = cube_mip_count(size);
+        let gpu = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("reflection cubemap"),
+            size: wgpu::Extent3d {
+                width: size,
+                height: size,
+                depth_or_array_layers: 6,
+            },
+            mip_level_count: mips,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: if cube.srgb {
+                wgpu::TextureFormat::Rgba8UnormSrgb
+            } else {
+                wgpu::TextureFormat::Rgba8Unorm
+            },
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        for face in 0..6u32 {
+            let Some(face_data) = cube.face(face as usize) else {
+                continue;
+            };
+            let mut previous = face_data.to_vec();
+            let mut next: Vec<u8> = Vec::new();
+            let (mut w, mut h) = (size, size);
+            for level in 0..mips {
+                self.queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &gpu,
+                        mip_level: level,
+                        origin: wgpu::Origin3d {
+                            x: 0,
+                            y: 0,
+                            z: face,
+                        },
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    &previous,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(w * 4),
+                        rows_per_image: Some(h),
+                    },
+                    wgpu::Extent3d {
+                        width: w,
+                        height: h,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                if level + 1 < mips {
+                    downsample_into(&previous, w, h, &mut next);
+                    w = (w / 2).max(1);
+                    h = (h / 2).max(1);
+                    std::mem::swap(&mut previous, &mut next);
+                }
+            }
+        }
+        gpu.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::Cube),
+            ..Default::default()
+        })
     }
 
     /// A 1x1 fallback texture. Colour fallbacks use sRGB; normal and mask fallbacks use linear.
@@ -4605,6 +4946,140 @@ fn make_lightmap_group(
     })
 }
 
+/// A 1x1 cubemap view of one colour, for the disabled probe bind group.
+fn flat_cube_view(device: &wgpu::Device, queue: &wgpu::Queue, rgba: [u8; 4]) -> wgpu::TextureView {
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("flat cube"),
+        size: wgpu::Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 6,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    for face in 0..6 {
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d {
+                    x: 0,
+                    y: 0,
+                    z: face,
+                },
+                aspect: wgpu::TextureAspect::All,
+            },
+            &rgba,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(4),
+                rows_per_image: Some(1),
+            },
+            wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+        );
+    }
+    texture.create_view(&wgpu::TextureViewDescriptor {
+        dimension: Some(wgpu::TextureViewDimension::Cube),
+        ..Default::default()
+    })
+}
+
+/// One reflection-probe bind group: the uniform, the cubemap and the clamp sampler
+/// (cube faces must not wrap into a neighbouring face).
+fn make_probe_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    sampler: &wgpu::Sampler,
+    cube: &wgpu::TextureView,
+    uniform: ProbeUniform,
+) -> wgpu::BindGroup {
+    let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("reflection probe uniform"),
+        contents: bytemuck::bytes_of(&uniform),
+        usage: wgpu::BufferUsages::UNIFORM,
+    });
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("reflection probe"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(cube),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+        ],
+    })
+}
+
+/// Mip levels uploaded for a cubemap face of `size` texels (the full chain, so roughness
+/// can reach a fully blurred capture).
+#[cfg(feature = "world")]
+fn cube_mip_count(size: u32) -> u32 {
+    mip_count(size.max(1), size.max(1))
+}
+
+/// Whether one draw pass samples reflection / light probes at all.
+///
+/// The reproduction path gates probes by quality tier exactly like lightmaps
+/// ([`QualityTier::probes`]): at Low every draw binds the disabled dummy group and
+/// uploads the zero SH record, so the lite shader on a low-spec machine pays no cubemap
+/// fetch and no SH polynomial. The UI layer never samples a probe at any tier.
+pub(crate) fn probe_sampling_enabled(is_ui: bool, tier: QualityTier) -> bool {
+    !is_ui && tier.probes()
+}
+
+/// The probe answers for one object at `center`: the reflection probe it samples and the
+/// packed light-probe SH it carries. Evaluation lives in `unity-scene`; this only wires
+/// the scene data to it. A lightmapped object carries no SH — its baked page is its
+/// indirect light, and adding probe irradiance would double-light it.
+#[cfg(feature = "world")]
+fn probe_for_mesh(
+    scene: &RenderScene,
+    center: [f32; 3],
+    lightmapped: bool,
+) -> (Option<usize>, ShRecord) {
+    let reflection_probe = unity_scene::probes::select_reflection_probe(
+        &scene.world.reflection_probes,
+        &scene.world.cubemaps,
+        center,
+    );
+    let sh = if lightmapped {
+        NO_SH
+    } else {
+        unity_scene::probes::sample_light_probes(&scene.world.light_probes, center)
+            .map(|coeffs| unity_scene::probes::pack_sh(&coeffs))
+            .unwrap_or(NO_SH)
+    };
+    (reflection_probe, sh)
+}
+
+/// Without the `world` feature there is no probe data: every object samples neither.
+#[cfg(not(feature = "world"))]
+fn probe_for_mesh(
+    _scene: &RenderScene,
+    _center: [f32; 3],
+    _lightmapped: bool,
+) -> (Option<usize>, ShRecord) {
+    (None, NO_SH)
+}
+
 /// Decide which reproduction shader one draw pass uses.
 ///
 /// An explicit override wins outright. Otherwise the quality tier sets the baseline — lite at Low
@@ -4668,6 +5143,11 @@ pub struct GpuScene {
     /// One bind group per baked lightmap page, in page order; empty without the `world`
     /// feature or when the input carried no lightmaps.
     lightmap_groups: Vec<wgpu::BindGroup>,
+    /// One bind group per reflection probe, in probe order; empty without the `world`
+    /// feature or when the input carried no probes.
+    probe_groups: Vec<wgpu::BindGroup>,
+    /// The uploaded cubemap views, kept alive for the probe bind groups.
+    _probe_cube_views: Vec<wgpu::TextureView>,
     has_ui_layer: bool,
     ui_scene_groups: Vec<wgpu::BindGroup>,
     ugui: Option<UguiScene>,
@@ -4707,6 +5187,11 @@ impl GpuScene {
     /// How many baked lightmap pages this scene carries (usable or not).
     pub fn lightmap_page_count(&self) -> usize {
         self.lightmap_groups.len()
+    }
+
+    /// How many reflection probes this scene carries (usable or not).
+    pub fn reflection_probe_count(&self) -> usize {
+        self.probe_groups.len()
     }
 
     /// Whether this scene contains any 3D world-space UI meshes (`RenderLayer::Ui`).
@@ -4865,6 +5350,8 @@ struct StaticInstance {
     world_bounds: BoundingSphere,
     /// Lightmap scale/offset for this instance (`xy` scale, `zw` offset).
     lightmap_st: [f32; 4],
+    /// Packed light-probe SH for this instance (`NO_SH` when lightmapped or probe-less).
+    sh: ShRecord,
 }
 
 struct GpuStaticBatch {
@@ -4876,6 +5363,8 @@ struct GpuStaticBatch {
     instances: Vec<StaticInstance>,
     /// The lightmap atlas page every instance in this batch samples, when lightmapped.
     lightmap: Option<usize>,
+    /// The reflection probe every instance in this batch samples, when one contains them.
+    reflection_probe: Option<usize>,
 }
 
 struct GpuBatchSubmesh {
@@ -4897,6 +5386,10 @@ struct GpuSkinnedMesh {
     lightmap: Option<usize>,
     /// Lightmap scale/offset for this mesh (`xy` scale, `zw` offset).
     lightmap_st: [f32; 4],
+    /// The reflection probe this mesh samples, when one contains it.
+    reflection_probe: Option<usize>,
+    /// Packed light-probe SH for this mesh (`NO_SH` when lightmapped or probe-less).
+    sh: ShRecord,
     /// Source interleaved vertex stream, kept for the CPU skinning path.
     vertex_data: Vec<f32>,
     /// Source bone indices/weights, kept for the CPU path and for restoring GPU weights.
@@ -5175,6 +5668,118 @@ mod tests {
         assert!(!lightmap_sampling_enabled(true, QualityTier::High));
     }
 
+    #[test]
+    fn probe_sampling_follows_the_tier_and_never_runs_for_ui() {
+        // Low binds the disabled dummy group and zeroes the SH record; Medium and High
+        // sample both probe kinds.
+        assert!(!probe_sampling_enabled(false, QualityTier::Low));
+        assert!(probe_sampling_enabled(false, QualityTier::Medium));
+        assert!(probe_sampling_enabled(false, QualityTier::High));
+        assert!(!probe_sampling_enabled(true, QualityTier::High));
+    }
+
+    /// A reflection probe's red cubemap reddens a smooth cube at Medium (lite) and High
+    /// (PBR), a green light probe greens a dynamic cube, and at Low both probes are
+    /// inert: the frame is byte-identical to the probe-less scene.
+    #[cfg(feature = "world")]
+    #[test]
+    fn probes_change_pixels_by_tier_and_are_inert_at_low() {
+        use unity_render_core::world::{CubeTexture, LightProbes, ReflectionProbe};
+        let Ok(renderer) = Renderer::new() else {
+            return; // skip if no GPU adapter on CI
+        };
+        let scene_with = |reflection: bool, light_probe: bool| {
+            let mut scene = primitive_grid_scene(1, Primitive::Cube);
+            scene.materials[0].color = [1.0, 1.0, 1.0, 1.0];
+            scene.materials[0].metallic = 0.9;
+            scene.materials[0].smoothness = 0.9;
+            if reflection {
+                scene.world.cubemaps.push(CubeTexture {
+                    size: 1,
+                    data: [255, 0, 0, 255].repeat(6),
+                    srgb: false,
+                    name: "red".into(),
+                });
+                scene.world.reflection_probes.push(ReflectionProbe {
+                    position: [0.0; 3],
+                    box_size: [20.0; 3],
+                    box_projection: true,
+                    cubemap: Some(0),
+                    ..Default::default()
+                });
+            }
+            if light_probe {
+                // Constant green irradiance: L0 only, scaled so evaluation returns 1.
+                let mut sh = [0.0f32; 27];
+                sh[9] = 1.0 / 0.282_095;
+                scene.world.light_probes = LightProbes {
+                    positions: vec![[0.0; 3]],
+                    coefficients: vec![sh],
+                    tetrahedra: Vec::new(),
+                };
+            }
+            scene
+        };
+        let mean = |pixels: &[u8]| {
+            let n = (pixels.len() / 4) as u64;
+            let mut sum = [0u64; 3];
+            for px in pixels.as_chunks::<4>().0 {
+                for c in 0..3 {
+                    sum[c] += u64::from(px[c]);
+                }
+            }
+            [
+                (sum[0] / n) as i32,
+                (sum[1] / n) as i32,
+                (sum[2] / n) as i32,
+            ]
+        };
+        let render = |scene: &RenderScene, tier: QualityTier, mode: ShaderMode| {
+            let gpu = renderer.upload(scene).unwrap();
+            let cam = unity_scene::framing::frame_scene(scene);
+            renderer.set_quality(tier);
+            renderer.set_shader_mode(mode);
+            renderer.render(&gpu, &cam, 0.0, 64, 64).unwrap()
+        };
+
+        // Reflection probe: red cast at Medium/lite and High/PBR, inert at Low.
+        let bare = scene_with(false, false);
+        let probed = scene_with(true, false);
+        let gpu = renderer.upload(&probed).unwrap();
+        assert_eq!(gpu.reflection_probe_count(), 1);
+        for (tier, mode) in [
+            (QualityTier::Medium, ShaderMode::Lite),
+            (QualityTier::High, ShaderMode::Pbr),
+        ] {
+            let without = mean(&render(&bare, tier, mode));
+            let with = mean(&render(&probed, tier, mode));
+            assert!(
+                with[0] > without[0] + 5 && with[1] < without[1] + 2,
+                "{tier} {mode:?} red cubemap should redden the frame:                  without {without:?} with {with:?}"
+            );
+        }
+        let low_bare = render(&bare, QualityTier::Low, ShaderMode::Lite);
+        let low_probed = render(&probed, QualityTier::Low, ShaderMode::Lite);
+        assert_eq!(
+            low_bare, low_probed,
+            "at Low the reflection probe must not change a single pixel"
+        );
+
+        // Light probe: green indirect on the dynamic cube at Medium, inert at Low.
+        let lit = scene_with(false, true);
+        let without = mean(&render(&bare, QualityTier::Medium, ShaderMode::Lite));
+        let with = mean(&render(&lit, QualityTier::Medium, ShaderMode::Lite));
+        assert!(
+            with[1] > without[1] + 5,
+            "green light probe should green the frame: without {without:?} with {with:?}"
+        );
+        let low_lit = render(&lit, QualityTier::Low, ShaderMode::Lite);
+        assert_eq!(
+            low_bare, low_lit,
+            "at Low the light probe must not change a single pixel"
+        );
+    }
+
     /// A directional light shining down and toward +X, with soft shadows at a capped
     /// resolution so GPU tests stay cheap.
     #[cfg(feature = "world")]
@@ -5334,10 +5939,15 @@ mod tests {
     }
 
     #[test]
-    fn instance_records_carry_the_lightmap_scale_offset() {
-        let record = instance_record(IDENTITY, [0.5, 0.25, 0.125, 0.75]);
+    fn instance_records_carry_the_lightmap_scale_offset_and_sh() {
+        let mut sh = NO_SH;
+        sh[6] = [0.1, 0.2, 0.3, 1.0];
+        let record = instance_record(IDENTITY, [0.5, 0.25, 0.125, 0.75], sh);
         assert_eq!(&record[..16], &IDENTITY[..]);
-        assert_eq!(&record[16..], &[0.5, 0.25, 0.125, 0.75]);
+        assert_eq!(&record[16..20], &[0.5, 0.25, 0.125, 0.75]);
+        // The packed SH follows, last record (with the enabled flag) at the tail.
+        assert_eq!(&record[20..44], &[0.0; 24]);
+        assert_eq!(&record[44..], &[0.1, 0.2, 0.3, 1.0]);
     }
 
     #[test]

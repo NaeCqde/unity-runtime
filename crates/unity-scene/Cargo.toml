@@ -16,3 +16,7 @@ fontdue = { workspace = true, optional = true }
 # falls back to the built-in 8x8 ASCII bitmap font with zero extra dependencies.
 default = ["fonts"]
 fonts = ["dep:fontdue"]
+# Probe evaluation (reflection-probe selection, light-probe SH interpolation) over the
+# world data model. Off by default: an avatar-only build never compiles it, and the
+# renderer turns it on together with its own `world` feature.
+world = ["unity-render-core/world"]

@@ -6,12 +6,18 @@
 //! running Unity's uGUI stack — layout solving, mesh tessellation into draw lists or world-space meshes,
 //! hit-testing and glyph atlas building ([`ugui`]) — so the renderer only has to upload and draw.
 //!
+//! Probe evaluation ([`probes`], behind the `world` feature) also lives here: which reflection
+//! probe an object samples and what light-probe SH a dynamic object carries are per-object
+//! CPU answers the renderer uploads, not shader work.
+//!
 //! Nothing here touches a GPU and nothing here parses a Unity file: parsing lives in the external
 //! `unity-asset` crates next to the typed classes they describe, and the loaded scene lives in
 //! `unity-render-core`. This crate sits between the two and depends only on them.
 
 pub mod anim;
 pub mod framing;
+#[cfg(feature = "world")]
+pub mod probes;
 pub mod skin;
 pub mod ugui;
 

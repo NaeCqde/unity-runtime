@@ -181,6 +181,19 @@ impl QualityTier {
         }
     }
 
+    /// Whether reflection-probe cubemaps and light-probe SH are sampled. At
+    /// [`QualityTier::Low`] the draw path binds the disabled probe group and uploads the
+    /// zero SH record, so the lite shader pays no cubemap fetch and no SH polynomial on a
+    /// low-spec machine — the same mechanism [`QualityTier::lightmaps`] uses. Medium and
+    /// High sample both probe kinds (the lite shader included: one cubemap fetch is cheap
+    /// next to the lights it already evaluates).
+    pub fn probes(self) -> bool {
+        match self {
+            QualityTier::Low => false,
+            QualityTier::Medium | QualityTier::High => true,
+        }
+    }
+
     /// Whether post-process passes run. Nothing implements them yet; the knob exists so the call
     /// sites are in place when bloom and tone mapping land, and it is off at every tier today.
     pub fn post_process(self) -> bool {
@@ -226,6 +239,9 @@ mod quality_tier_tests {
         assert_eq!(QualityTier::Low.shadow_resolution(), 0);
         assert_eq!(QualityTier::Medium.shadow_resolution(), 1024);
         assert_eq!(QualityTier::High.shadow_resolution(), 2048);
+        assert!(!QualityTier::Low.probes());
+        assert!(QualityTier::Medium.probes());
+        assert!(QualityTier::High.probes());
         assert!(!QualityTier::Low.lightmaps());
         assert!(QualityTier::Medium.lightmaps());
         assert!(QualityTier::High.lightmaps());
