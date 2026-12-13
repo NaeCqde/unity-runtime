@@ -5,7 +5,7 @@
 //! Fields Unity writes that this class does not model stay reachable through [`Residual`].
 
 use super::ids;
-use crate::fields::{get_bool, get_f32, get_i32, get_model, i, Model, Residual};
+use crate::fields::{get_bool, get_f32, get_i32, get_model, i, opt_f32, opt_i32, Model, Residual};
 use crate::object::Class;
 use crate::types::{Color, PPtr};
 use anyhow::Result;
@@ -24,6 +24,48 @@ pub mod light_type {
     pub const POINT: i32 = 2;
     /// Rectangle-shaped area light.
     pub const RECTANGLE: i32 = 3;
+}
+
+/// The Unity `LightShadows` values as they are serialized into `m_Shadows.m_Type`.
+pub mod shadow_type {
+    /// No shadow map is rendered for this light.
+    pub const NONE: i32 = 0;
+    /// Hard shadows: one depth comparison per fragment.
+    pub const HARD: i32 = 1;
+    /// Soft shadows: the comparison is filtered (PCF) over neighbouring texels.
+    pub const SOFT: i32 = 2;
+}
+
+/// The Unity `LightShadowResolution` values as they are serialized into
+/// `m_Shadows.m_Resolution`. A renderer maps these onto texel sizes under its own quality
+/// ceiling; `m_CustomResolution` overrides them when positive.
+pub mod shadow_resolution {
+    /// Inherit the resolution from the quality settings.
+    pub const FROM_QUALITY_SETTINGS: i32 = -1;
+    /// The lowest preset resolution.
+    pub const LOW: i32 = 0;
+    /// The medium preset resolution.
+    pub const MEDIUM: i32 = 1;
+    /// The high preset resolution.
+    pub const HIGH: i32 = 2;
+    /// The highest preset resolution.
+    pub const VERY_HIGH: i32 = 3;
+}
+
+/// The Unity `LightmapBakeType` values as they are serialized into `m_Lightmapping`.
+///
+/// This decides whether the light's direct contribution is already inside the baked
+/// lightmaps: a [`BAKED`] light must not be added again analytically at runtime, a
+/// [`MIXED`] light contributes realtime direct light (and realtime shadows for dynamic
+/// objects) on top of its baked indirect light, and a [`REALTIME`] light is not baked
+/// at all.
+pub mod lightmapping {
+    /// Mixed lighting: baked indirect, realtime direct and shadows.
+    pub const MIXED: i32 = 1;
+    /// Fully baked: direct and indirect light live in the lightmaps.
+    pub const BAKED: i32 = 2;
+    /// Realtime only: nothing of this light is baked.
+    pub const REALTIME: i32 = 4;
 }
 
 /// The shadow sub-structure of a `Light` (`m_Shadows`).
@@ -96,8 +138,15 @@ pub struct Light {
     pub cookie_size: f32,
     /// `m_Shadows`.
     pub shadows: LightShadows,
-    /// Fields not modelled above (bounce intensity, colour temperature, shadow radius/angle and
-    /// whatever newer serialized versions add).
+    /// `m_Lightmapping`: one of [`lightmapping`]; `None` in older serialized versions that
+    /// predate the field (treat those as realtime).
+    pub lightmapping: Option<i32>,
+    /// `m_ShadowRadius`: soft-shadow filter radius for point/spot lights; `None` when absent.
+    pub shadow_radius: Option<f32>,
+    /// `m_ShadowAngle`: soft-shadow cone angle for directional lights; `None` when absent.
+    pub shadow_angle: Option<f32>,
+    /// Fields not modelled above (bounce intensity, colour temperature and whatever newer
+    /// serialized versions add).
     pub rest: Residual,
 }
 
@@ -113,6 +162,9 @@ const MODELLED: &[&str] = &[
     "m_InnerSpotAngle",
     "m_CookieSize",
     "m_Shadows",
+    "m_Lightmapping",
+    "m_ShadowRadius",
+    "m_ShadowAngle",
 ];
 
 impl Model for Light {
@@ -129,12 +181,17 @@ impl Model for Light {
             inner_spot_angle: get_f32(v, "m_InnerSpotAngle")?,
             cookie_size: get_f32(v, "m_CookieSize")?,
             shadows: get_model(v, "m_Shadows")?,
+            lightmapping: opt_i32(v, "m_Lightmapping")?,
+            shadow_radius: opt_f32(v, "m_ShadowRadius")?,
+            shadow_angle: opt_f32(v, "m_ShadowAngle")?,
             rest: Residual::split(v, MODELLED)?,
         })
     }
 
     fn to_val(&self) -> Val {
-        self.rest.assemble(vec![
+        // Optional fields are emitted only when present, so a light serialized by an older
+        // Unity version round-trips without gaining fields it never had.
+        let mut modelled = vec![
             ("m_GameObject", self.game_object.to_val()),
             ("m_Enabled", Val::Bool(self.enabled)),
             ("m_Type", i(self.light_type)),
@@ -146,7 +203,17 @@ impl Model for Light {
             ("m_InnerSpotAngle", Val::F32(self.inner_spot_angle)),
             ("m_CookieSize", Val::F32(self.cookie_size)),
             ("m_Shadows", self.shadows.to_val()),
-        ])
+        ];
+        if let Some(v) = self.lightmapping {
+            modelled.push(("m_Lightmapping", i(v)));
+        }
+        if let Some(v) = self.shadow_radius {
+            modelled.push(("m_ShadowRadius", Val::F32(v)));
+        }
+        if let Some(v) = self.shadow_angle {
+            modelled.push(("m_ShadowAngle", Val::F32(v)));
+        }
+        self.rest.assemble(modelled)
     }
 }
 
@@ -201,6 +268,9 @@ mod tests {
                 }
                 .to_val(),
             ),
+            ("m_Lightmapping", i(lightmapping::REALTIME)),
+            ("m_ShadowRadius", Val::F32(0.0)),
+            ("m_ShadowAngle", Val::F32(0.0)),
         ])
     }
 
@@ -215,6 +285,51 @@ mod tests {
         assert_eq!(light.spot_angle, 30.0);
         assert_eq!(light.shadows.resolution, -1);
         assert_eq!(light.shadows.normal_bias, 0.4);
+        assert_eq!(light.lightmapping, Some(lightmapping::REALTIME));
+        assert_eq!(light.shadow_radius, Some(0.0));
+        assert_eq!(light.shadow_angle, Some(0.0));
+    }
+
+    #[test]
+    fn bake_modes_and_shadow_types_are_distinct_values() {
+        // The renderer decides double-lighting from these, so a swapped constant would
+        // silently bake or re-light a scene.
+        assert_eq!(lightmapping::MIXED, 1);
+        assert_eq!(lightmapping::BAKED, 2);
+        assert_eq!(lightmapping::REALTIME, 4);
+        assert_eq!(shadow_type::NONE, 0);
+        assert_eq!(shadow_type::HARD, 1);
+        assert_eq!(shadow_type::SOFT, 2);
+        assert_eq!(shadow_resolution::FROM_QUALITY_SETTINGS, -1);
+    }
+
+    #[test]
+    fn absent_optional_fields_stay_absent() {
+        // An older serialized light without m_Lightmapping / m_ShadowRadius / m_ShadowAngle
+        // parses as None and writes back without inventing the fields.
+        let mut v = sample_val();
+        match &mut v {
+            Val::Obj(fields) => fields.retain(|(name, _)| {
+                !matches!(
+                    name.as_str(),
+                    "m_Lightmapping" | "m_ShadowRadius" | "m_ShadowAngle"
+                )
+            }),
+            _ => panic!("expected an object val"),
+        }
+        let light = Light::from_val(&v).expect("parse without optionals");
+        assert_eq!(light.lightmapping, None);
+        assert_eq!(light.shadow_radius, None);
+        assert_eq!(light.shadow_angle, None);
+        let back = Light::from_val(&light.to_val()).expect("re-parse");
+        assert_eq!(back, light);
+        match light.to_val() {
+            Val::Obj(fields) => assert!(
+                fields.iter().all(|(name, _)| name != "m_Lightmapping"),
+                "absent fields must not be invented on write-back"
+            ),
+            _ => panic!("expected an object val"),
+        }
     }
 
     #[test]
