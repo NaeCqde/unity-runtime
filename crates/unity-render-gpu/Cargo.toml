@@ -10,7 +10,7 @@ publish.workspace = true
 # VR view: foveated rendering (fixed or gaze-centred) and the stereo/multi-view draw
 # surface. On by default so existing consumers keep it; a desktop-only build turns it
 # off and the foveation composite pass, its shader and its targets leave the binary.
-default = ["vr", "reproduction"]
+default = ["vr", "reproduction", "backend-cpu", "backend-gpu"]
 vr = []
 # The reproduction shader path: the hand-written PBR/lite WGSL (sample.wgsl,
 # sample_lite.wgsl and the terrain pair) approximating Unity shading. On by
@@ -33,6 +33,18 @@ real-shaders = ["dep:naga", "unity-render-core/real-shaders"]
 # GPU backend for hidden-mesh closing (lightweighting): wgpu compute ray casting
 # with CPU/GPU/Auto/Npu backend selection. Off by default, like the core pass.
 hidden-mesh-close-gpu = ["unity-render-core/hidden-mesh-close"]
+# Compile-time backend selection for dual CPU/GPU processing (hidden-mesh
+# determination; see unity-render-core). Both on by default. Only
+# `backend-cpu`: the wgpu compute shader and dispatch code leave the
+# binary. Only `backend-gpu`: the CPU ray loop leaves it. Neither keeps
+# both. A runtime request for an excluded backend falls back to the
+# compiled one with a warning, never a crash.
+backend-cpu = ["unity-render-core/backend-cpu"]
+backend-gpu = ["unity-render-core/backend-gpu"]
+
+[[example]]
+name = "hidden_mesh_backend"
+required-features = ["hidden-mesh-close-gpu"]
 
 [dependencies]
 anyhow.workspace = true

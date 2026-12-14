@@ -22,7 +22,9 @@
 
 use std::collections::HashMap;
 
-use crate::math::{add, cross, dot, length, sub};
+use crate::math::{add, length, sub};
+#[cfg(any(feature = "backend-cpu", not(feature = "backend-gpu")))]
+use crate::math::{cross, dot};
 use crate::model::{RenderMesh, SubMesh};
 use crate::precision::Precision;
 
@@ -162,6 +164,7 @@ fn visibility_problem_inner(
 /// CPU visibility determination: any sample point with any escaping ray
 /// keeps the triangle. This is the reference semantics every backend
 /// must match.
+#[cfg(any(feature = "backend-cpu", not(feature = "backend-gpu")))]
 pub fn compute_hidden_mesh_visibility_cpu(problem: &HiddenMeshVisibilityProblem) -> Vec<bool> {
     let pos = &problem.target_positions;
     problem
@@ -249,6 +252,7 @@ fn fibonacci_directions(n: usize) -> Vec<[f32; 3]> {
 }
 
 /// Möller–Trumbore: does the ray hit the triangle at a positive distance?
+#[cfg(any(feature = "backend-cpu", not(feature = "backend-gpu")))]
 fn ray_hits(origin: [f32; 3], dir: [f32; 3], tri: [[f32; 3]; 3]) -> bool {
     let e1 = sub(tri[1], tri[0]);
     let e2 = sub(tri[2], tri[0]);
@@ -275,6 +279,7 @@ fn ray_hits(origin: [f32; 3], dir: [f32; 3], tri: [[f32; 3]; 3]) -> bool {
 /// by `occluders`, which may include `mesh` itself), cap the boundary
 /// loops, and compact the vertex streams. Returns run statistics; a mesh
 /// with nothing hidden is left byte-identical.
+#[cfg(any(feature = "backend-cpu", not(feature = "backend-gpu")))]
 pub fn close_hidden_mesh(
     mesh: &mut RenderMesh,
     occluders: &[&RenderMesh],
@@ -298,6 +303,7 @@ pub fn close_hidden_mesh_with_visibility(
     close_hidden_mesh_inner(mesh, occluders, options, self_index, Some(visible))
 }
 
+#[allow(unused_variables)] // occluders/self_index unused in a GPU-only build
 fn close_hidden_mesh_inner(
     mesh: &mut RenderMesh,
     occluders: &[&RenderMesh],
@@ -318,10 +324,16 @@ fn close_hidden_mesh_inner(
         return stats;
     }
 
+    #[cfg(any(feature = "backend-cpu", not(feature = "backend-gpu")))]
     let problem = visibility_problem_inner(mesh, occluders, options, self_index);
     let visible = match visible_override {
         Some(v) if v.len() == tris.len() => v.to_vec(),
+        #[cfg(any(feature = "backend-cpu", not(feature = "backend-gpu")))]
         _ => compute_hidden_mesh_visibility_cpu(&problem),
+        // GPU-only build with no verdicts supplied: keep everything
+        // visible (no closing) rather than linking the CPU ray loop.
+        #[cfg(not(any(feature = "backend-cpu", not(feature = "backend-gpu"))))]
+        _ => vec![true; tris.len()],
     };
 
     // Margin: dilate the visible set across shared edges.
@@ -760,6 +772,7 @@ impl HiddenMeshCache {
 
     /// The plan for `state`, computing it from the currently visible
     /// `occluders` on a cache miss. `mesh` itself is left untouched.
+    #[cfg(any(feature = "backend-cpu", not(feature = "backend-gpu")))]
     pub fn plan_for(
         &mut self,
         state: AvatarStateKey,

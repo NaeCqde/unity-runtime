@@ -42,3 +42,14 @@ fontdue = "0.9.5"
 [profile.release]
 lto = true
 codegen-units = 1
+
+# Smallest-binary profile: opt-level z + stripped symbols + panic=abort on top of
+# release (which already has fat LTO and one codegen unit). Default release is
+# unchanged. Trade-offs: slower compile, possibly slower hot loops than opt 3,
+# panics abort the process instead of unwinding, and no symbol names in
+# backtraces. Build with: cargo build --profile release-size -p unity-render-cli
+[profile.release-size]
+inherits = "release"
+opt-level = "z"
+strip = "symbols"
+panic = "abort"

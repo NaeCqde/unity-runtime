@@ -192,7 +192,8 @@ pub fn skin_cpu_stream_into(
         indices,
         weights,
         palette,
-        Precision::Exact,
+        // Highest preset compiled into this build (Exact unless excluded).
+        Precision::default(),
         out,
     );
 }

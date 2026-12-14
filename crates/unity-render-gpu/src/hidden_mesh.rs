@@ -23,19 +23,42 @@
 //! the outcome; it never pretends to run on an NPU. If a future runtime
 //! exposes suitable kernels, this is the seam to implement it behind.
 
+#[cfg(any(feature = "backend-gpu", not(feature = "backend-cpu")))]
 use anyhow::{Context, Result};
+#[cfg(any(feature = "backend-cpu", not(feature = "backend-gpu")))]
+use unity_render_core::lightweight::close_hidden_mesh;
+#[cfg(all(
+    any(feature = "backend-cpu", not(feature = "backend-gpu")),
+    any(feature = "backend-gpu", not(feature = "backend-cpu"))
+))]
+use unity_render_core::lightweight::compute_hidden_mesh_visibility_cpu;
+#[cfg(any(feature = "backend-gpu", not(feature = "backend-cpu")))]
 use unity_render_core::lightweight::{
-    close_hidden_mesh, close_hidden_mesh_with_visibility, compute_hidden_mesh_visibility_cpu,
+    close_hidden_mesh_with_visibility, HiddenMeshVisibilityProblem,
+};
+use unity_render_core::lightweight::{
     hidden_mesh_visibility_problem, HiddenMeshCloseOptions, HiddenMeshCloseStats,
-    HiddenMeshVisibilityProblem,
 };
 use unity_render_core::model::RenderMesh;
+#[cfg(any(feature = "backend-gpu", not(feature = "backend-cpu")))]
 use wgpu::util::DeviceExt;
 
+use crate::gpu_devices::GpuDeviceSelector;
+#[cfg(any(feature = "backend-gpu", not(feature = "backend-cpu")))]
 use crate::gpu_devices::{
     adapter_info, dual_adapter_indices, enumerate_adapters, resolve_adapter_index, split_ranges,
-    GpuDeviceSelector,
 };
+
+/// Whether the CPU ray loop is compiled in (`backend-cpu`, or neither
+/// backend feature). A CPU-only build has no GPU compute code; a
+/// GPU-only build has no CPU ray loop. Requests for an excluded
+/// backend fall back to the compiled one with a warning.
+pub const CPU_BACKEND_COMPILED: bool =
+    cfg!(any(feature = "backend-cpu", not(feature = "backend-gpu")));
+/// Whether the GPU compute path is compiled in (`backend-gpu`, or
+/// neither backend feature).
+pub const GPU_BACKEND_COMPILED: bool =
+    cfg!(any(feature = "backend-gpu", not(feature = "backend-cpu")));
 
 /// Which engine runs the visibility determination.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -93,6 +116,7 @@ pub fn close_hidden_mesh_with_backend(
 /// say); several selectors split across exactly those. A selector
 /// matching nothing falls back with a warning; one GPU total is the
 /// plain single-device path.
+#[allow(unused_variables)] // devices/want_gpu unused in a CPU-only build
 pub fn close_hidden_mesh_with_devices(
     mesh: &mut RenderMesh,
     occluders: &[&RenderMesh],
@@ -108,21 +132,17 @@ pub fn close_hidden_mesh_with_devices(
         HiddenMeshBackend::Auto => work >= AUTO_GPU_MIN_WORK,
         HiddenMeshBackend::Npu => false,
     };
-    if backend == HiddenMeshBackend::Npu {
-        let stats = close_hidden_mesh(mesh, occluders, options);
-        return HiddenMeshBackendOutcome {
-            stats,
-            backend_used: HiddenMeshBackend::Cpu,
-            devices_used: Vec::new(),
-            warning: Some(
-                "NPU backend is not viable for irregular ray casting (NPUs run dense \
-                 tensor inference via CoreML/DirectML/ONNX, with no general compute \
-                 kernel for this); ran on CPU instead"
-                    .to_string(),
-            ),
-        };
-    }
-    if want_gpu {
+    // Run on the GPU when wanted and compiled in; in a GPU-only build
+    // every request lands here (CPU/NPU/Auto-small included), with a
+    // warning when the request named something else.
+    #[cfg(any(feature = "backend-gpu", not(feature = "backend-cpu")))]
+    if want_gpu || !CPU_BACKEND_COMPILED {
+        let excluded_warning = (!want_gpu).then(|| {
+            format!(
+                "{backend:?} backend is not compiled into this build \
+                 (GPU-only); ran on GPU instead"
+            )
+        });
         match compute_visibility_gpu_distributed(&problem, devices) {
             Ok((visible, devices_used, warning)) => {
                 let stats = close_hidden_mesh_with_visibility(mesh, occluders, options, &visible);
@@ -130,30 +150,75 @@ pub fn close_hidden_mesh_with_devices(
                     stats,
                     backend_used: HiddenMeshBackend::Gpu,
                     devices_used,
-                    warning,
+                    warning: warning.or(excluded_warning),
                 };
             }
             Err(e) => {
-                let visible = compute_hidden_mesh_visibility_cpu(&problem);
-                let stats = close_hidden_mesh_with_visibility(mesh, occluders, options, &visible);
-                return HiddenMeshBackendOutcome {
-                    stats,
-                    backend_used: HiddenMeshBackend::Cpu,
-                    devices_used: Vec::new(),
-                    warning: Some(format!("GPU backend unavailable ({e:#}); ran on CPU")),
-                };
+                #[cfg(any(feature = "backend-cpu", not(feature = "backend-gpu")))]
+                {
+                    let visible = compute_hidden_mesh_visibility_cpu(&problem);
+                    let stats =
+                        close_hidden_mesh_with_visibility(mesh, occluders, options, &visible);
+                    return HiddenMeshBackendOutcome {
+                        stats,
+                        backend_used: HiddenMeshBackend::Cpu,
+                        devices_used: Vec::new(),
+                        warning: Some(format!("GPU backend unavailable ({e:#}); ran on CPU")),
+                    };
+                }
+                #[cfg(not(any(feature = "backend-cpu", not(feature = "backend-gpu"))))]
+                {
+                    // GPU-only build and no usable adapter: leave the
+                    // mesh untouched rather than linking the CPU loop.
+                    return HiddenMeshBackendOutcome {
+                        stats: HiddenMeshCloseStats {
+                            triangles_before: problem.target_triangles.len(),
+                            triangles_after: problem.target_triangles.len(),
+                            vertices_before: mesh.vertex_count as usize,
+                            vertices_after: mesh.vertex_count as usize,
+                            ..Default::default()
+                        },
+                        backend_used: HiddenMeshBackend::Gpu,
+                        devices_used: Vec::new(),
+                        warning: Some(format!(
+                            "GPU backend unavailable ({e:#}) and no CPU backend \
+                             is compiled into this build; mesh left unchanged"
+                        )),
+                    };
+                }
             }
         }
     }
-    let stats = close_hidden_mesh(mesh, occluders, options);
-    HiddenMeshBackendOutcome {
-        stats,
-        backend_used: HiddenMeshBackend::Cpu,
-        devices_used: Vec::new(),
-        warning: None,
+    // CPU path: requested, Auto-small, NPU fallback, or a CPU-only
+    // build where a GPU request falls back with a warning.
+    #[cfg(any(feature = "backend-cpu", not(feature = "backend-gpu")))]
+    {
+        let warning = match backend {
+            HiddenMeshBackend::Npu => Some(
+                "NPU backend is not viable for irregular ray casting (NPUs run dense \
+                 tensor inference via CoreML/DirectML/ONNX, with no general compute \
+                 kernel for this); ran on CPU instead"
+                    .to_string(),
+            ),
+            HiddenMeshBackend::Gpu if !GPU_BACKEND_COMPILED => Some(
+                "GPU backend is not compiled into this build (CPU-only); ran on CPU instead"
+                    .to_string(),
+            ),
+            _ => None,
+        };
+        let stats = close_hidden_mesh(mesh, occluders, options);
+        return HiddenMeshBackendOutcome {
+            stats,
+            backend_used: HiddenMeshBackend::Cpu,
+            devices_used: Vec::new(),
+            warning,
+        };
     }
+    #[cfg(not(any(feature = "backend-cpu", not(feature = "backend-gpu"))))]
+    unreachable!("GPU-only build returns from the GPU branch above")
 }
 
+#[cfg(any(feature = "backend-gpu", not(feature = "backend-cpu")))]
 const SHADER: &str = r#"
 struct Params {
     tri_count: u32,
@@ -230,7 +295,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 /// Run the visibility determination on the GPU. Brute force over occluder
 /// triangles with early exit, mirroring the CPU semantics exactly (same
 /// sample points, directions, epsilon and self-occlusion exemption).
-#[cfg(test)]
+#[cfg(all(test, any(feature = "backend-gpu", not(feature = "backend-cpu"))))]
 fn compute_visibility_gpu(problem: &HiddenMeshVisibilityProblem) -> Result<Vec<bool>> {
     Ok(compute_visibility_gpu_distributed(problem, &[])?.0)
 }
@@ -239,6 +304,7 @@ fn compute_visibility_gpu(problem: &HiddenMeshVisibilityProblem) -> Result<Vec<b
 /// chunks concurrently, one thread per device. Empty `devices` means
 /// dual (discrete + integrated) when both exist. Returns the merged
 /// visibility, the devices that ran, and any fallback warning.
+#[cfg(any(feature = "backend-gpu", not(feature = "backend-cpu")))]
 fn compute_visibility_gpu_distributed(
     problem: &HiddenMeshVisibilityProblem,
     devices: &[GpuDeviceSelector],
@@ -344,6 +410,7 @@ fn compute_visibility_gpu_distributed(
 }
 
 /// Run one chunk of target triangles on one adapter.
+#[cfg(any(feature = "backend-gpu", not(feature = "backend-cpu")))]
 fn compute_visibility_gpu_chunk(
     adapter: &wgpu::Adapter,
     problem: &HiddenMeshVisibilityProblem,
@@ -554,6 +621,10 @@ mod tests {
         }
     }
 
+    #[cfg(all(
+        any(feature = "backend-cpu", not(feature = "backend-gpu")),
+        any(feature = "backend-gpu", not(feature = "backend-cpu"))
+    ))]
     #[test]
     fn gpu_visibility_matches_cpu_when_adapter_exists() {
         let outer = box_mesh(2.0);
@@ -567,6 +638,7 @@ mod tests {
         }
     }
 
+    #[cfg(any(feature = "backend-cpu", not(feature = "backend-gpu")))]
     #[test]
     fn npu_backend_falls_back_to_cpu_with_warning() {
         let outer = box_mesh(2.0);
@@ -582,6 +654,7 @@ mod tests {
         assert_eq!(outcome.stats.triangles_after, 0);
     }
 
+    #[cfg(any(feature = "backend-cpu", not(feature = "backend-gpu")))]
     #[test]
     fn auto_backend_small_problem_uses_cpu() {
         let outer = box_mesh(2.0);

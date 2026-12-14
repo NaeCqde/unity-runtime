@@ -89,12 +89,20 @@ impl BackendFeature {
     /// launch scripts written today keep working.
     pub fn available(&self) -> &'static [Backend] {
         match self {
-            // CPU reference path always exists. The GPU compute path is
-            // compiled in with this crate's `hidden-mesh-close` feature;
-            // NPU ray casting is not viable and always falls back.
-            #[cfg(feature = "hidden-mesh-close")]
+            // The GPU compute path is compiled in with this crate's
+            // `hidden-mesh-close` feature; `backend-cpu`/`backend-gpu`
+            // then select which determination engines exist at all
+            // (neither feature = both). NPU ray casting is not viable
+            // and always falls back.
+            #[cfg(all(
+                feature = "hidden-mesh-close",
+                feature = "backend-cpu",
+                feature = "backend-gpu"
+            ))]
             Self::HiddenMesh => &[Backend::Cpu, Backend::Gpu],
-            #[cfg(not(feature = "hidden-mesh-close"))]
+            #[cfg(all(feature = "hidden-mesh-close", not(feature = "backend-cpu")))]
+            Self::HiddenMesh => &[Backend::Gpu],
+            #[cfg(any(not(feature = "hidden-mesh-close"), not(feature = "backend-gpu")))]
             Self::HiddenMesh => &[Backend::Cpu],
             Self::TextureSr => &[],
             Self::Skinning => &[Backend::Cpu, Backend::Gpu],
@@ -106,9 +114,9 @@ impl BackendFeature {
         match self {
             // With the GPU path compiled in, `auto` stays `auto` and the
             // backend itself picks by problem size.
-            #[cfg(feature = "hidden-mesh-close")]
+            #[cfg(all(feature = "hidden-mesh-close", feature = "backend-gpu"))]
             Self::HiddenMesh => Backend::Auto,
-            #[cfg(not(feature = "hidden-mesh-close"))]
+            #[cfg(any(not(feature = "hidden-mesh-close"), not(feature = "backend-gpu")))]
             Self::HiddenMesh => Backend::Cpu,
             Self::TextureSr => Backend::Auto,
             Self::Skinning => Backend::Gpu,

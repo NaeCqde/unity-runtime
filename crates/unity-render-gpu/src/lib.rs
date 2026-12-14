@@ -34,7 +34,7 @@ pub use gpu_devices::{
 #[cfg(feature = "hidden-mesh-close-gpu")]
 pub use hidden_mesh::{
     close_hidden_mesh_with_backend, close_hidden_mesh_with_devices, HiddenMeshBackend,
-    HiddenMeshBackendOutcome,
+    HiddenMeshBackendOutcome, CPU_BACKEND_COMPILED, GPU_BACKEND_COMPILED,
 };
 pub use real_shaders::{
     classify_skinning, convert_spirv_to_wgsl, decide_route, merge_stage_conversions, BonePalette,

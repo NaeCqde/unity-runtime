@@ -24,7 +24,7 @@ unity-asset-textures = { workspace = true, optional = true }
 # camera and the uGUI canvas data model are always compiled. The per-frame evaluation over them
 # (animation sampling, skinning, uGUI layout/tessellation/interaction) is a separate crate,
 # `unity-scene`.
-default = ["bundle", "textures", "animation", "fs", "world"]
+default = ["bundle", "textures", "animation", "fs", "world", "precision-exact", "precision-balanced", "precision-fast", "backend-cpu", "backend-gpu"]
 
 # UnityFS bundles: `.bundle`, `.assets` and `.vrca`. Pulls in the Unity reader (unity-asset).
 bundle = ["dep:unity-asset-io"]
@@ -58,3 +58,23 @@ real-shaders = ["bundle"]
 # viewpoint can see and cap the boundary. Off by default: skinning and blend
 # shapes can reveal bind-pose-hidden parts, so enabling is a deliberate choice.
 hidden-mesh-close = []
+
+# Which precision presets are compiled in. All three are in `default`; a
+# size-sensitive build enables only the preset(s) it ships (e.g. only
+# `precision-fast`) and the other variants, their settings tables and their
+# name parsing are excluded at compile time. Enabling none of the three
+# keeps all presets, so `default-features = false` consumers that never
+# mention precision still get the full set.
+precision-exact = []
+precision-balanced = []
+precision-fast = []
+
+# Compile-time backend selection for dual CPU/GPU processing (hidden-mesh
+# visibility determination). Both are in `default`. Enabling only
+# `backend-cpu` excludes the GPU compute path; only `backend-gpu`
+# excludes the CPU ray loop (margin/capping/compaction stay: they are
+# shared post-processing, not the determination). Enabling neither keeps
+# both, so consumers that never mention backends are unaffected.
+# Rendering itself always uses wgpu; this selects compute backends.
+backend-cpu = []
+backend-gpu = []

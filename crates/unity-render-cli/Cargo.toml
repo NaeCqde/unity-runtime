@@ -27,7 +27,7 @@ winit = { workspace = true, optional = true }
 
 [features]
 # What a full desktop build wants: the interactive window plus decoded textures and animation.
-default = ["window", "textures", "animation", "world", "vr", "reproduction"]
+default = ["window", "textures", "animation", "world", "vr", "reproduction", "precision-exact", "precision-balanced", "precision-fast", "backend-cpu", "backend-gpu"]
 
 # The winit window and its frame loop. Without it the binary only renders stills (`--png`), which
 # is what a headless machine or a CI runner needs.
@@ -64,3 +64,22 @@ real-shaders = ["unity-render-gpu/real-shaders"]
 # backend selection (`--backend hidden-mesh=<chip>`). Off by default, like
 # the core lightweighting pass; without it the flag falls back to CPU.
 hidden-mesh-close = ["unity-render-gpu/hidden-mesh-close-gpu"]
+
+# Forwarded to unity-render-core: which --precision presets are compiled
+# into the binary. All on by default; a small build turns default features
+# off and enables only the preset it ships, e.g.:
+#   cargo build --profile release-size -p unity-render-cli --no-default-features \
+#     --features window,textures,animation,world,vr,reproduction,precision-fast
+# --precision with an excluded preset is a clear error listing the presets
+# this binary carries; omitting --precision uses the first compiled preset.
+precision-exact = ["unity-render-core/precision-exact"]
+precision-balanced = ["unity-render-core/precision-balanced"]
+precision-fast = ["unity-render-core/precision-fast"]
+
+# Compile-time backend selection for dual CPU/GPU processing (hidden-mesh
+# determination). Both on by default; a CPU-only build enables only
+# `backend-cpu`, a GPU-only build only `backend-gpu` (with
+# `hidden-mesh-close`). --backend requesting an excluded chip falls back
+# to the compiled one with a warning. Rendering always uses wgpu.
+backend-cpu = ["unity-render-gpu/backend-cpu"]
+backend-gpu = ["unity-render-gpu/backend-gpu"]

@@ -166,8 +166,8 @@ struct Cli {
     /// influences, texture mip levels skipped at upload, earlier
     /// LOD switching, and (in VR, unless --foveation is given)
     /// balanced/aggressive foveation.
-    #[arg(long, default_value = "exact")]
-    precision: String,
+    #[arg(long)]
+    precision: Option<String>,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -180,10 +180,22 @@ fn main() -> anyhow::Result<()> {
             cli.quality
         )
     })?;
-    let precision = unity_render_core::Precision::from_name(&cli.precision).ok_or_else(|| {
+    // Omitted --precision uses the first preset compiled into this
+    // binary; an excluded preset is a clear error naming the presets
+    // this build carries (see precision-* Cargo features).
+    let precision_name = cli
+        .precision
+        .clone()
+        .unwrap_or_else(|| unity_render_core::Precision::default().as_str().to_string());
+    let precision = unity_render_core::Precision::from_name(&precision_name).ok_or_else(|| {
         anyhow::anyhow!(
-            "unknown --precision {:?}: use exact, balanced or fast",
-            cli.precision
+            "unknown --precision {:?}: this build carries {}",
+            precision_name,
+            unity_render_core::Precision::ALL
+                .iter()
+                .map(|p| p.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
         )
     })?;
     // An explicit --shader overrides the tier's default mode (and keeps every
@@ -202,8 +214,20 @@ fn main() -> anyhow::Result<()> {
         // exact -> off, balanced -> balanced, fast -> aggressive.
         let foveation_name = cli.foveation.clone().unwrap_or_else(|| {
             match precision {
+                #[cfg(any(
+                    feature = "precision-exact",
+                    not(any(feature = "precision-balanced", feature = "precision-fast"))
+                ))]
                 unity_render_core::Precision::Exact => "off",
+                #[cfg(any(
+                    feature = "precision-balanced",
+                    not(any(feature = "precision-exact", feature = "precision-fast"))
+                ))]
                 unity_render_core::Precision::Balanced => "balanced",
+                #[cfg(any(
+                    feature = "precision-fast",
+                    not(any(feature = "precision-exact", feature = "precision-balanced"))
+                ))]
                 unity_render_core::Precision::Fast => "aggressive",
             }
             .to_string()
