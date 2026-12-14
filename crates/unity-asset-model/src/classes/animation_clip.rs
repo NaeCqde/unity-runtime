@@ -51,6 +51,34 @@ pub mod custom_type {
     /// CRC-32 of the channel name (not of `blendShape.<name>` — that form
     /// is the legacy [`super::FloatCurve`] attribute).
     pub const BLEND_SHAPE: u32 = 20;
+
+    /// A humanoid value on the `Animator` (typeID 95): `attribute`
+    /// names the value — 7..=13 the root motion position and rotation,
+    /// 14..=41 the four IK goals, 42..=136 the 95 muscles (see
+    /// [`GenericBinding::humanoid_value`] and [`super::humanoid`]).
+    pub const HUMANOID: u32 = 8;
+}
+
+/// What a humanoid binding (typeID 95, `customType`
+/// [`custom_type::HUMANOID`]) drives, decoded from its `attribute`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HumanoidValue {
+    /// Root motion position, axis 0..=2 (`x, y, z`), in units of the
+    /// avatar's human scale (a standing root is at y = 1).
+    RootPosition(usize),
+    /// Root motion rotation, component 0..=3 (`x, y, z, w`).
+    RootRotation(usize),
+    /// An IK goal: `goal` 0..=3 (left foot, right foot, left hand,
+    /// right hand) and `component` 0..=6 (position `x, y, z`, then
+    /// rotation `x, y, z, w`).
+    IkGoal {
+        /// Which goal: 0 left foot, 1 right foot, 2 left hand, 3 right hand.
+        goal: usize,
+        /// Which component: 0..=2 position, 3..=6 rotation.
+        component: usize,
+    },
+    /// A muscle, by index into [`super::humanoid::MUSCLES`].
+    Muscle(usize),
 }
 
 impl GenericBinding {
@@ -77,6 +105,34 @@ impl GenericBinding {
         } else {
             1
         }
+    }
+
+    /// The humanoid value this binding drives, when it is a humanoid
+    /// binding (on the `Animator`, `customType`
+    /// [`custom_type::HUMANOID`], path 0): `attribute` 7..=13 is the
+    /// root motion, 14..=41 the IK goals and 42..=136 the muscles.
+    /// Attributes below 7 and above 136 are not humanoid values Unity
+    /// writes and decode to `None`.
+    pub fn humanoid_value(&self) -> Option<HumanoidValue> {
+        if self.type_id != ids::ANIMATOR
+            || self.custom_type != custom_type::HUMANOID
+            || self.is_pptr_curve
+        {
+            return None;
+        }
+        Some(match self.attribute {
+            7..=9 => HumanoidValue::RootPosition((self.attribute - 7) as usize),
+            10..=13 => HumanoidValue::RootRotation((self.attribute - 10) as usize),
+            14..=41 => {
+                let at = (self.attribute - 14) as usize;
+                HumanoidValue::IkGoal {
+                    goal: at / 7,
+                    component: at % 7,
+                }
+            }
+            42..=136 => HumanoidValue::Muscle((self.attribute - 42) as usize),
+            _ => return None,
+        })
     }
 
     /// Whether this binding drives a `SkinnedMeshRenderer` blend-shape
@@ -469,5 +525,57 @@ mod tests {
         assert_eq!(back.path, "Body");
         assert_eq!(back.class_id, ids::SKINNED_MESH_RENDERER);
         assert_eq!(back.curve.evaluate(0.5), 100.0);
+    }
+
+    #[test]
+    fn humanoid_bindings_decode_their_attribute() {
+        let humanoid = |attribute| binding(ids::ANIMATOR, attribute, custom_type::HUMANOID, false);
+        assert_eq!(
+            humanoid(7).humanoid_value(),
+            Some(HumanoidValue::RootPosition(0))
+        );
+        assert_eq!(
+            humanoid(9).humanoid_value(),
+            Some(HumanoidValue::RootPosition(2))
+        );
+        assert_eq!(
+            humanoid(13).humanoid_value(),
+            Some(HumanoidValue::RootRotation(3))
+        );
+        assert_eq!(
+            humanoid(14).humanoid_value(),
+            Some(HumanoidValue::IkGoal {
+                goal: 0,
+                component: 0
+            })
+        );
+        assert_eq!(
+            humanoid(41).humanoid_value(),
+            Some(HumanoidValue::IkGoal {
+                goal: 3,
+                component: 6
+            })
+        );
+        // The muscles: 42 is Spine Front-Back, 97..=136 the fingers.
+        assert_eq!(
+            humanoid(42).humanoid_value(),
+            Some(HumanoidValue::Muscle(0))
+        );
+        assert_eq!(
+            humanoid(97).humanoid_value(),
+            Some(HumanoidValue::Muscle(55))
+        );
+        assert_eq!(
+            humanoid(136).humanoid_value(),
+            Some(HumanoidValue::Muscle(94))
+        );
+        assert_eq!(humanoid(6).humanoid_value(), None);
+        assert_eq!(humanoid(137).humanoid_value(), None);
+        // The same attribute on another class or custom type is not humanoid.
+        assert_eq!(
+            binding(ids::TRANSFORM, 42, custom_type::HUMANOID, false).humanoid_value(),
+            None
+        );
+        assert_eq!(binding(ids::ANIMATOR, 42, 0, false).humanoid_value(), None);
     }
 }

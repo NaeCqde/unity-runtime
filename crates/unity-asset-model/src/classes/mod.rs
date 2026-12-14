@@ -10,6 +10,7 @@ pub mod cubemap;
 pub mod curves;
 pub mod font;
 pub mod game_object;
+pub mod humanoid;
 pub mod light;
 pub mod light_probes;
 pub mod lightmap_settings;
