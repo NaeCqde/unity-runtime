@@ -1,10 +1,24 @@
-//! `AnimationClip` (74): binding table, muscle clip structure and curve counts.
+//! `AnimationClip` (74): binding table, muscle clip structure, the legacy
+//! float curves and curve counts.
+//!
+//! Two curve representations live here. A non-legacy (Animator) clip bakes
+//! its curves into `m_MuscleClip.m_Clip` (see
+//! [`super::animation_curves`]) and names what they drive with the generic
+//! bindings of `m_ClipBindingConstant`: a blend-shape weight, for example,
+//! is a binding with `typeID` 137 (`SkinnedMeshRenderer`), `customType`
+//! [`custom_type::BLEND_SHAPE`], `path` the CRC-32 of the renderer's
+//! animation path relative to the Animator root and `attribute` the CRC-32
+//! of the channel name alone. A legacy clip instead carries editor curves
+//! in `m_FloatCurves`, where the same weight is a [`FloatCurve`] with
+//! `attribute` `blendShape.<name>`, `path` the renderer's path as a string
+//! and `classID` 137.
 
 use super::animation_curves::Clip;
+use super::curves::AnimationCurve;
 use super::ids;
 use crate::fields::{
     get_bool, get_f32, get_i32, get_i32s, get_model, get_models, get_string, get_u32, i, i32s_val,
-    models_val, u, Model, Residual,
+    models_val, opt_i32, opt_model, opt_string, u, Model, Residual,
 };
 use crate::object::Class;
 use crate::types::{Aabb, PPtr};
@@ -28,6 +42,120 @@ pub struct GenericBinding {
     pub is_pptr_curve: bool,
     /// Fields not modelled above (`isIntCurve`, ...).
     pub rest: Residual,
+}
+
+/// The `customType` values of a [`GenericBinding`] that name a property
+/// Unity treats specially rather than as a plain serialized field.
+pub mod custom_type {
+    /// A `SkinnedMeshRenderer` blend-shape weight: `attribute` is the
+    /// CRC-32 of the channel name (not of `blendShape.<name>` — that form
+    /// is the legacy [`super::FloatCurve`] attribute).
+    pub const BLEND_SHAPE: u32 = 20;
+}
+
+impl GenericBinding {
+    /// How many of the clip's curves this binding owns. Curves are numbered
+    /// consecutively across the streamed, dense and constant stores and the
+    /// bindings own consecutive runs of them in binding order, so a
+    /// binding's first curve is the sum of the counts before it (see
+    /// [`AnimationClip::curve_ranges`]). A Transform binding owns its whole
+    /// vector (position / scale / Euler angles 3, rotation 4); every other
+    /// float binding owns one curve; an object-reference (`isPPtrCurve`)
+    /// binding owns none — its values live in `pptrCurveMapping`.
+    pub fn curve_count(&self) -> usize {
+        if self.is_pptr_curve {
+            return 0;
+        }
+        if self.type_id == ids::TRANSFORM {
+            match self.attribute {
+                // m_LocalPosition, m_LocalScale, m_LocalEulerAnglesRaw.
+                1 | 3 | 4 => 3,
+                // m_LocalRotation (quaternion).
+                2 => 4,
+                _ => 1,
+            }
+        } else {
+            1
+        }
+    }
+
+    /// Whether this binding drives a `SkinnedMeshRenderer` blend-shape
+    /// weight (see [`custom_type::BLEND_SHAPE`]).
+    pub fn is_blend_shape(&self) -> bool {
+        self.type_id == ids::SKINNED_MESH_RENDERER
+            && self.custom_type == custom_type::BLEND_SHAPE
+            && !self.is_pptr_curve
+    }
+}
+
+/// One entry of `m_FloatCurves`: an editor curve of a legacy clip (and the
+/// form an `.anim` asset carries before Unity bakes it into the muscle
+/// clip). A blend-shape weight is `classID` 137 with `attribute`
+/// `blendShape.<name>`; see [`FloatCurve::blend_shape_name`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct FloatCurve {
+    /// `curve`: the keyframes.
+    pub curve: AnimationCurve,
+    /// `attribute`: the animated property, e.g. `blendShape.Smile` or
+    /// `m_LocalPosition.x`.
+    pub attribute: String,
+    /// `path`: the animated object's path relative to the animation root
+    /// (empty for the root itself).
+    pub path: String,
+    /// `classID`: the Unity class id of the animated component.
+    pub class_id: i32,
+    /// `script`: the script for `MonoBehaviour` curves.
+    pub script: PPtr,
+    /// Fields not modelled above (`flags`, ...).
+    pub rest: Residual,
+}
+
+impl FloatCurve {
+    /// The blend-shape channel this curve drives, when it is one: a
+    /// `SkinnedMeshRenderer` curve whose attribute is `blendShape.<name>`.
+    pub fn blend_shape_name(&self) -> Option<&str> {
+        if self.class_id != ids::SKINNED_MESH_RENDERER {
+            return None;
+        }
+        self.attribute.strip_prefix("blendShape.")
+    }
+}
+
+const FLOAT_CURVE: &[&str] = &["curve", "attribute", "path", "classID", "script"];
+
+impl Model for FloatCurve {
+    fn from_val(v: &Val) -> Result<FloatCurve> {
+        Ok(FloatCurve {
+            curve: opt_model(v, "curve")?.unwrap_or_default(),
+            attribute: opt_string(v, "attribute")?.unwrap_or_default(),
+            path: opt_string(v, "path")?.unwrap_or_default(),
+            class_id: opt_i32(v, "classID")?.unwrap_or(0),
+            script: opt_model(v, "script")?.unwrap_or(PPtr {
+                file_id: 0,
+                path_id: 0,
+            }),
+            rest: Residual::split(v, FLOAT_CURVE)?,
+        })
+    }
+    fn to_val(&self) -> Val {
+        let mut modelled = Vec::new();
+        if self.rest.should_emit("curve") {
+            modelled.push(("curve", self.curve.to_val()));
+        }
+        if self.rest.should_emit("attribute") {
+            modelled.push(("attribute", Val::Str(self.attribute.clone())));
+        }
+        if self.rest.should_emit("path") {
+            modelled.push(("path", Val::Str(self.path.clone())));
+        }
+        if self.rest.should_emit("classID") {
+            modelled.push(("classID", i(self.class_id)));
+        }
+        if self.rest.should_emit("script") {
+            modelled.push(("script", self.script.to_val()));
+        }
+        self.rest.assemble(modelled)
+    }
 }
 
 /// `m_ClipBindingConstant`.
@@ -73,7 +201,10 @@ pub struct AnimationClip {
     pub muscle: MuscleClip,
     /// `m_ClipBindingConstant`.
     pub binding: BindingConstant,
-    /// Fields not modelled above (the legacy curve lists, events, ...).
+    /// `m_FloatCurves`: the legacy editor curves. Empty in a baked
+    /// non-legacy clip, whose curves live in the muscle clip instead.
+    pub float_curves: Vec<FloatCurve>,
+    /// Fields not modelled above (the other legacy curve lists, events, ...).
     pub rest: Residual,
 }
 
@@ -107,16 +238,36 @@ impl AnimationClip {
         self.bindings().filter(move |binding| binding.path == path)
     }
 
+    /// Each binding with the range of curve indices it owns in the muscle
+    /// clip's stores (see [`GenericBinding::curve_count`] and
+    /// [`super::animation_curves::Clip::curves`]), in binding order. The
+    /// ranges tile `0..muscle.clip.curve_count()` in a well-formed clip.
+    pub fn curve_ranges(&self) -> Vec<(&GenericBinding, std::ops::Range<usize>)> {
+        let mut at = 0usize;
+        self.binding
+            .bindings
+            .iter()
+            .map(|binding| {
+                let range = at..at + binding.curve_count();
+                at = range.end;
+                (binding, range)
+            })
+            .collect()
+    }
+
     /// Lengths of the legacy curve lists (`m_RotationCurves`, `m_FloatCurves`, ...).
     pub fn legacy_curve_counts(&self) -> Vec<(&'static str, usize)> {
         LEGACY_CURVES
             .iter()
             .map(|n| {
-                let len = self
-                    .rest
-                    .get(n)
-                    .and_then(Val::as_arr)
-                    .map_or(0, <[Val]>::len);
+                let len = if *n == "m_FloatCurves" {
+                    self.float_curves.len()
+                } else {
+                    self.rest
+                        .get(n)
+                        .and_then(Val::as_arr)
+                        .map_or(0, <[Val]>::len)
+                };
                 (*n, len)
             })
             .collect()
@@ -203,6 +354,7 @@ const CLIP: &[&str] = &[
     "m_Bounds",
     "m_MuscleClip",
     "m_ClipBindingConstant",
+    "m_FloatCurves",
 ];
 
 impl Model for AnimationClip {
@@ -216,11 +368,16 @@ impl Model for AnimationClip {
             bounds: get_model(v, "m_Bounds")?,
             muscle: get_model(v, "m_MuscleClip")?,
             binding: get_model(v, "m_ClipBindingConstant")?,
+            float_curves: if v.get("m_FloatCurves").is_some() {
+                get_models(v, "m_FloatCurves")?
+            } else {
+                Vec::new()
+            },
             rest: Residual::split(v, CLIP)?,
         })
     }
     fn to_val(&self) -> Val {
-        self.rest.assemble(vec![
+        let mut modelled = vec![
             ("m_Name", Val::Str(self.name.clone())),
             ("m_Legacy", Val::Bool(self.legacy)),
             ("m_Compressed", Val::Bool(self.compressed)),
@@ -229,10 +386,88 @@ impl Model for AnimationClip {
             ("m_Bounds", self.bounds.to_val()),
             ("m_MuscleClip", self.muscle.to_val()),
             ("m_ClipBindingConstant", self.binding.to_val()),
-        ])
+        ];
+        if self.rest.should_emit("m_FloatCurves") {
+            modelled.push(("m_FloatCurves", models_val(&self.float_curves)));
+        }
+        self.rest.assemble(modelled)
     }
 }
 
 impl Class for AnimationClip {
     const CLASS_ID: i32 = ids::ANIMATION_CLIP;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn binding(
+        type_id: i32,
+        attribute: u32,
+        custom_type: u32,
+        is_pptr_curve: bool,
+    ) -> GenericBinding {
+        GenericBinding {
+            path: 0,
+            attribute,
+            script: PPtr {
+                file_id: 0,
+                path_id: 0,
+            },
+            type_id,
+            custom_type,
+            is_pptr_curve,
+            rest: Residual::default(),
+        }
+    }
+
+    #[test]
+    fn curve_ranges_tile_in_binding_order() {
+        let bindings = [
+            binding(ids::TRANSFORM, 1, 0, false), // position: 3
+            binding(ids::TRANSFORM, 2, 0, false), // rotation: 4
+            binding(
+                ids::SKINNED_MESH_RENDERER,
+                123,
+                custom_type::BLEND_SHAPE,
+                false,
+            ),
+            binding(ids::SKINNED_MESH_RENDERER, 456, 21, true), // material swap: 0
+            binding(65, 789, 0, false),                         // a plain float: 1
+        ];
+        let counts: Vec<usize> = bindings.iter().map(GenericBinding::curve_count).collect();
+        assert_eq!(counts, vec![3, 4, 1, 0, 1]);
+        assert!(bindings[2].is_blend_shape());
+        assert!(!bindings[3].is_blend_shape());
+        assert!(!bindings[0].is_blend_shape());
+    }
+
+    #[test]
+    fn float_curve_names_its_blend_shape_channel() {
+        let curve = FloatCurve {
+            curve: AnimationCurve::constant(100.0),
+            attribute: "blendShape.Smile".to_owned(),
+            path: "Body".to_owned(),
+            class_id: ids::SKINNED_MESH_RENDERER,
+            script: PPtr {
+                file_id: 0,
+                path_id: 0,
+            },
+            rest: Residual::default(),
+        };
+        assert_eq!(curve.blend_shape_name(), Some("Smile"));
+        // The same attribute on another class is not a blend shape.
+        let other = FloatCurve {
+            class_id: ids::TRANSFORM,
+            ..curve.clone()
+        };
+        assert_eq!(other.blend_shape_name(), None);
+        // Round-trips through the field tree.
+        let back = FloatCurve::from_val(&curve.to_val()).unwrap();
+        assert_eq!(back.attribute, "blendShape.Smile");
+        assert_eq!(back.path, "Body");
+        assert_eq!(back.class_id, ids::SKINNED_MESH_RENDERER);
+        assert_eq!(back.curve.evaluate(0.5), 100.0);
+    }
 }
