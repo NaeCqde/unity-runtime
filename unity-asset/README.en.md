@@ -2,7 +2,7 @@
 
 [日本語](README.md) | English
 
-A set of Rust libraries, plus the `unity-asset` command, that read and write Unity asset bundles (UnityFS)
+A set of Rust libraries, plus the `unity-toolkit asset` command, that read and write Unity asset bundles (UnityFS)
 and Unity project text assets.
 
 Nothing is hardcoded per class. Values are restored by walking the type tree the bundle itself
@@ -42,7 +42,7 @@ message.
 - **Text assets**: a file read is written back as is (`text → TextAsset → text` is byte identical).
   A single field can be changed and saved.
 - **Version conversion results**: 2019.4 and 2022.3 in both directions, and 2022.3 to 6000.0
-  (`unity-asset retarget`).
+  (`unity-toolkit asset retarget`).
 - **`.unitypackage`**: bytes determined only by the content (GUID order, fixed mtime, uid/gid 0).
 - **Images and meshes**: textures to PNG, meshes to neutral JSON and OBJ/MTL.
 
@@ -64,7 +64,7 @@ re-serialized with only the edited values replaced.
 | `unity-asset-retarget` | Converting between 2019.4 and 2022.3, from 2022.3 to 6000.0, and checking the result |
 | `unity-asset-rig` | resolves humanoid bone names and `m_TOS` to scene graph nodes |
 | `unity-asset-restore` | exports a bundle as a `.unitypackage`: prefabs, materials, textures, clips, meshes, with GUID wiring |
-| `unity-asset-cli` | the `unity-asset` binary |
+| `unity-toolkit-cli` (repository-root `crates/`) | the `unity-toolkit asset` subcommand (formerly the `unity-asset` binary) |
 
 The tables `unity-asset-restore` reads live in `data/` at the root of this repository: `shader-map.json`
 (299 entries) and `script-map.json` (35 entries). VRChat's own rows are not here; they live in
@@ -77,33 +77,33 @@ particular product. Knowing what a class means starts at `unity-asset-model`.
 
 ## CLI
 
-Subcommand names in `unity-asset` use no hyphens. Only commands that need a verb are nested.
+Subcommand names in `unity-toolkit asset` use no hyphens. Only commands that need a verb are nested.
 
 | Command | What it does |
 |---|---|
-| `unity-asset info <BUNDLE>...` | Nodes, number of SerializedFiles, Unity version, class breakdown |
-| `unity-asset ls <BUNDLE>` | Object list (file, path ID, class, name) |
-| `unity-asset tree <BUNDLE> --class <C>` | Type tree of a class |
-| `unity-asset peek <BUNDLE> --class <C>` | Field tree of one object |
-| `unity-asset formats <BUNDLE>` | Histogram of `Texture2D` width, height, format and mip count (always JSON) |
-| `unity-asset objects <BUNDLE> [--out <DIR>]` | `objects.json` per class (default `output/`) |
-| `unity-asset extract <BUNDLE> [--out <DIR>]` | SerializedFile nodes and resource nodes, with a manifest (default `output/`) |
-| `unity-asset bundle write <IN> <OUT>` | Reads back, re-serializes, recompresses. Prints the node table and hashes |
-| `unity-asset bundle roundtrip <BUNDLE>` | Writes and reads back, reporting whether nodes and objects match |
-| `unity-asset retarget <IN> <OUT> --to <V>` | Converts to another Unity version |
-| `unity-asset retarget check <BUNDLE> --at <V>` | Reports what does not match the target version, without converting |
-| `unity-asset scene <BUNDLE>` | GameObject hierarchy. Local TRS, world transform, components, depth distribution |
-| `unity-asset textures <BUNDLE> [--out <DIR>]` | Every `Texture2D` to PNG, with a manifest (default `output/`) |
-| `unity-asset meshes <BUNDLE> [--out <DIR>]` | Meshes to neutral JSON (`--obj` adds OBJ/MTL) (default `output/`) |
-| `unity-asset materials <BUNDLE>` | Materials. Shader, typed properties, resolved textures |
-| `unity-asset anims <BUNDLE>` | `AnimationClip` bindings, classes, curve storage |
-| `unity-asset yaml <BUNDLE> --out <DIR>` | Every object written as `<ClassId>_<pathId>.asset` |
-| `unity-asset yaml parse <FILE>` | Lists or dumps the documents of a text asset |
-| `unity-asset get <FILE> --field <P>` | Value and kind of one field |
-| `unity-asset paths <FILE>` | Field paths of a text document (where it can be read and written) |
-| `unity-asset set <FILE> --field <P> --value <V>` | Replaces one field and writes the file back |
-| `unity-asset map <INPUTS>...` | Builds `shader-map.json` and `script-map.json` from a folder (a project's `Assets` as the editor sees it), a `.unitypackage` or a `.zip` (`-` is a `.unitypackage` on stdin). The tables shipped here are the base, and `--shader-map` / `--script-map` give another one; a name read later wins. `--out` picks where they go (default `output`) |
-| `unity-asset diff <A> <B>` | Compares two assets document by document |
+| `unity-toolkit asset info <BUNDLE>...` | Nodes, number of SerializedFiles, Unity version, class breakdown |
+| `unity-toolkit asset ls <BUNDLE>` | Object list (file, path ID, class, name) |
+| `unity-toolkit asset tree <BUNDLE> --class <C>` | Type tree of a class |
+| `unity-toolkit asset peek <BUNDLE> --class <C>` | Field tree of one object |
+| `unity-toolkit asset formats <BUNDLE>` | Histogram of `Texture2D` width, height, format and mip count (always JSON) |
+| `unity-toolkit asset objects <BUNDLE> [--out <DIR>]` | `objects.json` per class (default `output/`) |
+| `unity-toolkit asset extract <BUNDLE> [--out <DIR>]` | SerializedFile nodes and resource nodes, with a manifest (default `output/`) |
+| `unity-toolkit asset bundle write <IN> <OUT>` | Reads back, re-serializes, recompresses. Prints the node table and hashes |
+| `unity-toolkit asset bundle roundtrip <BUNDLE>` | Writes and reads back, reporting whether nodes and objects match |
+| `unity-toolkit asset retarget <IN> <OUT> --to <V>` | Converts to another Unity version |
+| `unity-toolkit asset retarget check <BUNDLE> --at <V>` | Reports what does not match the target version, without converting |
+| `unity-toolkit asset scene <BUNDLE>` | GameObject hierarchy. Local TRS, world transform, components, depth distribution |
+| `unity-toolkit asset textures <BUNDLE> [--out <DIR>]` | Every `Texture2D` to PNG, with a manifest (default `output/`) |
+| `unity-toolkit asset meshes <BUNDLE> [--out <DIR>]` | Meshes to neutral JSON (`--obj` adds OBJ/MTL) (default `output/`) |
+| `unity-toolkit asset materials <BUNDLE>` | Materials. Shader, typed properties, resolved textures |
+| `unity-toolkit asset anims <BUNDLE>` | `AnimationClip` bindings, classes, curve storage |
+| `unity-toolkit asset yaml <BUNDLE> --out <DIR>` | Every object written as `<ClassId>_<pathId>.asset` |
+| `unity-toolkit asset yaml parse <FILE>` | Lists or dumps the documents of a text asset |
+| `unity-toolkit asset get <FILE> --field <P>` | Value and kind of one field |
+| `unity-toolkit asset paths <FILE>` | Field paths of a text document (where it can be read and written) |
+| `unity-toolkit asset set <FILE> --field <P> --value <V>` | Replaces one field and writes the file back |
+| `unity-toolkit asset map <INPUTS>...` | Builds `shader-map.json` and `script-map.json` from a folder (a project's `Assets` as the editor sees it), a `.unitypackage` or a `.zip` (`-` is a `.unitypackage` on stdin). The tables shipped here are the base, and `--shader-map` / `--script-map` give another one; a name read later wins. `--out` picks where they go (default `output`) |
+| `unity-toolkit asset diff <A> <B>` | Compares two assets document by document |
 
 There are two global flags.
 
@@ -127,7 +127,7 @@ Exit codes:
 | Code | Meaning |
 |---|---|
 | 0 | Success |
-| 1 | `unity-asset diff` found the two assets differ |
+| 1 | `unity-toolkit asset diff` found the two assets differ |
 | 2 | Usage error (flag value, argument combination) |
 | 3 | Input cannot be read, or does not fit the command |
 | 4 | Output could not be written |
@@ -149,27 +149,27 @@ Any other extension is decided by content: a leading `%YAML` means text, otherwi
 
 ```bash
 # Look inside a bundle
-unity-asset info avatar.vrca
-unity-asset ls avatar.vrca --class 28 --limit 20
+unity-toolkit asset info avatar.vrca
+unity-toolkit asset ls avatar.vrca --class 28 --limit 20
 
 # Take out textures and meshes
-unity-asset textures avatar.vrca --out out/tex
-unity-asset meshes avatar.vrca --out out/mesh --obj
+unity-toolkit asset textures avatar.vrca --out out/tex
+unity-toolkit asset meshes avatar.vrca --out out/mesh --obj
 
 # Read and change one field of a text asset
-unity-asset paths Assets/Scenes/Main.unity --class GameObject
-unity-asset get Assets/Scenes/Main.unity --field m_Name
-unity-asset set Assets/Scenes/Main.unity --field m_Name --value Cube2 --out /tmp/Main.unity
+unity-toolkit asset paths Assets/Scenes/Main.unity --class GameObject
+unity-toolkit asset get Assets/Scenes/Main.unity --field m_Name
+unity-toolkit asset set Assets/Scenes/Main.unity --field m_Name --value Cube2 --out /tmp/Main.unity
 
 # Compare two versions (exit code 1 when they differ)
-unity-asset diff old/Main.unity new/Main.unity --only-changed
+unity-toolkit asset diff old/Main.unity new/Main.unity --only-changed
 
 # Rewrite a bundle and check the round trip
-unity-asset bundle write in.bundle out.bundle --compression lz4
-unity-asset bundle roundtrip out.bundle
+unity-toolkit asset bundle write in.bundle out.bundle --compression lz4
+unity-toolkit asset bundle roundtrip out.bundle
 
 # Convert a 2022.3 bundle to 2019.4 and keep the dropped items as Markdown
-unity-asset retarget in2022.bundle out2019.bundle --to 2019.4 --report drops.md
+unity-toolkit asset retarget in2022.bundle out2019.bundle --to 2019.4 --report drops.md
 ```
 
 ## As a library
@@ -199,7 +199,7 @@ bundle.write("out.bundle", &unity_asset_io::WriteOptions::like(&bundle))?;
 
 ## Text assets and field editing
 
-A text asset is the YAML form of the same objects a bundle holds. `unity-asset` reads one file as an
+A text asset is the YAML form of the same objects a bundle holds. `unity-toolkit asset` reads one file as an
 ordered sequence of documents and keeps class IDs, file IDs, class names and a typed field tree.
 
 ```rust
@@ -217,26 +217,26 @@ only the first). When the editor would pick a different spelling, `TextAsset::em
 reports it. Once a document is edited, it is written from the field tree.
 
 Information that text cannot express is reported rather than guessed (`TextAsset::losses()`,
-`unity-asset yaml parse --json`). For example, whether `1` is a `bool` or an `int`, whether `1.0` is an
+`unity-toolkit asset yaml parse --json`). For example, whether `1` is a `bool` or an `int`, whether `1.0` is an
 `f32` or an `f64`, and whether `{fileID: 5}` is a `PPtr` or a plain struct cannot be decided from the
 text alone. `stripped` documents (prefab instance placeholders) are kept as they are. Documents with
 unknown class IDs keep their fields and class name too.
 
-`unity-asset get`, `unity-asset paths` and `unity-asset set` read and write one field of one document.
+`unity-toolkit asset get`, `unity-toolkit asset paths` and `unity-toolkit asset set` read and write one field of one document.
 
 ```bash
-unity-asset get Main.unity --field m_Name --path-id 1234 --json
-unity-asset paths Main.unity --class GameObject --max-depth 3
-unity-asset set Main.unity --field m_Name --value Cube2 --in-place
+unity-toolkit asset get Main.unity --field m_Name --path-id 1234 --json
+unity-toolkit asset paths Main.unity --class GameObject --max-depth 3
+unity-toolkit asset set Main.unity --field m_Name --value Cube2 --in-place
 ```
 
-`--path-id` may be omitted when exactly one document matches. `unity-asset set` rewrites only the edited
+`--path-id` may be omitted when exactly one document matches. `unity-toolkit asset set` rewrites only the edited
 documents and writes the others back as the bytes it read. `--kind auto|int|float|string|bool`
 decides how the value is parsed.
 
 ## diff
 
-`unity-asset diff` compares two assets document by document, pairing them by `(path ID, class)`. It compares
+`unity-toolkit asset diff` compares two assets document by document, pairing them by `(path ID, class)`. It compares
 values, not text, so two spellings of one value (`{fileID: 1}` and `{m_FileID: 0, m_PathID: 1}`, `0`
 and `-0`, `1` and `true`) count as equal. Both sides must be text assets or both must be bundles. If
 anything differs, the exit code is 1.
@@ -258,7 +258,7 @@ type tree.
 - Classes the rule table marks as non-convertible (Shader) are rewritten with the fields that could
   be kept, in the shape of the target type tree.
 - Dropped items can be kept as Markdown with `--report <PATH>`. The same content is available as JSON.
-- `unity-asset retarget check` lists objects, `serializedVersion` values and container headers that do not
+- `unity-toolkit asset retarget check` lists objects, `serializedVersion` values and container headers that do not
   match the version, without converting.
 
 ### Converting to 6000.0

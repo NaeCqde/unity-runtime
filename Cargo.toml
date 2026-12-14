@@ -12,10 +12,9 @@ members = [
     "unity-asset/crates/unity-asset-retarget",
     "unity-asset/crates/unity-asset-rig",
     "unity-asset/crates/unity-asset-restore",
-    "unity-asset/crates/unity-asset-cli",
     "unity-render/crates/unity-render-core",
     "unity-render/crates/unity-render-gpu",
-    "unity-render/crates/unity-render-cli",
+    "crates/unity-toolkit-cli",
     "unity-render/crates/unity-render-game",
     "unity-render/crates/unity-scene",
 ]

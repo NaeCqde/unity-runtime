@@ -2340,24 +2340,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "unity-asset-cli"
-version = "0.3.0"
-dependencies = [
- "anyhow",
- "clap",
- "serde_json",
- "tokio",
- "unity-asset",
- "unity-asset-io",
- "unity-asset-model",
- "unity-asset-package",
- "unity-asset-restore",
- "unity-asset-retarget",
- "unity-asset-yaml",
- "unity-asset-yaml-bridge",
-]
-
-[[package]]
 name = "unity-asset-codec"
 version = "0.3.0"
 dependencies = [
@@ -2457,20 +2439,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "unity-render-cli"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "clap",
- "env_logger",
- "pollster",
- "unity-render-core",
- "unity-render-gpu",
- "unity-scene",
- "winit",
-]
-
-[[package]]
 name = "unity-render-core"
 version = "0.1.0"
 dependencies = [
@@ -2516,6 +2484,30 @@ dependencies = [
  "fontdue",
  "unity-asset-model",
  "unity-render-core",
+]
+
+[[package]]
+name = "unity-toolkit-cli"
+version = "0.3.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "env_logger",
+ "pollster",
+ "serde_json",
+ "tokio",
+ "unity-asset",
+ "unity-asset-io",
+ "unity-asset-model",
+ "unity-asset-package",
+ "unity-asset-restore",
+ "unity-asset-retarget",
+ "unity-asset-yaml",
+ "unity-asset-yaml-bridge",
+ "unity-render-core",
+ "unity-render-gpu",
+ "unity-scene",
+ "winit",
 ]
 
 [[package]]

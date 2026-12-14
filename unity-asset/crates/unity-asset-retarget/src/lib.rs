@@ -1,7 +1,7 @@
 //! Bidirectional Unity version retargeting (2019.4 <-> 2022.3) of asset bundles.
 //!
 //! The crate sits between `unity-asset-io` (which reads and writes the container, the
-//! SerializedFile headers, the type trees and the object bodies) and `unity-asset-cli`:
+//! SerializedFile headers, the type trees and the object bodies) and the `unity-toolkit asset` CLI:
 //!
 //! * [`rules`] — the measured rule table, one file per class id, written once in the
 //!   2019 → 2022 direction and applied in either direction ([`rule`], [`lit`]).

@@ -19,7 +19,7 @@ scene:
 
 ## The shape of it
 
-Five crates, split so that nothing but drawing needs a GPU and nothing but loading needs the Unity
+Four crates here, split so that nothing but drawing needs a GPU and nothing but loading needs the Unity
 reader:
 
 - **`unity-render-core`** — the render-scene data model and everything that *fills* it: the loaders
@@ -34,8 +34,11 @@ reader:
   bone skinning, animation and lighting, to a window surface or to an offscreen PNG. It prefers a
   hardware adapter and falls back to a CPU software adapter (Mesa's lavapipe, or SwiftShader), so it
   also runs with the integrated graphics disabled or on a headless machine.
-- **`unity-render-cli`** — the `unity-render` binary: load an input, open a window, or write one
-  frame to a PNG with `--png`.
+- The CLI lives outside this directory now: `crates/unity-toolkit-cli` at the
+  repository root provides the `unity-toolkit` binary, whose `render`
+  subcommand is the former `unity-render` CLI (load an input, open a window,
+  or write one frame to a PNG with `--png`), next to the `asset` subcommand
+  (the former `unity-asset` CLI).
 - **`unity-render-game`** — the `orb-runner` binary: a third-person arena game on top of the
   renderer. A procedural arena of static decor plus uniquely-identified dynamic meshes (orbs,
   chasers, player) that the match moves every frame through `GpuScene::set_static_instance_model`
@@ -47,10 +50,10 @@ reader:
 
 ```sh
 # Open a window and orbit the avatar.
-cargo run --release -- path/to/avatar.vrca
+cargo run --release -p unity-toolkit-cli -- render path/to/avatar.vrca
 
 # Draw one frame to a PNG, headless, no GPU needed.
-cargo run --release -- --png out.png --size 1920x1080 path/to/avatar.vrca
+cargo run --release -p unity-toolkit-cli -- render --png out.png --size 1920x1080 path/to/avatar.vrca
 
 # Play the arena game; same seed builds the same arena.
 cargo run --release -p unity-render-game -- --seed 7

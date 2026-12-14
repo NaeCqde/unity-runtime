@@ -7,8 +7,8 @@
 
 **VRChat 固有の行はここに置きません。** VRChat SDK のスクリプト(37 件)と `VRChat/*` のシェーダ(17 件)は
 `vrchat-toolkit` の `data/` にあり、`vrchat-toolkit-restore` がこの表に重ねます(同じ名前は後から重ねた方が勝つ)。
-出典・実測手順も `vrchat-toolkit/data/README.md` にあります。`unity-asset-cli` はこのディレクトリの 2 つだけを
-見るので、`.vrca` を `unity-asset package` で戻すと VRChat の `m_Script` と `VRChat/*` のシェーダは
+出典・実測手順も `vrchat-toolkit/data/README.md` にあります。`unity-toolkit asset` はこのディレクトリの 2 つだけを
+見るので、`.vrca` を `unity-toolkit asset package` で戻すと VRChat の `m_Script` と `VRChat/*` のシェーダは
 未解決として報告されます。
 
 形式は `{"<名前>": {"guid": "<32 桁>", "fileID": <int>}}`(`RefMap::from_json`、
@@ -21,7 +21,7 @@
 
 # `shader-map.json`
 
-`unity-asset package <BUNDLE>` と `vrchat package <BUNDLE>` が既定で読む、シェーダ名 → `{guid, fileID}` の対応表(リポジトリ直下 `data/shader-map.json`)。上書きしたいときは `--shader-map` で渡す。
+`unity-toolkit asset package <BUNDLE>` と `vrchat package <BUNDLE>` が既定で読む、シェーダ名 → `{guid, fileID}` の対応表(リポジトリ直下 `data/shader-map.json`)。上書きしたいときは `--shader-map` で渡す。
 
 `shader-map.json` は**トップレベルが「シェーダ名 → オブジェクト」だけ**の JSON。`RefMap::from_json`
 （`crates/unity-asset-restore/src/maps.rs`）はトップレベルの全キーを名前として読むので、コメント用の
@@ -79,7 +79,7 @@
 | 279 件（VRChat モバイル系と Poiyomi 9.3 を入れる前） | 11 | Poiyomi 9.3 / VRChat モバイル / スプライト / NadeShadow / OpenLitRKS |
 | **311 件（2026-12-03 の追加後）** | **2** | `RedNightWorks/NadeShadow`, `SuperNekoya/OpenLitRKS`（公開 `.meta` が無い 2 件） |
 | **316 件（2026-12-05 の BOOTH 追加後）** | **0** | — （`vrchat package` の出力が `unresolved: 0 missing shaders, 0 unresolved scripts`） |
-| 299 件（ここから `VRChat/*` の 17 件を `vrchat-toolkit` へ移した後。`unity-asset package` 単体） | 17 | すべて `VRChat/*`。`vrchat package` は `vrchat-restore` が VRChat の表を重ねるので 0 に戻る |
+| 299 件（ここから `VRChat/*` の 17 件を `vrchat-toolkit` へ移した後。`unity-toolkit asset package` 単体） | 17 | すべて `VRChat/*`。`vrchat package` は `vrchat-restore` が VRChat の表を重ねるので 0 に戻る |
 
 ## 再現手順
 
