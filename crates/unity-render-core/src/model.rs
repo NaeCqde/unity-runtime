@@ -1036,6 +1036,13 @@ pub struct Animation {
     pub length: f32,
     /// The bone tracks this clip drives.
     pub tracks: Vec<BoneTrack>,
+    /// The humanoid muscle tracks this clip drives. A bone a generic
+    /// Transform track also drives takes the generic track's values
+    /// over the muscle pose (see unity-scene's `sample_bones`).
+    pub muscle_tracks: Vec<MuscleTrack>,
+    /// The humanoid root-motion track, when the clip carries one and
+    /// the mesh skins the hips bone it moves.
+    pub root_track: Option<RootTrack>,
     /// The blend-shape weight tracks this clip drives on its mesh.
     pub blend_shape_tracks: Vec<BlendShapeTrack>,
 }
@@ -1103,6 +1110,104 @@ impl BoneTrack {
             && self.rotation.iter().all(Vec::is_empty)
             && self.euler.iter().all(Vec::is_empty)
             && self.scale.iter().all(Vec::is_empty)
+    }
+}
+
+/// One humanoid bone's muscle curves over a clip's time range, with the
+/// avatar axes that turn them into the bone's local rotation.
+///
+/// `curves` is indexed by muscle axis: 0 twist, 1 secondary motion,
+/// 2 primary flexion (front-back, down-up, stretch). An empty curve
+/// means the clip does not drive that axis; its muscle value is 0, the
+/// reference pose the axes were built from. The rotation is
+/// `pre_rotation * (qy * qz * qx) * post_rotation^-1`, where each
+/// axis angle is its muscle value scaled to the limit on its side of
+/// zero (`+1` is `limit_max`, `-1` is `limit_min`, radians) with the
+/// axis `sign` applied, unclamped — the same conversion as
+/// `unity_asset_model::classes::avatar::Axes::rotation`, carried here
+/// so evaluation needs no avatar.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MuscleTrack {
+    /// The index of the bone this track drives.
+    pub bone: u32,
+    /// The muscle curves per axis (0 twist, 1 secondary, 2 flexion).
+    pub curves: [Vec<CurveKey>; 3],
+    /// The axes' pre-rotation, quaternion `x, y, z, w`.
+    pub pre_rotation: [f32; 4],
+    /// The axes' post-rotation, quaternion `x, y, z, w` (applied inverted).
+    pub post_rotation: [f32; 4],
+    /// The sign of each axis.
+    pub sign: [f32; 3],
+    /// The angle a muscle value of -1 reaches per axis, in radians.
+    pub limit_min: [f32; 3],
+    /// The angle a muscle value of +1 reaches per axis, in radians.
+    pub limit_max: [f32; 3],
+}
+
+impl Default for MuscleTrack {
+    fn default() -> Self {
+        MuscleTrack {
+            bone: 0,
+            curves: Default::default(),
+            pre_rotation: [0.0, 0.0, 0.0, 1.0],
+            post_rotation: [0.0, 0.0, 0.0, 1.0],
+            sign: [1.0; 3],
+            limit_min: [0.0; 3],
+            limit_max: [0.0; 3],
+        }
+    }
+}
+
+impl MuscleTrack {
+    /// Whether the track drives no axis at all.
+    pub fn is_empty(&self) -> bool {
+        self.curves.iter().all(Vec::is_empty)
+    }
+}
+
+/// A humanoid clip's root motion: the position and rotation curves of
+/// the character root, resolved onto the hips bone of one mesh.
+///
+/// `position` is in units of the avatar's human `scale` (a standing
+/// root is at y = 1) and `rotation` is a quaternion `x, y, z, w`, both
+/// in Animator-root space. The loader calibrates the conversion so the
+/// reference root pose (position `(0, 1, 0)`, identity rotation)
+/// reproduces the hips' bind pose: the hips' local matrix at time `t`
+/// is `to_local * T(position * scale) * R(rotation) * bind_offset`,
+/// where `to_local` is the inverse of the hips parent's bind world
+/// matrix and `bind_offset` is the hips bind world matrix relative to
+/// the reference root pose. An axis the clip does not drive keeps the
+/// reference pose's value.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RootTrack {
+    /// The index of the hips bone this track moves.
+    pub bone: u32,
+    /// Root position curves, `x, y, z`, in human-scale units.
+    pub position: [Vec<CurveKey>; 3],
+    /// Root rotation curves, quaternion `x, y, z, w`.
+    pub rotation: [Vec<CurveKey>; 4],
+    /// The avatar's human scale, in scene units.
+    pub scale: f32,
+    /// Inverse hips-parent bind world matrix, column-major.
+    pub to_local: [f32; 16],
+    /// Hips bind world matrix relative to the reference root pose,
+    /// column-major.
+    pub bind_offset: [f32; 16],
+}
+
+impl Default for RootTrack {
+    fn default() -> Self {
+        let identity = [
+            1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+        ];
+        RootTrack {
+            bone: 0,
+            position: Default::default(),
+            rotation: Default::default(),
+            scale: 1.0,
+            to_local: identity,
+            bind_offset: identity,
+        }
     }
 }
 

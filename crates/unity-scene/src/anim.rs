@@ -8,7 +8,7 @@
 //! mesh's weights, which [`crate::skin`] morphs with before skinning.
 
 use unity_render_core::math::{decompose_trs, Mat4};
-use unity_render_core::model::{Animation, Bone, BoneTrack, CurveKey};
+use unity_render_core::model::{Animation, Bone, BoneTrack, CurveKey, MuscleTrack, RootTrack};
 
 /// The local transform of one bone at time `t`: translation, rotation and scale.
 #[derive(Debug, Clone, Copy, Default)]
@@ -54,15 +54,135 @@ impl BonePose {
 /// track does not drive, are filled from [`BonePose::neutral`]; the caller that knows the bind
 /// pose replaces those with it (see [`sample_bones`], which does exactly that).
 pub fn sample(animation: &Animation, t: f32) -> Vec<BonePose> {
-    let Some(max_bone) = animation.tracks.iter().map(|track| track.bone).max() else {
+    let max_bone = animation
+        .tracks
+        .iter()
+        .map(|track| track.bone)
+        .chain(animation.muscle_tracks.iter().map(|track| track.bone))
+        .chain(animation.root_track.iter().map(|track| track.bone))
+        .max();
+    let Some(max_bone) = max_bone else {
         return Vec::new();
     };
     let mut poses = vec![BonePose::neutral(); max_bone as usize + 1];
+    apply_humanoid(animation, t, &mut poses);
     for track in &animation.tracks {
         let idx = track.bone as usize;
         poses[idx] = sample_track(track, t, poses[idx]);
     }
     poses
+}
+
+/// Apply a clip's humanoid pose — muscle tracks, then the root-motion
+/// track — over `poses` (the bind pose, or neutral). A muscle track
+/// replaces its bone's rotation outright (the axes encode the bone's
+/// full local rotation for the muscle values, reference pose
+/// included); the root track replaces the hips' whole local transform.
+/// Generic Transform tracks are applied after this by the caller, so a
+/// generic curve on a humanoid bone wins over the muscle/root pose for
+/// the axes it drives — the same order Unity applies a clip's generic
+/// bindings over its humanoid pose.
+fn apply_humanoid(animation: &Animation, t: f32, poses: &mut [BonePose]) {
+    for track in &animation.muscle_tracks {
+        if let Some(pose) = poses.get_mut(track.bone as usize) {
+            pose.rotation = sample_muscle_track(track, t);
+        }
+    }
+    if let Some(track) = &animation.root_track {
+        if let Some(pose) = poses.get_mut(track.bone as usize) {
+            *pose = sample_root_track(track, t, *pose);
+        }
+    }
+}
+
+/// Sample one muscle track at time `t`: the bone's local rotation for
+/// the muscle values then, through the track's avatar axes
+/// (`pre * (qy * qz * qx) * post^-1`; see
+/// [`unity_render_core::model::MuscleTrack`]). An axis the clip does
+/// not drive has muscle value 0.
+pub fn sample_muscle_track(track: &MuscleTrack, t: f32) -> [f32; 4] {
+    let axis_quat = |axis: usize| {
+        let value = sample_curve(&track.curves[axis], t).unwrap_or(0.0);
+        let angle = if value >= 0.0 {
+            value * track.limit_max[axis]
+        } else {
+            value * -track.limit_min[axis]
+        } * track.sign[axis];
+        let (sin, cos) = (angle * 0.5).sin_cos();
+        match axis {
+            0 => [sin, 0.0, 0.0, cos],
+            1 => [0.0, sin, 0.0, cos],
+            _ => [0.0, 0.0, sin, cos],
+        }
+    };
+    let dof = quat_mul(quat_mul(axis_quat(1), axis_quat(2)), axis_quat(0));
+    let q = quat_mul(
+        quat_mul(track.pre_rotation, dof),
+        quat_inverse(track.post_rotation),
+    );
+    let norm = q.iter().map(|v| v * v).sum::<f32>().sqrt();
+    if norm > 1e-6 && norm.is_finite() {
+        q.map(|v| v / norm)
+    } else {
+        [0.0, 0.0, 0.0, 1.0]
+    }
+}
+
+/// Sample the root-motion track at time `t` over `base` (the hips'
+/// bind pose): the hips' local pose for the root position/rotation
+/// then, through the loader's calibration (see
+/// [`unity_render_core::model::RootTrack`]). The reference root pose —
+/// position `(0, 1, 0)`, identity rotation — reproduces `base` when
+/// the track was calibrated against it; an undriven axis keeps the
+/// reference value.
+pub fn sample_root_track(track: &RootTrack, t: f32, base: BonePose) -> BonePose {
+    let position = [0, 1, 2].map(|axis| {
+        sample_curve(&track.position[axis], t).unwrap_or(if axis == 1 { 1.0 } else { 0.0 })
+            * track.scale
+    });
+    let mut rotation = [0.0, 0.0, 0.0, 1.0];
+    for axis in 0..4 {
+        if let Some(value) = sample_curve(&track.rotation[axis], t) {
+            rotation[axis] = value;
+        }
+    }
+    let norm = rotation.iter().map(|v| v * v).sum::<f32>().sqrt();
+    if norm <= 1e-6 || !norm.is_finite() {
+        return base;
+    }
+    let rotation = rotation.map(|v| v / norm);
+    let root = Mat4::from_trs(position, rotation, [1.0; 3]);
+    let local = Mat4(track.to_local)
+        .mul(&root)
+        .mul(&Mat4(track.bind_offset));
+    BonePose::from_matrix(&local)
+}
+
+/// Hamilton product `a * b` (apply `b` first, then `a`).
+fn quat_mul(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    let [ax, ay, az, aw] = a;
+    let [bx, by, bz, bw] = b;
+    [
+        aw * bx + ax * bw + ay * bz - az * by,
+        aw * by - ax * bz + ay * bw + az * bx,
+        aw * bz + ax * by - ay * bx + az * bw,
+        aw * bw - ax * bx - ay * by - az * bz,
+    ]
+}
+
+/// The inverse of a quaternion (conjugate over squared length;
+/// identity for a degenerate one).
+fn quat_inverse(q: [f32; 4]) -> [f32; 4] {
+    let norm_sq = q.iter().map(|v| v * v).sum::<f32>();
+    if norm_sq <= 1e-12 {
+        return [0.0, 0.0, 0.0, 1.0];
+    }
+    [
+        -q[0] / norm_sq,
+        -q[1] / norm_sq,
+        -q[2] / norm_sq,
+        q[3] / norm_sq,
+    ]
 }
 
 /// Sample `animation` at time `t` into one pose per bone of `bones`, filling bones (and axes)
@@ -73,6 +193,7 @@ pub fn sample_bones(animation: &Animation, t: f32, bones: &[Bone]) -> Vec<BonePo
         .iter()
         .map(|b| BonePose::from_matrix(&Mat4(b.bind_local)))
         .collect();
+    apply_humanoid(animation, t, &mut poses);
     for track in &animation.tracks {
         if let Some(pose) = poses.get_mut(track.bone as usize) {
             *pose = sample_track(track, t, *pose);
@@ -238,6 +359,7 @@ mod tests {
             length: 1.0,
             tracks: Vec::new(),
             blend_shape_tracks: vec![smile()],
+            ..Default::default()
         };
         // Channel 0 keeps its authored weight; channel 1 is driven.
         let mut weights = vec![25.0];
@@ -292,6 +414,7 @@ mod tests {
                 scale: Default::default(),
             }],
             blend_shape_tracks: Vec::new(),
+            ..Default::default()
         };
         let bones = [bone([1.0, 0.0, 0.0]), bone([0.0, 0.5, 0.0])];
 
@@ -333,5 +456,93 @@ mod tests {
         assert!((poses[0].rotation[3] - half).abs() < 1e-6);
         // No tracks at all samples to nothing.
         assert!(sample(&Animation::default(), 0.0).is_empty());
+    }
+
+    /// A muscle track with identity axes: axis 2 (flexion) limit
+    /// -60..100 degrees, sign -1, driven by `curve`.
+    fn muscle_track(bone: u32, curve: Vec<CurveKey>) -> MuscleTrack {
+        MuscleTrack {
+            bone,
+            curves: [Vec::new(), Vec::new(), curve],
+            sign: [1.0, 1.0, -1.0],
+            limit_min: [0.0, 0.0, -60.0f32.to_radians()],
+            limit_max: [0.0, 0.0, 100.0f32.to_radians()],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn muscle_pose_follows_its_curves_over_time() {
+        // Flexion muscle 0 -> 1 over the first second: the bone rotates
+        // from the reference pose to -100 degrees about z (limit max,
+        // sign flipped), and an undriven bone keeps its bind pose.
+        let animation = Animation {
+            muscle_tracks: vec![muscle_track(1, ramp(0.0, 1.0))],
+            ..Default::default()
+        };
+        let bones = [bone([1.0, 0.0, 0.0]), bone([0.0, 0.5, 0.0])];
+
+        let start = sample_bones(&animation, 0.0, &bones);
+        assert!((start[1].rotation[3] - 1.0).abs() < 1e-6);
+        assert_eq!(start[0].translation, [1.0, 0.0, 0.0]);
+
+        let end = sample_bones(&animation, 1.0, &bones);
+        let half_angle = (-100.0f32.to_radians() * 0.5).sin_cos();
+        assert!(
+            (end[1].rotation[2] - half_angle.0).abs() < 1e-5,
+            "{:?}",
+            end[1].rotation
+        );
+        assert!((end[1].rotation[3] - half_angle.1).abs() < 1e-5);
+        // The muscle track replaces rotation only: position and scale
+        // stay at the bind pose.
+        assert_eq!(end[1].translation, [0.0, 0.5, 0.0]);
+        assert_eq!(end[1].scale, [2.0, 2.0, 2.0]);
+
+        // Halfway is between, and past the end clamps.
+        let mid = sample_bones(&animation, 0.5, &bones);
+        assert!(mid[1].rotation[2] < 0.0 && mid[1].rotation[2] > end[1].rotation[2]);
+        let past = sample_bones(&animation, 5.0, &bones);
+        assert_eq!(past[1].rotation, end[1].rotation);
+    }
+
+    #[test]
+    fn generic_track_wins_over_the_muscle_pose() {
+        // The same bone driven by a muscle track and a generic Euler
+        // track: the generic curve's rotation is what samples.
+        let animation = Animation {
+            tracks: vec![BoneTrack {
+                bone: 0,
+                euler: [Vec::new(), ramp(0.0, 90.0), Vec::new()],
+                ..Default::default()
+            }],
+            muscle_tracks: vec![muscle_track(0, ramp(0.0, 1.0))],
+            ..Default::default()
+        };
+        let poses = sample(&animation, 1.0);
+        let half = std::f32::consts::FRAC_1_SQRT_2;
+        assert!((poses[0].rotation[1] - half).abs() < 1e-6);
+        assert!(poses[0].rotation[2].abs() < 1e-6);
+    }
+
+    #[test]
+    fn root_track_moves_the_hips_from_the_reference_pose() {
+        // Identity calibration with scale 2: the reference root pose
+        // (0, 1, 0) puts the hips at y = 2, and the position curve
+        // lowering the root to y = 0.5 (crouching) halves that.
+        let animation = Animation {
+            root_track: Some(RootTrack {
+                bone: 0,
+                position: [Vec::new(), ramp(1.0, 0.5), Vec::new()],
+                scale: 2.0,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let bones = [bone([0.0, 2.0, 0.0])];
+        let start = sample_bones(&animation, 0.0, &bones);
+        assert!((start[0].translation[1] - 2.0).abs() < 1e-6);
+        let end = sample_bones(&animation, 1.0, &bones);
+        assert!((end[0].translation[1] - 1.0).abs() < 1e-6);
     }
 }

@@ -45,8 +45,8 @@ pub use model::{
     Animation, BlendFactor, BlendOp, BlendShape, BlendShapeDelta, BlendShapeFrame, BlendShapeKey,
     BlendShapeTrack, BlendState, Bone, BoneTrack, CullMode, CurveKey, DepthCompare,
     LightmapAssignment, LodAssignment, Material, MaterialProperty, MaterialPropertyValue,
-    PassRenderState, RealShaderPass, RenderLayer, RenderMesh, RenderScene, ShaderFamily, SubMesh,
-    Texture,
+    MuscleTrack, PassRenderState, RealShaderPass, RenderLayer, RenderMesh, RenderScene,
+    ShaderFamily, SubMesh, Texture,
 };
 pub use primitives::Primitive;
 // The canvas data model stays here (the loaded scene owns it); the per-frame evaluation over it —

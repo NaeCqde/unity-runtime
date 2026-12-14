@@ -59,7 +59,9 @@ use crate::model::RenderScene;
 #[cfg(feature = "textures")]
 use crate::model::Texture;
 #[cfg(feature = "animation")]
-use crate::model::{Animation, BlendShapeKey, BlendShapeTrack, BoneTrack, CurveKey};
+use crate::model::{
+    Animation, BlendShapeKey, BlendShapeTrack, BoneTrack, CurveKey, MuscleTrack, RootTrack,
+};
 #[cfg(feature = "bundle")]
 use crate::model::{
     BlendShape, BlendShapeDelta, BlendShapeFrame, Bone, Material as RenderMaterial, RenderLayer,
@@ -1257,17 +1259,23 @@ fn add_texture(
 /// to every mesh with bones (the common avatar case: one skeleton) and to any mesh it drives
 /// blend shapes on, with only that mesh's own bone and blend-shape tracks.
 ///
-/// Humanoid muscle curves (Animator bindings whose attribute is a muscle index) are not
-/// decoded yet: they need the Avatar's humanoid mapping and muscle limits to turn into bone
-/// rotations, so a humanoid clip currently contributes only its generic Transform and
-/// blend-shape curves.
+/// A humanoid clip's Animator bindings (customType 8) decode against the bundle's Avatar:
+/// muscle curves (attribute 42..=136) group onto the human bones they rotate, carrying the
+/// avatar axes that turn them into local rotations, and the root-motion curves
+/// (attribute 7..=13) resolve onto the hips bone with a calibration that reproduces the
+/// bind pose at the reference root pose. The IK-goal curves (attribute 14..=41) are not
+/// applied — there is no IK solver to feed yet — and a generic Transform track on a
+/// humanoid bone wins over its muscle/root pose at sample time.
 #[cfg(feature = "animation")]
 fn add_animations(
     resolver: &Resolver<'_>,
-    _scene: &Scene,
+    scene: &Scene,
     out: &mut RenderScene,
     mesh_anim_paths: &[Option<String>],
 ) {
+    // The avatar a humanoid clip's muscle and root curves decode
+    // against, when the bundle carries one.
+    let rig = humanoid_rig(resolver);
     // Each mesh's bones' path hashes (exact, then every suffix), computed
     // once: a clip's Transform bindings resolve against them per mesh.
     let bone_hashes: Vec<Vec<(u32, Vec<u32>)>> = out
@@ -1286,6 +1294,7 @@ fn add_animations(
             Err(_) => continue,
         };
         let decoded = decode_bone_tracks(&clip);
+        let humanoid = rig.as_ref().map(|rig| decode_humanoid(&clip, rig));
         let blend_tracks = blend_shape_tracks(&clip, out, mesh_anim_paths);
         for (mesh_idx, mesh) in out.meshes.iter_mut().enumerate() {
             let blend = blend_tracks.get(mesh_idx).cloned().unwrap_or_default();
@@ -1293,10 +1302,19 @@ fn add_animations(
                 continue;
             }
             let tracks = resolve_bone_tracks(&decoded, mesh, &bone_hashes[mesh_idx]);
+            let (muscle_tracks, root_track) = match (&rig, &humanoid) {
+                (Some(rig), Some(humanoid)) => (
+                    resolve_muscle_tracks(humanoid, mesh),
+                    resolve_root_track(humanoid, rig, scene, mesh),
+                ),
+                _ => (Vec::new(), None),
+            };
             mesh.animations.push(Animation {
                 name: clip.name.clone(),
                 length: clip_length(&clip),
                 tracks,
+                muscle_tracks,
+                root_track,
                 blend_shape_tracks: blend,
             });
         }
@@ -1589,6 +1607,275 @@ fn resolve_bone_tracks(
         }
     }
     tracks
+}
+
+/// One human bone of the bundle's avatar, as muscle decoding needs it:
+/// where it sits, which slot it is, and the axes that turn its muscle
+/// values into a local rotation.
+#[cfg(feature = "animation")]
+struct HumanoidRigBone {
+    path: String,
+    human_name: String,
+    pre_rotation: [f32; 4],
+    post_rotation: [f32; 4],
+    sign: [f32; 3],
+    limit_min: [f32; 3],
+    limit_max: [f32; 3],
+}
+
+/// The bundle's humanoid rig: the avatar's human bones and its human
+/// scale (the unit a clip's root-motion position is measured in).
+#[cfg(feature = "animation")]
+struct HumanoidRig {
+    bones: Vec<HumanoidRigBone>,
+    scale: f32,
+    hips_path: Option<String>,
+}
+
+/// The humanoid rig of the bundle's avatar: the one an `Animator`
+/// references, or the first `Avatar` in the bundle when no Animator
+/// names one. `None` when the bundle has no avatar or its human
+/// skeleton carries no axes (a generic rig), in which case humanoid
+/// bindings have nothing to decode against.
+#[cfg(feature = "animation")]
+fn humanoid_rig(resolver: &Resolver<'_>) -> Option<HumanoidRig> {
+    use unity_asset_model::classes::{animator::Animator, avatar::Avatar};
+
+    let avatar = resolver
+        .of_class(ids::ANIMATOR)
+        .iter()
+        .find_map(|obj| {
+            let animator = obj.typed::<Animator>().ok()?;
+            if animator.avatar.is_null() {
+                return None;
+            }
+            resolver
+                .resolve_opt(obj.file_index, animator.avatar)
+                .and_then(|avatar| avatar.typed::<Avatar>().ok())
+        })
+        .or_else(|| {
+            resolver
+                .of_class(ids::AVATAR)
+                .iter()
+                .find_map(|obj| obj.typed::<Avatar>().ok())
+        })?;
+    let bones: Vec<HumanoidRigBone> = avatar
+        .humanoid_bones()
+        .into_iter()
+        .filter_map(|bone| {
+            let (path, human_name, axes) = (bone.path?, bone.human_name?, bone.axes?);
+            Some(HumanoidRigBone {
+                path: path.to_owned(),
+                human_name: human_name.to_owned(),
+                pre_rotation: [axes.pre_q.x, axes.pre_q.y, axes.pre_q.z, axes.pre_q.w],
+                post_rotation: [axes.post_q.x, axes.post_q.y, axes.post_q.z, axes.post_q.w],
+                sign: axes.sgn.to_array(),
+                limit_min: axes.limit.min.to_array(),
+                limit_max: axes.limit.max.to_array(),
+            })
+        })
+        .collect();
+    if bones.is_empty() {
+        return None;
+    }
+    let hips_path = bones
+        .iter()
+        .find(|bone| bone.human_name == "Hips")
+        .map(|bone| bone.path.clone());
+    Some(HumanoidRig {
+        bones,
+        scale: avatar.avatar.human.scale,
+        hips_path,
+    })
+}
+
+/// One decoded muscle track before it is assigned to a mesh's bone: the
+/// human bone's animation path and its track, with `track.bone` unset.
+#[cfg(feature = "animation")]
+struct DecodedMuscleTrack {
+    path: String,
+    track: MuscleTrack,
+}
+
+/// A clip's decoded humanoid curves before they are assigned to a
+/// mesh's bones.
+#[cfg(feature = "animation")]
+#[derive(Default)]
+struct DecodedHumanoid {
+    muscle: Vec<DecodedMuscleTrack>,
+    root_position: [Vec<CurveKey>; 3],
+    root_rotation: [Vec<CurveKey>; 4],
+}
+
+#[cfg(feature = "animation")]
+impl DecodedHumanoid {
+    fn has_root(&self) -> bool {
+        self.root_position.iter().any(|curve| !curve.is_empty())
+            || self.root_rotation.iter().any(|curve| !curve.is_empty())
+    }
+}
+
+/// Decode a clip's humanoid bindings against `rig`: muscle curves
+/// grouped onto the human bone each muscle rotates (with that bone's
+/// avatar axes), and the root-motion position/rotation curves. IK-goal
+/// curves are skipped (no IK solver yet); a legacy clip has no
+/// humanoid bindings.
+#[cfg(feature = "animation")]
+fn decode_humanoid(clip: &AnimationClip, rig: &HumanoidRig) -> DecodedHumanoid {
+    use unity_asset_model::classes::animation_clip::HumanoidValue;
+    use unity_asset_model::classes::humanoid::muscle;
+
+    let mut decoded = DecodedHumanoid::default();
+    if clip.legacy {
+        return decoded;
+    }
+    let humanoid_bindings: Vec<_> = clip
+        .curve_ranges()
+        .into_iter()
+        .filter_map(|(binding, range)| binding.humanoid_value().map(|value| (value, range)))
+        .collect();
+    if humanoid_bindings.is_empty() {
+        return decoded;
+    }
+    let Ok(curves) = clip.muscle.clip.curves() else {
+        return decoded;
+    };
+    for (value, range) in humanoid_bindings {
+        let Some(curve) = curves.get(range.start) else {
+            continue;
+        };
+        let keys = sampled_curve_keys(curve, clip.muscle.start_time, clip.muscle.stop_time);
+        match value {
+            HumanoidValue::RootPosition(axis) => decoded.root_position[axis] = keys,
+            HumanoidValue::RootRotation(axis) => decoded.root_rotation[axis] = keys,
+            HumanoidValue::IkGoal { .. } => {}
+            HumanoidValue::Muscle(index) => {
+                let Some(def) = muscle(index) else { continue };
+                let Some(bone) = rig
+                    .bones
+                    .iter()
+                    .find(|bone| bone.human_name == def.human_name)
+                else {
+                    continue;
+                };
+                let entry = match decoded
+                    .muscle
+                    .iter_mut()
+                    .find(|entry| entry.path == bone.path)
+                {
+                    Some(entry) => entry,
+                    None => {
+                        decoded.muscle.push(DecodedMuscleTrack {
+                            path: bone.path.clone(),
+                            track: MuscleTrack {
+                                pre_rotation: bone.pre_rotation,
+                                post_rotation: bone.post_rotation,
+                                sign: bone.sign,
+                                limit_min: bone.limit_min,
+                                limit_max: bone.limit_max,
+                                ..Default::default()
+                            },
+                        });
+                        decoded.muscle.last_mut().expect("just pushed")
+                    }
+                };
+                entry.track.curves[def.axis] = keys;
+            }
+        }
+    }
+    decoded.muscle.retain(|entry| !entry.track.is_empty());
+    decoded
+}
+
+/// The bones of `mesh` at animation `path`: every exact match, or the
+/// unique suffix match (the path relative to a nested Animator root)
+/// when there is no exact one — the same rule generic Transform tracks
+/// resolve by.
+#[cfg(feature = "animation")]
+fn bones_at_path(mesh: &RenderMesh, path: &str) -> Vec<usize> {
+    let exact: Vec<usize> = mesh
+        .bones
+        .iter()
+        .enumerate()
+        .filter(|(_, bone)| bone.path == path)
+        .map(|(i, _)| i)
+        .collect();
+    if !exact.is_empty() {
+        return exact;
+    }
+    let suffix: Vec<usize> = mesh
+        .bones
+        .iter()
+        .enumerate()
+        .filter(|(_, bone)| {
+            !path.is_empty()
+                && bone
+                    .path
+                    .strip_suffix(path)
+                    .is_some_and(|head| head.ends_with('/'))
+        })
+        .map(|(i, _)| i)
+        .collect();
+    if suffix.len() == 1 {
+        suffix
+    } else {
+        Vec::new()
+    }
+}
+
+/// Attach decoded muscle tracks to `mesh`'s bones by animation path.
+#[cfg(feature = "animation")]
+fn resolve_muscle_tracks(decoded: &DecodedHumanoid, mesh: &RenderMesh) -> Vec<MuscleTrack> {
+    let mut tracks = Vec::new();
+    for entry in &decoded.muscle {
+        for bone in bones_at_path(mesh, &entry.path) {
+            tracks.push(MuscleTrack {
+                bone: bone as u32,
+                ..entry.track.clone()
+            });
+        }
+    }
+    tracks
+}
+
+/// Resolve a clip's root-motion curves onto `mesh`'s hips bone,
+/// calibrated so the reference root pose (position `(0, 1, 0)`,
+/// identity rotation) reproduces the hips' bind pose: `to_local` is
+/// the inverse of the hips parent's bind world matrix (from the scene
+/// hierarchy) and `bind_offset` the hips bind world matrix relative to
+/// the reference root pose. `None` when the clip has no root curves,
+/// the avatar has no hips or no usable human scale, or the mesh does
+/// not skin the hips bone.
+#[cfg(feature = "animation")]
+fn resolve_root_track(
+    decoded: &DecodedHumanoid,
+    rig: &HumanoidRig,
+    scene: &Scene,
+    mesh: &RenderMesh,
+) -> Option<RootTrack> {
+    if !decoded.has_root() || !(rig.scale > 0.0 && rig.scale.is_finite()) {
+        return None;
+    }
+    let hips_path = rig.hips_path.as_deref()?;
+    let bone = *bones_at_path(mesh, hips_path).first()?;
+    let node = scene
+        .nodes
+        .iter()
+        .find(|node| node.anim_path == mesh.bones[bone].path)?;
+    let parent_world = node
+        .parent
+        .map(|parent| Mat4(scene.nodes[parent].world_matrix.m))
+        .unwrap_or_else(Mat4::identity);
+    let hips_world = Mat4(node.world_matrix.m);
+    let reference = Mat4::from_trs([0.0, rig.scale, 0.0], [0.0, 0.0, 0.0, 1.0], [1.0; 3]);
+    Some(RootTrack {
+        bone: bone as u32,
+        position: decoded.root_position.clone(),
+        rotation: decoded.root_rotation.clone(),
+        scale: rig.scale,
+        to_local: parent_world.inverse().0,
+        bind_offset: reference.inverse().mul(&hips_world).0,
+    })
 }
 
 /// One blend-shape curve of a clip before it is assigned to a mesh: the
@@ -4448,5 +4735,79 @@ mod tests {
             })
         });
         assert!(moves, "a wing rotation curve changes over the clip");
+
+        // Humanoid clips decode against the avatar: the T-pose proxy
+        // clip's muscle bindings group onto the human bones the mesh
+        // skins, with a root-motion track on the hips.
+        let tpose = scene
+            .meshes
+            .iter()
+            .flat_map(|mesh| mesh.animations.iter().map(move |clip| (mesh, clip)))
+            .filter(|(_, clip)| clip.name == "proxy_tpose")
+            .max_by_key(|(_, clip)| clip.muscle_tracks.len())
+            .expect("the tpose clip is attached to a mesh");
+        let (mesh, clip) = tpose;
+        assert!(
+            clip.muscle_tracks.len() >= 40,
+            "tpose muscle tracks: {}",
+            clip.muscle_tracks.len()
+        );
+        for track in &clip.muscle_tracks {
+            assert!(!track.is_empty());
+            assert!((track.bone as usize) < mesh.bones.len());
+        }
+        let root = clip.root_track.as_ref().expect("tpose root track");
+        assert!(
+            mesh.bones[root.bone as usize].path.ends_with("Hips"),
+            "root bone path {}",
+            mesh.bones[root.bone as usize].path
+        );
+        assert!(root.scale > 0.0);
+
+        // A hand-pose clip drives only finger muscles, and they land on
+        // the finger bones.
+        let thumbs_up = scene
+            .meshes
+            .iter()
+            .flat_map(|mesh| mesh.animations.iter().map(move |clip| (mesh, clip)))
+            .filter(|(_, clip)| clip.name == "Set5_Hands_ThumbsUp")
+            .max_by_key(|(_, clip)| clip.muscle_tracks.len())
+            .expect("the thumbs-up clip is attached to a mesh");
+        let (mesh, clip) = thumbs_up;
+        assert!(
+            clip.muscle_tracks.len() >= 20,
+            "thumbs-up muscle tracks: {}",
+            clip.muscle_tracks.len()
+        );
+        assert!(clip.muscle_tracks.iter().all(|track| {
+            let path = &mesh.bones[track.bone as usize].path;
+            path.contains("proximal") || path.contains("intermediate") || path.contains("distal")
+        }));
+
+        // Some humanoid clip in the bundle actually animates: a muscle
+        // curve whose value changes over the clip's length, so sampling
+        // it at two times gives two poses.
+        let animated = scene
+            .meshes
+            .iter()
+            .flat_map(|mesh| mesh.animations.iter())
+            .find(|clip| {
+                clip.length > 0.1
+                    && clip.muscle_tracks.iter().any(|track| {
+                        track.curves.iter().any(|curve| {
+                            curve.len() > 1
+                                && curve
+                                    .iter()
+                                    .any(|key| (key.coeff[3] - curve[0].coeff[3]).abs() > 0.1)
+                        })
+                    })
+            })
+            .expect("a humanoid clip with a moving muscle curve");
+        eprintln!(
+            "animated humanoid clip {:?} length {} muscle tracks {}",
+            animated.name,
+            animated.length,
+            animated.muscle_tracks.len()
+        );
     }
 }
