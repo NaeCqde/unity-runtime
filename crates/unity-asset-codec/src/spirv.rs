@@ -10,8 +10,8 @@
 //! identifies and slices modules, so it stays dependency-free.
 //!
 //! Note that Unity may also store Vulkan programs SMOL-V-encoded instead of raw. Those
-//! segments contain no SPIR-V magic and are reported by callers as unclassified; a
-//! SMOL-V decoder is deliberately not part of this module yet.
+//! segments contain no SPIR-V magic; [`crate::smolv`] decodes them into the module
+//! this module would have sliced out.
 
 /// The SPIR-V magic word, as stored little-endian at the start of a module.
 pub const MAGIC: u32 = 0x0723_0203;

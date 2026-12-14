@@ -2,6 +2,8 @@
 
 ## 次の版
 
+- SMOL-V デコーダを足した: `unity-asset-codec` の `smolv`(符号化版 1 と、Unity 2017-2020 の 2016-08-31 規則を含む版 0 の両規則。版 0 はヘッダで判別できないので両方試し、宣言サイズちょうどに解けて SPIR-V モジュールとして歩け、全 id が bound 内に収まる方だけを採る)。`Shader::extracted_programs_from_bytes` は SMOL-V プログラムを SPIR-V に解いて `BytecodeKind::SpirV` として供給するので、Vulkan バンドルでも本物経路がそのまま使える(以前は未分類だった)
+
 - Shader の player 形式を実バンドルに合わせて読めるようにした: `m_PlayerSubPrograms`(プラットフォーム別グループを平坦化、`SubProgramInfo::is_player`)、`m_Platforms` のバイト配列、レンダーステートの実フィールド名(`rtBlend0`/`zTest`/`zWrite`/`culling`/`offsetFactor` 等、定数は名前 `"<noninit>"`)、タグの `m_Tags.tags`。プログラム抽出はセグメント先頭の sub-blob 表(個数+(offset,length) の三つ組でセグメントを敷き詰める)を解釈し、`ExtractedProgram::blob_index` に `m_BlobIndex` に対応する sub-blob 番号を入れる(パラメータ blob とプログラム blob が混在する)。プログラム表の探索は `m_ParsedForm` の後ろにある実レイアウトに合わせ、4 バイト刻みで本文全体を走査する
 
 - Shader パスのレンダーステートの型付き読み取りを足した(`PassInfo::render_state` / `tag`): `m_RtBlend[0]`(blend op・src/dst・alpha 側・color mask)、`m_ZTest`、`m_ZWrite`、`m_Culling`、`m_Offset`、`m_AlphaToMask`、タグ。動的な `[ _Property ]` 値と `m_ZWrite` の `-1`(既定)は定数として読まず `None` にする。ステンシルは raw に残る

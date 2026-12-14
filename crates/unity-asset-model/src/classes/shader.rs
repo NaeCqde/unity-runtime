@@ -17,7 +17,7 @@ use crate::fields::{
 use crate::object::Class;
 use anyhow::{anyhow, Result};
 use unity_asset_codec::dxbc::{find_containers, Program};
-use unity_asset_codec::spirv;
+use unity_asset_codec::{smolv, spirv};
 use unity_asset_io::compression::{self, Compression};
 use unity_asset_io::Val;
 
@@ -981,7 +981,9 @@ impl Shader {
 /// the bytes themselves rather than by trusting a platform enum value.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BytecodeKind {
-    /// A raw SPIR-V module (Vulkan): the real-shader path's input.
+    /// A SPIR-V module (Vulkan): the real-shader path's input. Stored raw, or
+    /// SMOL-V-encoded and decoded during extraction; either way
+    /// [`ExtractedProgram::bytes`] holds the module itself.
     SpirV {
         /// `(major, minor)` SPIR-V version.
         version: (u32, u32),
@@ -992,7 +994,7 @@ pub enum BytecodeKind {
     Dxbc,
     /// Shader source text (GLSL / Metal), as stored for those APIs.
     SourceText,
-    /// Anything else: SMOL-V-encoded SPIR-V, console bytecode, parameter blobs, ...
+    /// Anything else: console bytecode, parameter blobs, ...
     /// Kept, not dropped, so a caller can count and report what it could not use.
     Unknown,
 }
@@ -1016,13 +1018,14 @@ pub struct ExtractedProgram {
     pub offset_in_segment: usize,
     /// What the bytes are.
     pub kind: BytecodeKind,
-    /// The program bytes, exactly: for SPIR-V the whole module, for DXBC the whole
-    /// container, for source text / unknown the whole segment.
+    /// The program bytes, exactly: for SPIR-V the whole module (decoded first when
+    /// it was stored SMOL-V-encoded), for DXBC the whole container, for source
+    /// text / unknown the whole segment.
     pub bytes: Vec<u8>,
 }
 
 impl ExtractedProgram {
-    /// Whether this is a raw SPIR-V module the real-shader path can transpile.
+    /// Whether this is a SPIR-V module the real-shader path can transpile.
     pub fn is_spirv(&self) -> bool {
         matches!(self.kind, BytecodeKind::SpirV { .. })
     }
@@ -1078,11 +1081,12 @@ impl Shader {
     ///
     /// The body layout and table location are the same as
     /// [`Shader::programs_from_bytes`]. Each decompressed segment is scanned for SPIR-V
-    /// modules and DXBC containers (both can sit behind a Unity-side prefix); a segment
-    /// holding neither is returned whole as [`BytecodeKind::SourceText`] when it is
-    /// shader source and [`BytecodeKind::Unknown`] otherwise — SMOL-V-encoded Vulkan
-    /// programs land in `Unknown` until a SMOL-V decoder exists, which is exactly the
-    /// signal a renderer needs to fall back to its reproduction path for that material.
+    /// modules, SMOL-V programs (decoded to the SPIR-V module they encode, since
+    /// Unity stores Vulkan programs that way) and DXBC containers — all three can sit
+    /// behind a Unity-side prefix. A segment holding none of them is returned whole as
+    /// [`BytecodeKind::SourceText`] when it is shader source and
+    /// [`BytecodeKind::Unknown`] otherwise, which is exactly the signal a renderer
+    /// needs to fall back to its reproduction path for that material.
     pub fn extracted_programs_from_bytes(body: &[u8]) -> Result<Vec<ExtractedProgram>> {
         let tables = find_tables(body)
             .ok_or_else(|| anyhow!("Shader body has no compressed program tables"))?;
@@ -1130,6 +1134,20 @@ impl Shader {
                         Err(_) => at = start + 4,
                     }
                 }
+                for program in smolv::find_programs(blob) {
+                    found = true;
+                    out.push(ExtractedProgram {
+                        platform_row: row,
+                        segment_index: segment,
+                        blob_index,
+                        offset_in_segment: blob_start + program.offset,
+                        kind: BytecodeKind::SpirV {
+                            version: program.header.version_major_minor(),
+                            bound: program.header.bound,
+                        },
+                        bytes: program.spirv,
+                    });
+                }
                 if !found {
                     out.push(ExtractedProgram {
                         platform_row: row,
@@ -1149,7 +1167,8 @@ impl Shader {
         Ok(out)
     }
 
-    /// Only the raw SPIR-V programs of a Shader body: the real-shader path's candidates.
+    /// Only the SPIR-V programs of a Shader body (SMOL-V ones decoded): the
+    /// real-shader path's candidates.
     pub fn spirv_programs_from_bytes(body: &[u8]) -> Result<Vec<ExtractedProgram>> {
         Ok(Self::extracted_programs_from_bytes(body)?
             .into_iter()
@@ -1340,7 +1359,7 @@ mod tests {
     #[test]
     fn extracts_spirv_and_classifies_the_other_segments() {
         // Two platform rows: row 0 a SPIR-V segment behind a prefix, row 1 GLSL text
-        // and an unclassified (e.g. SMOL-V) segment.
+        // and an unclassified segment.
         let module = spirv_module();
         let mut spirv_segment = vec![0u8; 8];
         spirv_segment.extend_from_slice(&module);
@@ -1395,6 +1414,44 @@ mod tests {
         let spirv_only = Shader::spirv_programs_from_bytes(&b).expect("spirv");
         assert_eq!(spirv_only.len(), 1);
         assert!(spirv_only[0].is_spirv());
+    }
+
+    #[test]
+    fn extracts_a_smolv_program_as_spirv() {
+        // `spirv_module()` SMOL-V-encoded (encoding version 1), behind a prefix:
+        // extraction decodes it and classifies it as the SPIR-V module it encodes,
+        // so the real-shader path never sees the compact form.
+        let encoded: [u8; 35] = [
+            0x4c, 0x4f, 0x4d, 0x53, 0x00, 0x03, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x08, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x34, 0x00, 0x00, 0x00, 0x91, 0x02, 0x01, 0xa0,
+            0x04, 0x00, 0x01, 0xaf, 0x0e, 0x05, 0x04,
+        ];
+        let mut segment = vec![0u8; 8];
+        segment.extend_from_slice(&encoded);
+        let packed = compression::compress(&segment, Compression::Lz4).expect("deflate");
+        let mut b = Vec::new();
+        astr("Hidden/Test", &mut b);
+        b.extend_from_slice(&nested(&[&[0]]));
+        b.extend_from_slice(&nested(&[&[packed.len() as u32]]));
+        b.extend_from_slice(&nested(&[&[segment.len() as u32]]));
+        b.extend_from_slice(&(packed.len() as u32).to_le_bytes());
+        b.extend_from_slice(&packed);
+
+        let programs = Shader::extracted_programs_from_bytes(&b).expect("programs");
+        assert_eq!(programs.len(), 1, "{programs:?}");
+        assert_eq!(programs[0].offset_in_segment, 8);
+        assert_eq!(
+            programs[0].kind,
+            BytecodeKind::SpirV {
+                version: (1, 3),
+                bound: 8
+            }
+        );
+        assert_eq!(programs[0].bytes, spirv_module());
+        assert_eq!(
+            Shader::spirv_programs_from_bytes(&b).expect("spirv").len(),
+            1
+        );
     }
 
     fn sub_program(stage: ShaderStage, blob_index: i64, keyword_indices: &[i64]) -> Val {
