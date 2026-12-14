@@ -151,6 +151,14 @@ struct Cli {
     /// for that feature falls back with a warning instead of failing.
     #[arg(long = "backend", value_name = "FEATURE=CHIP")]
     backends: Vec<String>,
+
+    /// Which GPU renders: `auto` (default, discrete GPU first),
+    /// `dgpu`, `igpu`, an enumeration index, or `name:<substring>`.
+    /// Background compute can go to the other GPU per feature, e.g.
+    /// `--backend hidden-mesh=gpu:igpu`, or split across both with
+    /// `--backend hidden-mesh=gpu:dual`.
+    #[arg(long = "gpu-device", value_name = "DEVICE", default_value = "auto")]
+    gpu_device: String,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -190,8 +198,9 @@ fn main() -> anyhow::Result<()> {
             )
         })?
     };
-    let backends =
+    let mut backends =
         BackendConfig::parse_assignments(&cli.backends).map_err(|e| anyhow::anyhow!(e))?;
+    backends.gpu_device = unity_render_gpu::GpuDeviceSelector::parse(&cli.gpu_device);
     for warning in backends.warnings() {
         eprintln!("unity-render: warning: {warning}");
     }
@@ -227,7 +236,7 @@ fn main() -> anyhow::Result<()> {
     }
 
     if cli.png.is_some() || cli.gif.is_some() {
-        let renderer = Renderer::new()?;
+        let renderer = Renderer::new_with_device(&backends.gpu_device)?;
         renderer.set_quality(quality);
         if let Some(shader) = shader {
             renderer.set_shader_mode(shader);

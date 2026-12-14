@@ -8,6 +8,13 @@
 //! unity-render scene.vrca --backend texture-sr=npu
 //! ```
 //!
+//! A `gpu` chip may name a device after a colon: `gpu:igpu` runs the
+//! feature on integrated graphics (background compute while the
+//! discrete GPU renders), `gpu:dgpu` pins it to the discrete GPU,
+//! `gpu:dual` splits independent work across both, and `gpu:<index>`
+//! or `gpu:name:<substring>` pick one enumerated adapter. The primary
+//! rendering device is chosen separately with `--gpu-device`.
+//!
 //! Every feature defaults to [`Backend::Auto`]. A requested backend that
 //! this build or machine cannot run never crashes the program: it falls
 //! back (see [`BackendConfig::resolve`]) and the caller prints the warning.
@@ -110,11 +117,18 @@ impl BackendFeature {
 }
 
 /// The end user's per-feature backend choices, from `--backend` flags.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct BackendConfig {
     pub hidden_mesh: Backend,
     pub texture_sr: Backend,
     pub skinning: Backend,
+    /// Primary rendering device (`--gpu-device`); `auto` is the
+    /// discrete GPU when present.
+    pub gpu_device: unity_render_gpu::GpuDeviceSelector,
+    /// Per-feature GPU device from `--backend <feature>=gpu:<device>`.
+    pub hidden_mesh_device: Option<unity_render_gpu::GpuDeviceSelector>,
+    pub texture_sr_device: Option<unity_render_gpu::GpuDeviceSelector>,
+    pub skinning_device: Option<unity_render_gpu::GpuDeviceSelector>,
 }
 
 /// The outcome of resolving one feature's requested backend.
@@ -145,6 +159,26 @@ impl BackendConfig {
         }
     }
 
+    pub fn device(&self, feature: BackendFeature) -> Option<&unity_render_gpu::GpuDeviceSelector> {
+        match feature {
+            BackendFeature::HiddenMesh => self.hidden_mesh_device.as_ref(),
+            BackendFeature::TextureSr => self.texture_sr_device.as_ref(),
+            BackendFeature::Skinning => self.skinning_device.as_ref(),
+        }
+    }
+
+    pub fn set_device(
+        &mut self,
+        feature: BackendFeature,
+        device: Option<unity_render_gpu::GpuDeviceSelector>,
+    ) {
+        match feature {
+            BackendFeature::HiddenMesh => self.hidden_mesh_device = device,
+            BackendFeature::TextureSr => self.texture_sr_device = device,
+            BackendFeature::Skinning => self.skinning_device = device,
+        }
+    }
+
     /// Parse repeatable `--backend <feature>=<chip>` values. Later flags
     /// for the same feature win. Unknown features/backends are an error
     /// naming the valid choices.
@@ -166,13 +200,29 @@ impl BackendConfig {
                         .join(", ")
                 )
             })?;
-            let backend = Backend::from_name(backend_name).ok_or_else(|| {
+            let (chip_name, device_name) = match backend_name.split_once(':') {
+                Some((chip, device)) => (chip, Some(device)),
+                None => (backend_name, None),
+            };
+            let backend = Backend::from_name(chip_name).ok_or_else(|| {
                 format!(
-                    "unknown --backend chip {backend_name:?} for {}: use auto, cpu, gpu or npu",
+                    "unknown --backend chip {backend_name:?} for {}: use auto, cpu, gpu or npu, \
+                     optionally gpu:igpu, gpu:dgpu or gpu:dual",
                     feature.as_str()
                 )
             })?;
+            if device_name.is_some() && backend != Backend::Gpu {
+                return Err(format!(
+                    "bad --backend {value:?}: a device after ':' only applies to gpu, \
+                     e.g. --backend {}=gpu:igpu",
+                    feature.as_str()
+                ));
+            }
             config.set(feature, backend);
+            config.set_device(
+                feature,
+                device_name.map(unity_render_gpu::GpuDeviceSelector::parse),
+            );
         }
         Ok(config)
     }
@@ -306,20 +356,50 @@ mod tests {
     }
 
     #[test]
+    fn gpu_device_suffix_parses_per_feature() {
+        use unity_render_gpu::GpuDeviceSelector;
+        let config = parse(&[
+            "hidden-mesh=gpu:igpu",
+            "skinning=gpu:dual",
+            "texture-sr=gpu:name:5080",
+        ])
+        .unwrap();
+        assert_eq!(config.hidden_mesh, Backend::Gpu);
+        assert_eq!(
+            config.hidden_mesh_device,
+            Some(GpuDeviceSelector::Integrated)
+        );
+        assert_eq!(config.skinning_device, Some(GpuDeviceSelector::Dual));
+        assert_eq!(
+            config.texture_sr_device,
+            Some(GpuDeviceSelector::Name("5080".to_string()))
+        );
+        // Plain gpu clears a previous device assignment.
+        let config = parse(&["hidden-mesh=gpu:igpu", "hidden-mesh=gpu"]).unwrap();
+        assert_eq!(config.hidden_mesh_device, None);
+        // A device suffix on a non-GPU chip is a clear error.
+        assert!(parse(&["skinning=cpu:igpu"]).is_err());
+    }
+
+    #[test]
     fn available_requests_run_as_asked() {
         let config = parse(&["hidden-mesh=cpu", "skinning=cpu"]).unwrap();
-        #[cfg(not(feature = "hidden-mesh-close"))]
         assert_eq!(
             config.resolve(BackendFeature::HiddenMesh).used,
             Backend::Cpu
         );
-        #[cfg(feature = "hidden-mesh-close")]
-        assert_eq!(
-            config.resolve(BackendFeature::HiddenMesh).used,
-            Backend::Auto
-        );
         assert_eq!(config.resolve(BackendFeature::Skinning).used, Backend::Cpu);
         assert!(config.warnings().is_empty());
+    }
+}
+
+/// GPU devices hidden-mesh work is assigned to: empty means dual
+/// (split across discrete + integrated when both exist).
+#[cfg(feature = "hidden-mesh-close")]
+pub fn hidden_mesh_devices(config: &BackendConfig) -> Vec<unity_render_gpu::GpuDeviceSelector> {
+    match &config.hidden_mesh_device {
+        Some(device) => vec![device.clone()],
+        None => Vec::new(),
     }
 }
 

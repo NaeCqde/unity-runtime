@@ -372,7 +372,8 @@ impl<H: CustomUiHandler> App<'_, H> {
                 f64::from(self.options.size.1),
             ));
         let window = Arc::new(event_loop.create_window(attributes)?);
-        let (renderer, surface, mut config) = Renderer::for_surface(window.clone())?;
+        let (renderer, surface, mut config) =
+            Renderer::for_surface_with_device(window.clone(), &self.options.backends.gpu_device)?;
         renderer.set_quality(self.quality);
         if let Some(shader) = self.options.shader {
             renderer.set_shader_mode(shader);

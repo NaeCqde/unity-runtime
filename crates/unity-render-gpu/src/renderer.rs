@@ -1330,10 +1330,18 @@ pub struct Renderer {
 
 impl Renderer {
     /// Open a GPU device with no window, for the offscreen path.
+    /// Rendering defaults to the primary device (discrete GPU first).
     pub fn new() -> Result<Self> {
+        Self::new_with_device(&crate::GpuDeviceSelector::Auto)
+    }
+
+    /// Like [`Self::new`], on the selected GPU device
+    /// (`--gpu-device`-style selector; unmatched selectors fall back
+    /// to the primary device with a warning on stderr).
+    pub fn new_with_device(selector: &crate::GpuDeviceSelector) -> Result<Self> {
         let instance =
             wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-        let adapter = request_adapter(&instance, None)?;
+        let adapter = request_adapter(&instance, None, selector)?;
         Self::build(adapter)
     }
 
@@ -1341,10 +1349,21 @@ impl Renderer {
     pub fn for_surface(
         target: impl Into<wgpu::SurfaceTarget<'static>>,
     ) -> Result<(Self, wgpu::Surface<'static>, wgpu::SurfaceConfiguration)> {
+        Self::for_surface_with_device(target, &crate::GpuDeviceSelector::Auto)
+    }
+
+    /// Like [`Self::for_surface`], rendering on the selected GPU
+    /// device. The default keeps rendering on the discrete GPU;
+    /// background compute can be assigned to the iGPU separately
+    /// (see `gpu_devices` and `--backend <feature>=gpu:igpu`).
+    pub fn for_surface_with_device(
+        target: impl Into<wgpu::SurfaceTarget<'static>>,
+        selector: &crate::GpuDeviceSelector,
+    ) -> Result<(Self, wgpu::Surface<'static>, wgpu::SurfaceConfiguration)> {
         let instance =
             wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
         let surface = instance.create_surface(target)?;
-        let adapter = request_adapter(&instance, Some(&surface))?;
+        let adapter = request_adapter(&instance, Some(&surface), selector)?;
         let caps = surface.get_capabilities(&adapter);
         let format = caps
             .formats
@@ -9647,9 +9666,35 @@ impl Renderer {
 fn request_adapter(
     instance: &wgpu::Instance,
     surface: Option<&wgpu::Surface<'_>>,
+    selector: &crate::GpuDeviceSelector,
 ) -> Result<wgpu::Adapter> {
+    // Enumerate so the selector can name a specific device (dGPU for
+    // rendering by default, iGPU only when asked). Surface-compatible
+    // adapters only, when a surface is involved.
+    let adapters = crate::gpu_devices::enumerate_adapters(instance);
+    let usable: Vec<usize> = adapters
+        .iter()
+        .enumerate()
+        .filter(|(_, adapter)| {
+            surface
+                .map(|surface| adapter.is_surface_supported(surface))
+                .unwrap_or(true)
+        })
+        .map(|(index, _)| index)
+        .collect();
+    let infos: Vec<_> = usable
+        .iter()
+        .map(|&index| crate::gpu_devices::adapter_info(index, &adapters[index]))
+        .collect();
+    let (picked, warning) = crate::gpu_devices::resolve_adapter_index(&infos, selector);
+    if let Some(warning) = warning {
+        eprintln!("unity-render: warning: {warning}");
+    }
+    if let Some(index) = picked {
+        return Ok(adapters[index].clone());
+    }
     pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::LowPower,
+        power_preference: wgpu::PowerPreference::HighPerformance,
         compatible_surface: surface,
         force_fallback_adapter: false,
         ..Default::default()

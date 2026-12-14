@@ -32,6 +32,11 @@ use unity_render_core::lightweight::{
 use unity_render_core::model::RenderMesh;
 use wgpu::util::DeviceExt;
 
+use crate::gpu_devices::{
+    adapter_info, dual_adapter_indices, enumerate_adapters, resolve_adapter_index, split_ranges,
+    GpuDeviceSelector,
+};
+
 /// Which engine runs the visibility determination.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum HiddenMeshBackend {
@@ -54,6 +59,9 @@ pub struct HiddenMeshBackendOutcome {
     pub stats: HiddenMeshCloseStats,
     /// The backend that actually ran (`Cpu` or `Gpu`).
     pub backend_used: HiddenMeshBackend,
+    /// GPU adapters that ran chunks, by description; empty on CPU.
+    /// Two entries mean the work was split across both GPUs.
+    pub devices_used: Vec<String>,
     /// Set when the requested backend fell back, saying why.
     pub warning: Option<String>,
 }
@@ -74,6 +82,24 @@ pub fn close_hidden_mesh_with_backend(
     options: HiddenMeshCloseOptions,
     backend: HiddenMeshBackend,
 ) -> HiddenMeshBackendOutcome {
+    close_hidden_mesh_with_devices(mesh, occluders, options, backend, &[])
+}
+
+/// Like [`close_hidden_mesh_with_backend`], with explicit GPU device
+/// assignment. An empty `devices` (or `[Dual]`) splits the ray casting
+/// across discrete + integrated GPUs concurrently when both exist, in
+/// proportion to estimated throughput; one selector pins the work to
+/// that device (background compute on the iGPU while the dGPU renders,
+/// say); several selectors split across exactly those. A selector
+/// matching nothing falls back with a warning; one GPU total is the
+/// plain single-device path.
+pub fn close_hidden_mesh_with_devices(
+    mesh: &mut RenderMesh,
+    occluders: &[&RenderMesh],
+    options: HiddenMeshCloseOptions,
+    backend: HiddenMeshBackend,
+    devices: &[GpuDeviceSelector],
+) -> HiddenMeshBackendOutcome {
     let problem = hidden_mesh_visibility_problem(mesh, occluders, options);
     let work = problem.target_triangles.len() as u64 * problem.occluder_triangles.len() as u64;
     let want_gpu = match backend {
@@ -87,6 +113,7 @@ pub fn close_hidden_mesh_with_backend(
         return HiddenMeshBackendOutcome {
             stats,
             backend_used: HiddenMeshBackend::Cpu,
+            devices_used: Vec::new(),
             warning: Some(
                 "NPU backend is not viable for irregular ray casting (NPUs run dense \
                  tensor inference via CoreML/DirectML/ONNX, with no general compute \
@@ -96,13 +123,14 @@ pub fn close_hidden_mesh_with_backend(
         };
     }
     if want_gpu {
-        match compute_visibility_gpu(&problem) {
-            Ok(visible) => {
+        match compute_visibility_gpu_distributed(&problem, devices) {
+            Ok((visible, devices_used, warning)) => {
                 let stats = close_hidden_mesh_with_visibility(mesh, occluders, options, &visible);
                 return HiddenMeshBackendOutcome {
                     stats,
                     backend_used: HiddenMeshBackend::Gpu,
-                    warning: None,
+                    devices_used,
+                    warning,
                 };
             }
             Err(e) => {
@@ -111,6 +139,7 @@ pub fn close_hidden_mesh_with_backend(
                 return HiddenMeshBackendOutcome {
                     stats,
                     backend_used: HiddenMeshBackend::Cpu,
+                    devices_used: Vec::new(),
                     warning: Some(format!("GPU backend unavailable ({e:#}); ran on CPU")),
                 };
             }
@@ -120,6 +149,7 @@ pub fn close_hidden_mesh_with_backend(
     HiddenMeshBackendOutcome {
         stats,
         backend_used: HiddenMeshBackend::Cpu,
+        devices_used: Vec::new(),
         warning: None,
     }
 }
@@ -131,7 +161,7 @@ struct Params {
     dir_count: u32,
     self_occluder: i32,
     epsilon: f32,
-    _pad0: u32,
+    tri_offset: u32,
     _pad1: u32,
     _pad2: u32,
 }
@@ -161,7 +191,7 @@ fn ray_hits(origin: vec3<f32>, dir: vec3<f32>, a: vec3<f32>, b: vec3<f32>, c: ve
 
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let ti = gid.x;
+    let ti = gid.x + params.tri_offset;
     if (ti >= params.tri_count) { return; }
     let tri = target_tris[ti];
     let a = target_pos[tri.x].xyz;
@@ -193,27 +223,136 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             if (!blocked) { visible = 1u; }
         }
     }
-    visible_out[ti] = visible;
+    visible_out[ti - params.tri_offset] = visible;
 }
 "#;
 
 /// Run the visibility determination on the GPU. Brute force over occluder
 /// triangles with early exit, mirroring the CPU semantics exactly (same
 /// sample points, directions, epsilon and self-occlusion exemption).
+#[cfg(test)]
 fn compute_visibility_gpu(problem: &HiddenMeshVisibilityProblem) -> Result<Vec<bool>> {
+    Ok(compute_visibility_gpu_distributed(problem, &[])?.0)
+}
+
+/// Split the target triangles across the selected adapters and run the
+/// chunks concurrently, one thread per device. Empty `devices` means
+/// dual (discrete + integrated) when both exist. Returns the merged
+/// visibility, the devices that ran, and any fallback warning.
+fn compute_visibility_gpu_distributed(
+    problem: &HiddenMeshVisibilityProblem,
+    devices: &[GpuDeviceSelector],
+) -> Result<(Vec<bool>, Vec<String>, Option<String>)> {
     let tri_count = problem.target_triangles.len();
     if tri_count == 0 {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new(), None));
     }
     let instance =
         wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::HighPerformance,
-        compatible_surface: None,
-        force_fallback_adapter: false,
-        ..Default::default()
-    }))
-    .map_err(|e| anyhow::anyhow!("no usable GPU adapter: {e}"))?;
+    let adapters = enumerate_adapters(&instance);
+    if adapters.is_empty() {
+        anyhow::bail!("no usable GPU adapter");
+    }
+    let infos: Vec<_> = adapters
+        .iter()
+        .enumerate()
+        .map(|(index, adapter)| adapter_info(index, adapter))
+        .collect();
+    let mut warnings: Vec<String> = Vec::new();
+    let indices: Vec<usize> = if devices.is_empty() || devices == [GpuDeviceSelector::Dual] {
+        dual_adapter_indices(&infos)
+    } else {
+        let mut picked: Vec<usize> = Vec::new();
+        for selector in devices {
+            if *selector == GpuDeviceSelector::Dual {
+                for index in dual_adapter_indices(&infos) {
+                    if !picked.contains(&index) {
+                        picked.push(index);
+                    }
+                }
+                continue;
+            }
+            let (index, warning) = resolve_adapter_index(&infos, selector);
+            if let Some(warning) = warning {
+                warnings.push(warning);
+            }
+            if let Some(index) = index {
+                if !picked.contains(&index) {
+                    picked.push(index);
+                }
+            }
+        }
+        picked
+    };
+    if indices.is_empty() {
+        anyhow::bail!("no usable GPU adapter");
+    }
+    // One device, or too little work to split: plain single-device run.
+    if indices.len() == 1 || tri_count < 512 {
+        let index = indices[0];
+        let visible = compute_visibility_gpu_chunk(&adapters[index], problem, 0..tri_count)?;
+        return Ok((
+            visible,
+            vec![infos[index].describe()],
+            (!warnings.is_empty()).then(|| warnings.join("; ")),
+        ));
+    }
+    let weights: Vec<f64> = indices
+        .iter()
+        .map(|&index| infos[index].kind.estimated_weight())
+        .collect();
+    let ranges = split_ranges(tri_count, &weights);
+    let chunks: Vec<(usize, std::ops::Range<usize>)> = indices
+        .iter()
+        .copied()
+        .zip(ranges)
+        .filter(|(_, range)| !range.is_empty())
+        .collect();
+    let results: Vec<Result<(std::ops::Range<usize>, Vec<bool>)>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = chunks
+            .iter()
+            .map(|(index, range)| {
+                let adapter = adapters[*index].clone();
+                let range = range.clone();
+                scope.spawn(move || {
+                    let visible = compute_visibility_gpu_chunk(&adapter, problem, range.clone())?;
+                    Ok((range, visible))
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| {
+                handle
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("GPU worker thread panicked"))?
+            })
+            .collect()
+    });
+    let mut visible = vec![false; tri_count];
+    let mut devices_used = Vec::new();
+    for ((index, _), result) in chunks.iter().zip(results) {
+        let (range, chunk) = result?;
+        visible[range].copy_from_slice(&chunk);
+        devices_used.push(infos[*index].describe());
+    }
+    Ok((
+        visible,
+        devices_used,
+        (!warnings.is_empty()).then(|| warnings.join("; ")),
+    ))
+}
+
+/// Run one chunk of target triangles on one adapter.
+fn compute_visibility_gpu_chunk(
+    adapter: &wgpu::Adapter,
+    problem: &HiddenMeshVisibilityProblem,
+    range: std::ops::Range<usize>,
+) -> Result<Vec<bool>> {
+    let tri_count = range.len();
+    if tri_count == 0 {
+        return Ok(Vec::new());
+    }
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("hidden-mesh-close"),
         required_features: wgpu::Features::empty(),
@@ -255,12 +394,12 @@ fn compute_visibility_gpu(problem: &HiddenMeshVisibilityProblem) -> Result<Vec<b
         occ_tags
     };
     let params: [u32; 8] = [
-        tri_count as u32,
+        problem.target_triangles.len() as u32,
         problem.occluder_triangles.len() as u32,
         problem.directions.len() as u32,
         problem.self_occluder.map(|i| i as u32).unwrap_or(u32::MAX),
         problem.epsilon.to_bits(),
-        0,
+        range.start as u32,
         0,
         0,
     ];
