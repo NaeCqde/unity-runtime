@@ -23,17 +23,41 @@ use unity_render_core::camera::View;
 use crate::renderer::{GpuScene, Renderer};
 use crate::shaders::QualityTier;
 
-/// One rendered frame handed to a [`FrameSink`]: tightly packed RGBA8 pixels,
-/// top row first, `width * height * 4` bytes.
+/// Pixel format a [`FrameSink`] capture is delivered in.
+///
+/// The default is RGBA8, exactly as before. `Rgba16Float` is the HDR
+/// outlet: the frame is rendered into a linear RGBA16F intermediate (the
+/// same format the post-processing HDR buffer uses) and handed over as
+/// tightly packed half floats, so values above 1.0 survive for a host
+/// encoder/stream. No encoding happens here either way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CaptureFormat {
+    #[default]
+    Rgba8,
+    Rgba16Float,
+}
+
+impl CaptureFormat {
+    pub fn bytes_per_pixel(self) -> u32 {
+        match self {
+            CaptureFormat::Rgba8 => 4,
+            CaptureFormat::Rgba16Float => 8,
+        }
+    }
+}
+
+/// One rendered frame handed to a [`FrameSink`]: tightly packed pixels,
+/// top row first, `width * height * bytes_per_pixel` bytes (4 for RGBA8,
+/// 8 for RGBA16F half floats).
 #[derive(Debug, Clone, Copy)]
 pub struct CapturedFrame<'a> {
     /// The label of the output this frame came from (e.g. `"fixed-camera"`).
     pub label: &'a str,
     pub width: u32,
     pub height: u32,
-    /// The format the frame was rendered in. Pixels are RGBA8, so this is
-    /// always an RGBA8 format; other target formats are drawn but not
-    /// captured (with a warning).
+    /// The format the pixels are in: an RGBA8 format by default, or
+    /// `Rgba16Float` when the output asked for HDR capture. Other target
+    /// formats are drawn but not captured (with a warning).
     pub format: wgpu::TextureFormat,
     pub pixels: &'a [u8],
 }
@@ -104,8 +128,13 @@ pub struct ViewOutput<'a> {
     pub enabled: bool,
     /// Optional frame outlet. Capture needs an RGBA8 target format (or no
     /// target, in which case frames render in
-    /// [`crate::renderer::OFFSCREEN_FORMAT`]).
+    /// [`crate::renderer::OFFSCREEN_FORMAT`]), unless
+    /// [`Self::capture_format`] asks for HDR.
     pub sink: Option<&'a mut dyn FrameSink>,
+    /// Format sink captures are delivered in. Default RGBA8 (unchanged
+    /// behaviour); `Rgba16Float` renders the capture into a linear HDR
+    /// intermediate instead.
+    pub capture_format: CaptureFormat,
 }
 
 impl<'a> ViewOutput<'a> {
@@ -127,6 +156,7 @@ impl<'a> ViewOutput<'a> {
             quality: None,
             enabled: true,
             sink: None,
+            capture_format: CaptureFormat::default(),
         }
     }
 
@@ -147,6 +177,7 @@ impl<'a> ViewOutput<'a> {
             quality: None,
             enabled: true,
             sink: Some(sink),
+            capture_format: CaptureFormat::default(),
         }
     }
 
@@ -166,6 +197,13 @@ impl<'a> ViewOutput<'a> {
     /// Choose this view's quality tier (independent of every other output).
     pub fn with_quality(mut self, quality: QualityTier) -> Self {
         self.quality = Some(quality);
+        self
+    }
+
+    /// Choose the sink capture format (default RGBA8; `Rgba16Float` for
+    /// HDR frames with values above 1.0 preserved).
+    pub fn with_capture_format(mut self, format: CaptureFormat) -> Self {
+        self.capture_format = format;
         self
     }
 
@@ -223,11 +261,12 @@ fn plan(outputs: &[ViewOutput<'_>], config: MultiViewConfig) -> Vec<Result<(), M
         .collect()
 }
 
-fn capturable(format: wgpu::TextureFormat) -> bool {
-    matches!(
-        format,
-        wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Rgba8UnormSrgb
-    )
+fn capturable_bytes_per_pixel(format: wgpu::TextureFormat) -> Option<u32> {
+    match format {
+        wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Rgba8UnormSrgb => Some(4),
+        wgpu::TextureFormat::Rgba16Float => Some(8),
+        _ => None,
+    }
 }
 
 impl Renderer {
@@ -321,9 +360,17 @@ impl Renderer {
                 // Render to an intermediate so the same frame can be copied
                 // to the target (when there is one) and read back for the
                 // sink, without requiring COPY_SRC on the display texture.
-                let format = target
-                    .map(|(_, format)| format)
-                    .unwrap_or(crate::renderer::OFFSCREEN_FORMAT);
+                // HDR capture renders into a linear RGBA16F intermediate
+                // (the post-processing HDR buffer format), whatever the
+                // display target is; the display then gets its own draw
+                // below when the formats differ. RGBA8 capture keeps the
+                // historical behaviour exactly.
+                let format = match output.capture_format {
+                    CaptureFormat::Rgba16Float => wgpu::TextureFormat::Rgba16Float,
+                    CaptureFormat::Rgba8 => target
+                        .map(|(_, format)| format)
+                        .unwrap_or(crate::renderer::OFFSCREEN_FORMAT),
+                };
                 let intermediate = self.device.create_texture(&wgpu::TextureDescriptor {
                     label: Some("multi-view capture"),
                     size: wgpu::Extent3d {
@@ -350,7 +397,8 @@ impl Renderer {
                     width,
                     height,
                 )?;
-                if let Some((target, _)) = target {
+                if let Some((target, _)) = target.filter(|_| target.map(|(_, f)| f) == Some(format))
+                {
                     let mut encoder =
                         self.device
                             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -377,8 +425,24 @@ impl Renderer {
                     );
                     self.queue.submit([encoder.finish()]);
                 }
-                if capturable(format) {
-                    let pixels = self.read_back(&intermediate, width, height)?;
+                if let Some((target, target_format)) = target.filter(|(_, f)| *f != format) {
+                    // Capture format differs from the display (HDR capture
+                    // beside an RGBA8 window, say): draw the display in
+                    // its own format rather than copying across formats.
+                    let target_view = target.create_view(&wgpu::TextureViewDescriptor::default());
+                    self.draw_into(
+                        scene,
+                        &output.view,
+                        &target_view,
+                        target_format,
+                        &depth_view,
+                        width,
+                        height,
+                    )?;
+                }
+                if let Some(bytes_per_pixel) = capturable_bytes_per_pixel(format) {
+                    let pixels =
+                        self.read_back_bytes(&intermediate, width, height, bytes_per_pixel)?;
                     sink.on_frame(&CapturedFrame {
                         label: output.label,
                         width,
@@ -390,7 +454,7 @@ impl Renderer {
                 } else {
                     eprintln!(
                         "warning: multi-view output {:?} drawn but not captured: \
-                         target format {format:?} is not RGBA8",
+                         target format {format:?} is not capturable (RGBA8/RGBA16F)",
                         output.label
                     );
                 }
@@ -476,6 +540,25 @@ mod tests {
         assert_eq!(preview.quality, Some(QualityTier::Low));
         assert_eq!((camera.width, camera.height), (1920, 1080));
         assert_eq!(camera.quality, Some(QualityTier::High));
+    }
+
+    #[test]
+    fn capture_format_defaults_to_rgba8_and_hdr_is_opt_in() {
+        let (mut a, mut b) = (NoopSink, NoopSink);
+        let plain = sink_output("plain", &mut a);
+        assert_eq!(plain.capture_format, CaptureFormat::Rgba8);
+        assert_eq!(plain.capture_format.bytes_per_pixel(), 4);
+        let hdr = sink_output("hdr-camera", &mut b).with_capture_format(CaptureFormat::Rgba16Float);
+        assert_eq!(hdr.capture_format, CaptureFormat::Rgba16Float);
+        assert_eq!(hdr.capture_format.bytes_per_pixel(), 8);
+        assert_eq!(
+            capturable_bytes_per_pixel(wgpu::TextureFormat::Rgba16Float),
+            Some(8)
+        );
+        assert_eq!(
+            capturable_bytes_per_pixel(wgpu::TextureFormat::Bgra8Unorm),
+            None
+        );
     }
 
     #[test]

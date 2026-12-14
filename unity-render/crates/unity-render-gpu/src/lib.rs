@@ -71,7 +71,8 @@ pub use matmul::GpuMatmulProvider;
 pub use matrix_engine::{MatrixBackend, MatrixEngineProvider};
 #[cfg(feature = "multi-view")]
 pub use multi_view::{
-    CapturedFrame, FrameSink, MultiViewConfig, MultiViewOutcome, MultiViewSkip, ViewOutput,
+    CaptureFormat, CapturedFrame, FrameSink, MultiViewConfig, MultiViewOutcome, MultiViewSkip,
+    ViewOutput,
 };
 #[cfg(feature = "npu")]
 pub use npu::NpuMatmulProvider;

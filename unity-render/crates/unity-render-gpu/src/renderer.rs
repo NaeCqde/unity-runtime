@@ -6423,7 +6423,19 @@ impl Renderer {
         width: u32,
         height: u32,
     ) -> Result<Vec<u8>> {
-        let row = width * 4;
+        self.read_back_bytes(color, width, height, 4)
+    }
+
+    /// [`Self::read_back`] for wider texels (e.g. RGBA16F HDR capture,
+    /// 8 bytes per pixel). Returns tightly packed rows.
+    pub(crate) fn read_back_bytes(
+        &self,
+        color: &wgpu::Texture,
+        width: u32,
+        height: u32,
+        bytes_per_pixel: u32,
+    ) -> Result<Vec<u8>> {
+        let row = width * bytes_per_pixel;
         let padded = row.div_ceil(256) * 256;
         let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("readback"),
