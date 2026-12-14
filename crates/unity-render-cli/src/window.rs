@@ -108,6 +108,10 @@ pub struct Options {
     /// skinning. Defaults to `auto` for every feature; unavailable
     /// requests fall back with a warning instead of failing.
     pub backends: BackendConfig,
+    /// User-selected precision level for approximation paths
+    /// (skinning influences, texture mip skipping, LOD thresholds).
+    /// Defaults to `Precision::Exact`, preserving historical output.
+    pub precision: unity_render_core::Precision,
 }
 
 impl Default for Options {
@@ -127,6 +131,7 @@ impl Default for Options {
             ugui: true,
             real_shaders: true,
             backends: BackendConfig::default(),
+            precision: unity_render_core::Precision::default(),
         }
     }
 }
@@ -375,6 +380,7 @@ impl<H: CustomUiHandler> App<'_, H> {
         let (renderer, surface, mut config) =
             Renderer::for_surface_with_device(window.clone(), &self.options.backends.gpu_device)?;
         renderer.set_quality(self.quality);
+        renderer.set_precision(self.options.precision);
         if let Some(shader) = self.options.shader {
             renderer.set_shader_mode(shader);
         }

@@ -1133,6 +1133,8 @@ pub struct Renderer {
     palette_flat: RefCell<Vec<f32>>,
     /// CPU/GPU evaluation switch for skinning (see [`SkinningMode`]).
     skinning_mode: Cell<SkinningMode>,
+    /// User-selected precision level for approximation paths.
+    precision: Cell<unity_render_core::Precision>,
     /// The mode the uploaded skinned buffers currently reflect; a change forces re-upload.
     skinning_applied: Cell<Option<SkinningMode>>,
     /// CPU scratch for the CPU skinning path's transformed vertex stream.
@@ -1461,6 +1463,21 @@ impl Renderer {
     /// Switch skinning evaluation between CPU and GPU at runtime (takes effect next frame).
     pub fn set_skinning_mode(&self, mode: SkinningMode) {
         self.skinning_mode.set(mode);
+    }
+
+    /// Current user-selected precision level.
+    pub fn precision(&self) -> unity_render_core::Precision {
+        self.precision.get()
+    }
+
+    /// Set the precision level for approximation paths: CPU skinning
+    /// influences, texture mip skipping at upload, and (via the
+    /// caller) LOD thresholds, hidden-mesh ray counts and foveation.
+    /// Set before [`Renderer::upload`] for the texture effect;
+    /// skinning takes effect next frame. Default
+    /// [`unity_render_core::Precision::Exact`] preserves output.
+    pub fn set_precision(&self, precision: unity_render_core::Precision) {
+        self.precision.set(precision);
     }
 
     /// Current frustum culling and distance LOD settings.
@@ -2784,6 +2801,7 @@ impl Renderer {
             palette: RefCell::new(Vec::new()),
             palette_flat: RefCell::new(Vec::new()),
             skinning_mode: Cell::new(SkinningMode::default()),
+            precision: Cell::new(unity_render_core::Precision::default()),
             skinning_applied: Cell::new(None),
             skin_scratch: RefCell::new(Vec::new()),
             morph_scratch: RefCell::new(Vec::new()),
@@ -8969,11 +8987,12 @@ impl Renderer {
             if real_active || morph_dirty {
                 if let Some(buffer) = &mesh.real_skinned_vertex {
                     let mut scratch = self.skin_scratch.borrow_mut();
-                    skin::skin_cpu_stream_into(
+                    skin::skin_cpu_stream_into_with_precision(
                         base,
                         &mesh.skin_indices,
                         &mesh.skin_weights,
                         &palette,
+                        self.precision.get(),
                         &mut scratch,
                     );
                     self.queue
@@ -9021,11 +9040,12 @@ impl Renderer {
                     // unity-scene evaluates the stream; the shader then sees an identity
                     // palette and one unit weight per vertex, drawing it unchanged.
                     let mut scratch = self.skin_scratch.borrow_mut();
-                    skin::skin_cpu_stream_into(
+                    skin::skin_cpu_stream_into_with_precision(
                         base,
                         &mesh.skin_indices,
                         &mesh.skin_weights,
                         &palette,
+                        self.precision.get(),
                         &mut scratch,
                     );
                     self.queue
@@ -9369,7 +9389,33 @@ impl Renderer {
     }
 
     fn upload_texture(&self, texture: &unity_render_core::Texture) -> wgpu::TextureView {
-        let (width, height) = (texture.width.max(1), texture.height.max(1));
+        // Precision mip skipping: below Exact, start from a downsampled
+        // level so each skipped mip quarters the uploaded memory.
+        let skip = self.precision.get().settings().texture_mip_skip;
+        let (mut width, mut height) = (texture.width.max(1), texture.height.max(1));
+        let mut skipped_data: Vec<u8> = Vec::new();
+        if skip > 0 && width.max(height) >= MIP_MIN_SIZE {
+            let mut current = texture.data.clone();
+            let (mut w, mut h) = (width, height);
+            for _ in 0..skip {
+                if w <= 1 && h <= 1 {
+                    break;
+                }
+                let mut next = Vec::new();
+                downsample_into(&current, w, h, &mut next);
+                w = (w / 2).max(1);
+                h = (h / 2).max(1);
+                current = next;
+            }
+            width = w;
+            height = h;
+            skipped_data = current;
+        }
+        let texture_data: &[u8] = if skipped_data.is_empty() {
+            &texture.data
+        } else {
+            &skipped_data
+        };
         let mips = if width.max(height) >= MIP_MIN_SIZE {
             mip_count(width, height)
         } else {
@@ -9401,7 +9447,7 @@ impl Renderer {
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
-            &texture.data,
+            texture_data,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(width * 4),
@@ -9413,7 +9459,7 @@ impl Renderer {
                 depth_or_array_layers: 1,
             },
         );
-        let mut previous = texture.data.clone();
+        let mut previous = texture_data.to_vec();
         let mut next: Vec<u8> = Vec::new();
         let (mut w, mut h) = (width, height);
         for level in 1..mips {

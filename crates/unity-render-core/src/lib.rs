@@ -32,6 +32,7 @@ pub mod lightweight;
 pub mod load;
 pub mod math;
 pub mod model;
+pub mod precision;
 pub mod primitives;
 pub mod ugui;
 pub mod ui;
@@ -48,6 +49,7 @@ pub use model::{
     MuscleTrack, PassRenderState, RealShaderPass, RenderLayer, RenderMesh, RenderScene,
     ShaderFamily, SubMesh, Texture,
 };
+pub use precision::{Precision, PrecisionSettings};
 pub use primitives::Primitive;
 // The canvas data model stays here (the loaded scene owns it); the per-frame evaluation over it —
 // layout solving, tessellation, hit-testing, glyph atlases — lives in the `unity-scene` crate, which

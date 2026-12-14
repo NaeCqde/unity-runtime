@@ -24,6 +24,7 @@ use std::collections::HashMap;
 
 use crate::math::{add, cross, dot, length, sub};
 use crate::model::{RenderMesh, SubMesh};
+use crate::precision::Precision;
 
 /// Knobs for [`close_hidden_mesh`]. The defaults are conservative.
 #[derive(Debug, Clone, Copy)]
@@ -35,6 +36,20 @@ pub struct HiddenMeshCloseOptions {
     /// Ray origin offset along the escape direction, relative to the
     /// mesh bounding-sphere radius, so a triangle never occludes itself.
     pub epsilon_scale: f32,
+}
+
+impl HiddenMeshCloseOptions {
+    /// Options for a user-selected [`Precision`] level: fewer escape
+    /// rays and (at `Fast`) no margin ring in exchange for speed.
+    /// `Precision::Exact` matches [`Self::default`].
+    pub fn for_precision(precision: Precision) -> Self {
+        let s = precision.settings();
+        Self {
+            directions: s.hidden_mesh_directions,
+            margin_rings: s.hidden_mesh_margin_rings,
+            ..Self::default()
+        }
+    }
 }
 
 impl Default for HiddenMeshCloseOptions {

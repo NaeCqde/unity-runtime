@@ -20,7 +20,7 @@ pub mod window;
 pub use backend::{Backend, BackendConfig, BackendFeature, ResolvedBackend};
 pub use unity_render_core::ugui::UguiScene;
 pub use unity_render_core::ui::{UiDrawCommand, UiDrawList, UiTexture, UiVertex};
-pub use unity_render_core::{CameraPreset, LodSettings, RenderLayer, RenderScene};
+pub use unity_render_core::{CameraPreset, LodSettings, Precision, RenderLayer, RenderScene};
 #[cfg(feature = "vr")]
 pub use unity_render_gpu::FoveationConfig;
 pub use unity_render_gpu::{FrameStats, QualityTier, ShaderMode, SkinningMode};

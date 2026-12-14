@@ -13,6 +13,7 @@
 use crate::anim::BonePose;
 use unity_render_core::math::Mat4;
 use unity_render_core::model::{BlendShape, RenderMesh};
+use unity_render_core::Precision;
 
 /// Build the bone palette for `mesh` from its bind poses and the current bone transforms.
 ///
@@ -186,6 +187,29 @@ pub fn skin_cpu_stream_into(
     palette: &[[f32; 16]],
     out: &mut Vec<f32>,
 ) {
+    skin_cpu_stream_into_with_precision(
+        vertex_data,
+        indices,
+        weights,
+        palette,
+        Precision::Exact,
+        out,
+    );
+}
+
+/// [`skin_cpu_stream_into`] at a user-selected [`Precision`]: below
+/// `Exact`, only the top-N bone influences per vertex (by weight) are
+/// evaluated and their weights renormalized, trading a small pose
+/// error for fewer matrix transforms.
+pub fn skin_cpu_stream_into_with_precision(
+    vertex_data: &[f32],
+    indices: &[u32],
+    weights: &[f32],
+    palette: &[[f32; 16]],
+    precision: Precision,
+    out: &mut Vec<f32>,
+) {
+    let max_influences = precision.settings().skinning_influences.clamp(1, 4);
     out.clear();
     out.extend_from_slice(vertex_data);
     let count = vertex_data.len() / 11;
@@ -194,12 +218,30 @@ pub fn skin_cpu_stream_into(
         let mut pos = [0.0f32; 3];
         let mut normal = [0.0f32; 3];
         let mut tangent = [0.0f32; 3];
-        for k in 0..4 {
+        // Rank this vertex's influences by weight, keep the top N.
+        let mut order = [0usize, 1, 2, 3];
+        if max_influences < 4 {
+            order.sort_by(|&a, &b| {
+                let wa = weights.get(v * 4 + a).copied().unwrap_or(0.0).abs();
+                let wb = weights.get(v * 4 + b).copied().unwrap_or(0.0).abs();
+                wb.total_cmp(&wa)
+            });
+        }
+        let kept_weight: f32 = order[..max_influences]
+            .iter()
+            .map(|&k| weights.get(v * 4 + k).copied().unwrap_or(0.0))
+            .sum();
+        let renorm = if kept_weight.abs() > 1e-8 {
+            1.0 / kept_weight
+        } else {
+            1.0
+        };
+        for &k in &order[..max_influences] {
             let wi = v * 4 + k;
             if wi >= indices.len() || wi >= weights.len() {
                 break;
             }
-            let w = weights[wi];
+            let w = weights[wi] * renorm;
             let bi = indices[wi] as usize;
             if w == 0.0 || bi >= palette.len() {
                 continue;

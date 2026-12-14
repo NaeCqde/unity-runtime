@@ -109,8 +109,8 @@ struct Cli {
     /// native resolution. Toggle at runtime in the window with `F`. VR mode only: requires
     /// `--vr <device>`.
     #[cfg(feature = "vr")]
-    #[arg(long, default_value = "off")]
-    foveation: String,
+    #[arg(long)]
+    foveation: Option<String>,
 
     /// Disable screen-space Unity uGUI canvas overlays (3D world-space canvases remain part of
     /// the scene). Toggle at runtime in the window with `U`.
@@ -159,6 +159,15 @@ struct Cli {
     /// `--backend hidden-mesh=gpu:dual`.
     #[arg(long = "gpu-device", value_name = "DEVICE", default_value = "auto")]
     gpu_device: String,
+
+    /// Precision level for approximation paths: `exact` (default,
+    /// historical output), `balanced` or `fast`. Lower levels trade
+    /// small display error for speed/memory: fewer CPU skinning
+    /// influences, texture mip levels skipped at upload, earlier
+    /// LOD switching, and (in VR, unless --foveation is given)
+    /// balanced/aggressive foveation.
+    #[arg(long, default_value = "exact")]
+    precision: String,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -169,6 +178,12 @@ fn main() -> anyhow::Result<()> {
         anyhow::anyhow!(
             "unknown --quality {:?}: use low, medium or high",
             cli.quality
+        )
+    })?;
+    let precision = unity_render_core::Precision::from_name(&cli.precision).ok_or_else(|| {
+        anyhow::anyhow!(
+            "unknown --precision {:?}: use exact, balanced or fast",
+            cli.precision
         )
     })?;
     // An explicit --shader overrides the tier's default mode (and keeps every
@@ -183,7 +198,17 @@ fn main() -> anyhow::Result<()> {
     };
     #[cfg(feature = "vr")]
     let foveation = {
-        if cli.vr.is_none() && cli.foveation != "off" {
+        // Unspecified --foveation follows --precision in VR:
+        // exact -> off, balanced -> balanced, fast -> aggressive.
+        let foveation_name = cli.foveation.clone().unwrap_or_else(|| {
+            match precision {
+                unity_render_core::Precision::Exact => "off",
+                unity_render_core::Precision::Balanced => "balanced",
+                unity_render_core::Precision::Fast => "aggressive",
+            }
+            .to_string()
+        });
+        if cli.vr.is_none() && cli.foveation.is_some() && foveation_name != "off" {
             bail!("--foveation needs VR mode: pass --vr <device> to choose the VR device");
         }
         if let Some(device) = &cli.vr {
@@ -191,12 +216,16 @@ fn main() -> anyhow::Result<()> {
                 bail!("--vr needs a device name, e.g. --vr quest3");
             }
         }
-        FoveationConfig::from_name(&cli.foveation).ok_or_else(|| {
-            anyhow::anyhow!(
-                "unknown --foveation {:?}: use off, balanced, aggressive or a scale in 0.2..=1.0",
-                cli.foveation
-            )
-        })?
+        if cli.vr.is_none() {
+            FoveationConfig::disabled()
+        } else {
+            FoveationConfig::from_name(&foveation_name).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "unknown --foveation {:?}: use off, balanced, aggressive or a scale in 0.2..=1.0",
+                    foveation_name
+                )
+            })?
+        }
     };
     let mut backends =
         BackendConfig::parse_assignments(&cli.backends).map_err(|e| anyhow::anyhow!(e))?;
@@ -204,7 +233,7 @@ fn main() -> anyhow::Result<()> {
     for warning in backends.warnings() {
         eprintln!("unity-render: warning: {warning}");
     }
-    let mut lod = LodSettings::default();
+    let mut lod = precision.apply_lod(LodSettings::default());
     if cli.no_culling {
         lod.frustum_culling = false;
     }
@@ -238,6 +267,7 @@ fn main() -> anyhow::Result<()> {
     if cli.png.is_some() || cli.gif.is_some() {
         let renderer = Renderer::new_with_device(&backends.gpu_device)?;
         renderer.set_quality(quality);
+        renderer.set_precision(precision);
         if let Some(shader) = shader {
             renderer.set_shader_mode(shader);
         }
@@ -331,6 +361,7 @@ fn main() -> anyhow::Result<()> {
             foveation,
             ugui: !cli.no_ugui,
             backends,
+            precision,
         };
         unity_render_cli::run(&scene, camera, options)?;
         Ok(())
@@ -349,6 +380,7 @@ fn main() -> anyhow::Result<()> {
             cli.no_ugui,
             cli.no_real_shaders,
             backends,
+            precision,
         );
         bail!(
             "this build has no window support (enable the `window` feature, or pass --png / --gif)"

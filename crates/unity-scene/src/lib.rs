@@ -36,5 +36,6 @@ pub use anim::{
 pub use framing::{frame_scene, frame_scene_at};
 pub use skin::{
     apply_blend_shapes_into, palette, palette_from, palette_into, skin_cpu, skin_cpu_stream_into,
-    skin_cpu_stream_with_blend_shapes_into, skin_cpu_with_weights,
+    skin_cpu_stream_into_with_precision, skin_cpu_stream_with_blend_shapes_into,
+    skin_cpu_with_weights,
 };
