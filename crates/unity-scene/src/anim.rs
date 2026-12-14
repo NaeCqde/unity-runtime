@@ -1,8 +1,11 @@
-//! Evaluating animation-clip curves into bone transforms at a time `t`.
+//! Evaluating animation-clip curves into bone transforms and blend-shape
+//! weights at a time `t`.
 //!
 //! [`sample`] walks every track of an [`unity_render_core::model::Animation`], interpolates its keyframes at
 //! `t`, and returns the local transform of each bone. The result feeds [`crate::skin`], which turns
-//! it into the bone palette the GPU skinning shader uses.
+//! it into the bone palette the GPU skinning shader uses. The same clip's
+//! blend-shape tracks are sampled by [`sample_blend_shapes`] into the
+//! mesh's weights, which [`crate::skin`] morphs with before skinning.
 
 use unity_render_core::math::{decompose_trs, lerp3, slerp, Mat4};
 use unity_render_core::model::{Animation, Bone, BoneTrack};
@@ -140,5 +143,123 @@ fn keyframe(track: &BoneTrack, i: usize) -> BonePose {
         translation,
         rotation,
         scale,
+    }
+}
+
+/// Sample one blend-shape track at time `t`: the weight (Unity's 0..=100
+/// scale) its `blendShape.<name>` curve holds then. Times before the first
+/// key and after the last clamp to that key's weight; inside the range the
+/// segment's cubic polynomial is evaluated as Unity baked it, so easing
+/// and stepped keys reproduce exactly. An empty track yields 0.
+pub fn sample_blend_shape_track(track: &unity_render_core::model::BlendShapeTrack, t: f32) -> f32 {
+    let Some(first) = track.keys.first() else {
+        return 0.0;
+    };
+    if t <= first.time {
+        return first.coeff[3];
+    }
+    let last = track.keys[track.keys.len() - 1];
+    if t >= last.time {
+        return last.coeff[3];
+    }
+    let n = track.keys.partition_point(|k| k.time <= t);
+    let key = track.keys[n - 1];
+    // Double precision: short segments carry huge coefficients that cancel.
+    let s = f64::from(t - key.time);
+    let [a, b, c, d] = key.coeff.map(f64::from);
+    (((a * s + b) * s + c) * s + d) as f32
+}
+
+/// Drive `weights` (a mesh's [`unity_render_core::model::RenderMesh::blend_shape_weights`])
+/// from `animation`'s blend-shape tracks at time `t`, the weight half of
+/// the same single-clip playback [`sample_bones`] does for bones: a channel
+/// the clip drives takes the curve's weight, a channel it does not keeps
+/// the weight it already has (the authored or runtime-set one). `weights`
+/// grows with zeros to cover every driven channel. Returns whether any
+/// weight actually changed, so the caller can mark the morph dirty only
+/// then — a clip holding a weight constant does not re-upload the mesh
+/// every frame.
+pub fn sample_blend_shapes(animation: &Animation, t: f32, weights: &mut Vec<f32>) -> bool {
+    let mut changed = false;
+    for track in &animation.blend_shape_tracks {
+        let channel = track.channel as usize;
+        if weights.len() <= channel {
+            weights.resize(channel + 1, 0.0);
+        }
+        let weight = sample_blend_shape_track(track, t);
+        if weights[channel] != weight {
+            weights[channel] = weight;
+            changed = true;
+        }
+    }
+    changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use unity_render_core::model::{BlendShapeKey, BlendShapeTrack};
+
+    fn track(channel: u32, keys: Vec<(f32, [f32; 4])>) -> BlendShapeTrack {
+        BlendShapeTrack {
+            channel,
+            keys: keys
+                .into_iter()
+                .map(|(time, coeff)| BlendShapeKey { time, coeff })
+                .collect(),
+        }
+    }
+
+    /// A smoothstep 0 -> 100 over the first second, then flat: the shape a
+    /// baked streamed curve carries.
+    fn smile() -> BlendShapeTrack {
+        track(
+            1,
+            vec![
+                (0.0, [-200.0, 300.0, 0.0, 0.0]),
+                (1.0, [0.0, 0.0, 0.0, 100.0]),
+            ],
+        )
+    }
+
+    #[test]
+    fn blend_shape_weight_follows_the_curve_over_time() {
+        let track = smile();
+        assert_eq!(sample_blend_shape_track(&track, -1.0), 0.0);
+        assert_eq!(sample_blend_shape_track(&track, 0.0), 0.0);
+        assert!((sample_blend_shape_track(&track, 0.5) - 50.0).abs() < 1e-4);
+        assert_eq!(sample_blend_shape_track(&track, 1.0), 100.0);
+        assert_eq!(sample_blend_shape_track(&track, 2.0), 100.0);
+    }
+
+    #[test]
+    fn stepped_keys_hold_until_the_next_key() {
+        let track = track(
+            0,
+            vec![(0.0, [0.0, 0.0, 0.0, 0.0]), (0.5, [0.0, 0.0, 0.0, 100.0])],
+        );
+        assert_eq!(sample_blend_shape_track(&track, 0.49), 0.0);
+        assert_eq!(sample_blend_shape_track(&track, 0.5), 100.0);
+    }
+
+    #[test]
+    fn sampling_drives_only_the_channels_the_clip_owns() {
+        let animation = Animation {
+            name: "smile".to_owned(),
+            length: 1.0,
+            tracks: Vec::new(),
+            blend_shape_tracks: vec![smile()],
+        };
+        // Channel 0 keeps its authored weight; channel 1 is driven.
+        let mut weights = vec![25.0];
+        assert!(sample_blend_shapes(&animation, 0.5, &mut weights));
+        assert_eq!(weights.len(), 2);
+        assert_eq!(weights[0], 25.0);
+        assert!((weights[1] - 50.0).abs() < 1e-4);
+        // The same time again changes nothing: no dirty morph.
+        assert!(!sample_blend_shapes(&animation, 0.5, &mut weights));
+        // A later time moves the weight again.
+        assert!(sample_blend_shapes(&animation, 1.0, &mut weights));
+        assert_eq!(weights[1], 100.0);
     }
 }

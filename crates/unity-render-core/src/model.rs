@@ -1019,7 +1019,9 @@ pub struct Bone {
     pub bind_local: [f32; 16],
 }
 
-/// An animation clip: a set of curves that drive bones over time.
+/// An animation clip: a set of curves that drive bones and blend-shape
+/// weights over time. A clip is attached to the mesh it drives, so its
+/// blend-shape tracks name channels of that mesh.
 #[derive(Debug, Clone, Default)]
 pub struct Animation {
     /// The clip name, for debugging.
@@ -1028,6 +1030,34 @@ pub struct Animation {
     pub length: f32,
     /// The bone tracks this clip drives.
     pub tracks: Vec<BoneTrack>,
+    /// The blend-shape weight tracks this clip drives on its mesh.
+    pub blend_shape_tracks: Vec<BlendShapeTrack>,
+}
+
+/// One blend-shape channel's animated weight over a clip's time range,
+/// from the clip's `blendShape.<name>` curve (Unity's 0..=100 scale).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct BlendShapeTrack {
+    /// Index of the channel in the mesh's [`RenderMesh::blend_shapes`].
+    pub channel: u32,
+    /// The keys, in ascending time order. The weight before the first key
+    /// is the first key's value and after the last key the last key's, so
+    /// a track the loader built spans the whole clip.
+    pub keys: Vec<BlendShapeKey>,
+}
+
+/// One key of a [`BlendShapeTrack`]: the cubic polynomial of the segment
+/// that starts at `time`, `coeff[0] s^3 + coeff[1] s^2 + coeff[2] s +
+/// coeff[3]` with `s` the time since the key — the shape Unity bakes a
+/// curve segment into, so sampling reproduces its easing exactly. A
+/// segment whose upper coefficients are all zero holds its value until
+/// the next key (a stepped key).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct BlendShapeKey {
+    /// Key time in seconds.
+    pub time: f32,
+    /// Polynomial coefficients `[a, b, c, d]`; `d` is the weight at the key.
+    pub coeff: [f32; 4],
 }
 
 /// One bone's animated transform over a clip's time range.

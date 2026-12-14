@@ -59,7 +59,7 @@ use crate::model::RenderScene;
 #[cfg(feature = "textures")]
 use crate::model::Texture;
 #[cfg(feature = "animation")]
-use crate::model::{Animation, BoneTrack};
+use crate::model::{Animation, BlendShapeKey, BlendShapeTrack, BoneTrack};
 #[cfg(feature = "bundle")]
 use crate::model::{
     BlendShape, BlendShapeDelta, BlendShapeFrame, Bone, Material as RenderMaterial, RenderLayer,
@@ -223,6 +223,10 @@ fn load_bundle(name: &str, bytes: &[u8]) -> Result<RenderScene> {
     // Renderer object -> the mesh it produced, so LODGroup membership (which
     // references renderers) can tag meshes after loading.
     let mut renderer_meshes: HashMap<(usize, i64), usize> = HashMap::new();
+    // Each mesh's animation path (its renderer's node, relative to the
+    // scene root), so a clip's blend-shape curves can find the mesh they
+    // drive. Parallel to `out.meshes` while renderers are being added.
+    let mut mesh_anim_paths: Vec<Option<String>> = Vec::new();
     // Terrain tree/detail prototype prefabs are instancing assets, not scene
     // objects; their renderers are extracted as prototype parts instead.
     #[cfg(feature = "world")]
@@ -251,6 +255,11 @@ fn load_bundle(name: &str, bytes: &[u8]) -> Result<RenderScene> {
             Ok(()) => {
                 if out.meshes.len() > before {
                     renderer_meshes.insert((obj.file_index, obj.path_id()), before);
+                    mesh_anim_paths.resize(out.meshes.len(), None);
+                    mesh_anim_paths[before] = resolver
+                        .resolve_opt(obj.file_index, renderer.game_object)
+                        .and_then(|go| scene.by_game_object(go.file_index, go.path_id()))
+                        .map(|node| scene.nodes[node].anim_path.clone());
                 }
             }
             Err(e) => {
@@ -260,8 +269,9 @@ fn load_bundle(name: &str, bytes: &[u8]) -> Result<RenderScene> {
         }
     }
 
-    // Animations: every AnimationClip in the bundle, bound to the bones of the meshes they drive.
-    add_animations(&resolver, &scene, &mut out);
+    // Animations: every AnimationClip in the bundle, bound to the bones of the meshes they
+    // drive and to the blend-shape channels their curves drive.
+    add_animations(&resolver, &scene, &mut out, &mesh_anim_paths);
 
     // Unity uGUI canvases (ScreenSpace & WorldSpace) + WorldSpace 3D baking.
     add_ugui_canvases(&resolver, &scene, &mut out, &mut cache);
@@ -1200,7 +1210,13 @@ fn add_texture(
 /// A build without animation: a scene carries no clips, so the viewer draws the bind pose and no
 /// time is spent walking the clip curve data.
 #[cfg(all(feature = "bundle", not(feature = "animation")))]
-fn add_animations(_resolver: &Resolver<'_>, _scene: &Scene, _out: &mut RenderScene) {}
+fn add_animations(
+    _resolver: &Resolver<'_>,
+    _scene: &Scene,
+    _out: &mut RenderScene,
+    _mesh_anim_paths: &[Option<String>],
+) {
+}
 
 /// A build without the texture decoders: any texture the material points at is skipped, so the
 /// surface is drawn with its tint colour only.
@@ -1221,50 +1237,56 @@ fn add_texture(
 // ---------------------------------------------------------------------------
 
 /// Add every AnimationClip in the bundle to the scene, bound to the bones of the meshes they
-/// drive.
+/// drive and to the blend-shape channels their `blendShape.<name>` curves drive.
 ///
-/// A clip's bindings carry a `path` hash (the crc32 of the bone's animation path) and an
-/// `attribute` hash (crc32 of `m_LocalPosition` / `m_LocalRotation` / `m_LocalScale`). We match
-/// each binding to a bone by its path hash and read the clip's curve data for that binding.
+/// A non-legacy clip's generic bindings carry a `path` hash (the CRC-32 of the animated
+/// object's animation path relative to the Animator root) and, for a blend-shape weight, an
+/// `attribute` hash that is the CRC-32 of the channel name. A legacy clip's `m_FloatCurves`
+/// carry the same information as strings (`path`, `blendShape.<name>`). Either way the curve
+/// is attached to the mesh whose renderer sits at that path and which has that channel; when
+/// no mesh matches the full path (the Animator sits below the scene root, so binding paths
+/// are relative to it), a unique suffix match is used instead. The clip itself is attached
+/// to every mesh with bones (the common avatar case: one skeleton) and to any mesh it drives
+/// blend shapes on, with only that mesh's own blend-shape tracks.
 #[cfg(feature = "animation")]
-fn add_animations(resolver: &Resolver<'_>, scene: &Scene, out: &mut RenderScene) {
-    // Map each bone's animation path hash to the mesh+bone that owns it.
-    let mut path_to_bone: std::collections::HashMap<u32, (usize, u32)> =
-        std::collections::HashMap::new();
-    for (mesh_idx, mesh) in out.meshes.iter().enumerate() {
-        for (bone_idx, bone) in mesh.bones.iter().enumerate() {
-            // The bone's animation path is its name chain; we match by the bone name hash too.
-            let _ = (mesh_idx, bone_idx, bone);
-        }
-    }
-
+fn add_animations(
+    resolver: &Resolver<'_>,
+    scene: &Scene,
+    out: &mut RenderScene,
+    mesh_anim_paths: &[Option<String>],
+) {
     for obj in &resolver.of_class(ids::ANIMATION_CLIP) {
         let clip = match obj.typed::<AnimationClip>() {
             Ok(c) => c,
             Err(_) => continue,
         };
-        if clip.legacy {
-            continue; // legacy clips are driven by the Animation component, not the Animator
-        }
-        let animation = build_animation(&clip, scene, &mut path_to_bone);
-        // Attach the clip to every mesh that has bones (the common avatar case: one skeleton).
-        for mesh in out.meshes.iter_mut() {
-            if !mesh.bones.is_empty() {
-                mesh.animations.push(animation.clone());
+        let base = build_animation(&clip, scene);
+        let blend_tracks = blend_shape_tracks(&clip, out, mesh_anim_paths);
+        for (mesh_idx, mesh) in out.meshes.iter_mut().enumerate() {
+            let tracks = blend_tracks.get(mesh_idx).cloned().unwrap_or_default();
+            if !mesh.bones.is_empty() || !tracks.is_empty() {
+                mesh.animations.push(Animation {
+                    blend_shape_tracks: tracks,
+                    ..base.clone()
+                });
             }
         }
     }
 }
 
-/// Build an [`Animation`] from an [`AnimationClip`], mapping its bindings to bones.
+/// Build the bone half of an [`Animation`] from an [`AnimationClip`], mapping its bindings to
+/// bones. The blend-shape half is per mesh; see [`blend_shape_tracks`].
 #[cfg(feature = "animation")]
-fn build_animation(
-    clip: &AnimationClip,
-    scene: &Scene,
-    _path_to_bone: &mut std::collections::HashMap<u32, (usize, u32)>,
-) -> Animation {
+fn build_animation(clip: &AnimationClip, scene: &Scene) -> Animation {
     let mut tracks = Vec::new();
-    let length = clip.muscle.stop_time.max(clip.muscle.start_time);
+    let length = if clip.legacy {
+        clip.float_curves
+            .iter()
+            .filter_map(|fc| fc.curve.keys.last().map(|k| k.time))
+            .fold(0.0f32, f32::max)
+    } else {
+        clip.muscle.stop_time.max(clip.muscle.start_time)
+    };
 
     // Map each node's animation path hash to its node index. The hashes are the ones an
     // AnimationClip binding carries (`crc32` of the transform's animation path); unity-asset
@@ -1295,6 +1317,7 @@ fn build_animation(
         name: clip.name.clone(),
         length,
         tracks,
+        blend_shape_tracks: Vec::new(),
     }
 }
 
@@ -1311,6 +1334,218 @@ fn build_track(
 ) -> BoneTrack {
     let _ = (clip, node, attr);
     BoneTrack::default()
+}
+
+/// One blend-shape curve of a clip before it is assigned to a mesh: the
+/// meshes it could drive (`(mesh, channel, exact path match)`) and its keys.
+#[cfg(feature = "animation")]
+struct BlendCurveCandidate {
+    targets: Vec<(usize, u32, bool)>,
+    keys: Vec<BlendShapeKey>,
+}
+
+/// The blend-shape tracks of `clip`, per mesh index into `out.meshes`:
+/// every `blendShape.<name>` curve (generic binding or legacy float curve)
+/// resolved to the mesh at its path that carries that channel.
+#[cfg(feature = "animation")]
+fn blend_shape_tracks(
+    clip: &AnimationClip,
+    out: &RenderScene,
+    mesh_anim_paths: &[Option<String>],
+) -> Vec<Vec<BlendShapeTrack>> {
+    use unity_asset_model::hash::crc32;
+
+    let mut candidates: Vec<BlendCurveCandidate> = Vec::new();
+    if clip.legacy {
+        for fc in &clip.float_curves {
+            let Some(name) = fc.blend_shape_name() else {
+                continue;
+            };
+            let targets = out
+                .meshes
+                .iter()
+                .enumerate()
+                .filter_map(|(mesh_idx, mesh)| {
+                    let channel = mesh.blend_shapes.iter().position(|c| c.name == name)?;
+                    let path = mesh_anim_paths.get(mesh_idx)?.as_deref()?;
+                    let exact = path == fc.path;
+                    let suffix = !fc.path.is_empty()
+                        && path
+                            .strip_suffix(&fc.path)
+                            .is_some_and(|head| head.ends_with('/'));
+                    (exact || suffix).then_some((mesh_idx, channel as u32, exact))
+                })
+                .collect();
+            candidates.push(BlendCurveCandidate {
+                targets,
+                keys: legacy_curve_keys(&fc.curve),
+            });
+        }
+    } else {
+        let blend_bindings: Vec<_> = clip
+            .curve_ranges()
+            .into_iter()
+            .filter(|(binding, _)| binding.is_blend_shape())
+            .collect();
+        if !blend_bindings.is_empty() {
+            if let Ok(curves) = clip.muscle.clip.curves() {
+                for (binding, range) in blend_bindings {
+                    let Some(curve) = curves.get(range.start) else {
+                        continue;
+                    };
+                    let targets = out
+                        .meshes
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(mesh_idx, mesh)| {
+                            let channel = mesh
+                                .blend_shapes
+                                .iter()
+                                .position(|c| crc32(&c.name) == binding.attribute)?;
+                            let path = mesh_anim_paths.get(mesh_idx)?.as_deref()?;
+                            // The binding path is relative to the Animator
+                            // root: the mesh's full animation path, or a
+                            // suffix of it when the Animator is nested.
+                            let exact = crc32(path) == binding.path;
+                            let suffix = !exact
+                                && path.split('/').enumerate().skip(1).any(|(i, _)| {
+                                    let suffix =
+                                        path.split('/').skip(i).collect::<Vec<_>>().join("/");
+                                    crc32(&suffix) == binding.path
+                                });
+                            (exact || suffix).then_some((mesh_idx, channel as u32, exact))
+                        })
+                        .collect();
+                    candidates.push(BlendCurveCandidate {
+                        targets,
+                        keys: sampled_curve_keys(
+                            curve,
+                            clip.muscle.start_time,
+                            clip.muscle.stop_time,
+                        ),
+                    });
+                }
+            }
+        }
+    }
+
+    let mut per_mesh: Vec<Vec<BlendShapeTrack>> = vec![Vec::new(); out.meshes.len()];
+    for candidate in candidates {
+        if candidate.keys.is_empty() {
+            continue;
+        }
+        // An exact path match wins; a suffix match is used only when it is
+        // the sole candidate, so two meshes sharing a suffix and a channel
+        // name never both take a curve meant for one of them.
+        let exact: Vec<_> = candidate
+            .targets
+            .iter()
+            .filter(|(_, _, exact)| *exact)
+            .collect();
+        let chosen: Vec<_> = if !exact.is_empty() {
+            exact
+        } else if candidate.targets.len() == 1 {
+            candidate.targets.iter().collect()
+        } else {
+            Vec::new()
+        };
+        for (mesh_idx, channel, _) in chosen {
+            per_mesh[*mesh_idx].push(BlendShapeTrack {
+                channel: *channel,
+                keys: candidate.keys.clone(),
+            });
+        }
+    }
+    per_mesh
+}
+
+/// A baked curve as track keys spanning `start..=stop`: the segment active
+/// at `start` re-origined there, the keys inside the range as stored, and
+/// a flat key at `stop` holding the end value, so sampling clamps cleanly
+/// at both ends of the clip.
+#[cfg(feature = "animation")]
+fn sampled_curve_keys(
+    curve: &unity_asset_model::classes::animation_curves::SampledCurve,
+    start: f32,
+    stop: f32,
+) -> Vec<BlendShapeKey> {
+    if stop <= start {
+        return vec![BlendShapeKey {
+            time: start,
+            coeff: [0.0, 0.0, 0.0, curve.value(start)],
+        }];
+    }
+    let mut keys = Vec::new();
+    // The segment in effect at `start`, its polynomial shifted to start there.
+    match curve.keys.iter().rev().find(|k| k.time <= start) {
+        Some(key) => {
+            let s = start - key.time;
+            let [a, b, c, _] = key.coeff;
+            keys.push(BlendShapeKey {
+                time: start,
+                coeff: [
+                    a,
+                    3.0 * a * s + b,
+                    3.0 * a * s * s + 2.0 * b * s + c,
+                    curve.value(start),
+                ],
+            });
+        }
+        None => keys.push(BlendShapeKey {
+            time: start,
+            coeff: [0.0, 0.0, 0.0, curve.value(start)],
+        }),
+    }
+    for key in &curve.keys {
+        if key.time > start && key.time < stop {
+            keys.push(BlendShapeKey {
+                time: key.time,
+                coeff: key.coeff,
+            });
+        }
+    }
+    keys.push(BlendShapeKey {
+        time: stop,
+        coeff: [0.0, 0.0, 0.0, curve.value(stop)],
+    });
+    keys
+}
+
+/// A legacy editor curve as track keys: each Hermite segment between
+/// keyframes converted to the cubic polynomial the track samples (a
+/// stepped segment, infinite tangent, holds its left value), and a flat
+/// key at the last keyframe.
+#[cfg(feature = "animation")]
+fn legacy_curve_keys(
+    curve: &unity_asset_model::classes::curves::AnimationCurve,
+) -> Vec<BlendShapeKey> {
+    let mut keys = Vec::new();
+    for pair in curve.keys.windows(2) {
+        let (a, b) = (&pair[0], &pair[1]);
+        let dt = b.time - a.time;
+        let coeff = if dt <= 0.0 || !a.out_slope.is_finite() || !b.in_slope.is_finite() {
+            [0.0, 0.0, 0.0, a.value]
+        } else {
+            // Cubic Hermite in s (seconds since a): d = va, c = ma, and
+            // a / b from the end value and slope at s = dt.
+            let cubic =
+                (2.0 * a.value - 2.0 * b.value + dt * (a.out_slope + b.in_slope)) / (dt * dt * dt);
+            let quad = (-3.0 * a.value + 3.0 * b.value - dt * (2.0 * a.out_slope + b.in_slope))
+                / (dt * dt);
+            [cubic, quad, a.out_slope, a.value]
+        };
+        keys.push(BlendShapeKey {
+            time: a.time,
+            coeff,
+        });
+    }
+    if let Some(last) = curve.keys.last() {
+        keys.push(BlendShapeKey {
+            time: last.time,
+            coeff: [0.0, 0.0, 0.0, last.value],
+        });
+    }
+    keys
 }
 
 // ---------------------------------------------------------------------------

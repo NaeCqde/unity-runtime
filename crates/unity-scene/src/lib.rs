@@ -30,9 +30,11 @@ pub mod skin;
 pub mod terrain;
 pub mod ugui;
 
-pub use anim::{sample, sample_bones, sample_track, BonePose};
+pub use anim::{
+    sample, sample_blend_shape_track, sample_blend_shapes, sample_bones, sample_track, BonePose,
+};
 pub use framing::{frame_scene, frame_scene_at};
 pub use skin::{
     apply_blend_shapes_into, palette, palette_from, palette_into, skin_cpu, skin_cpu_stream_into,
-    skin_cpu_stream_with_blend_shapes_into,
+    skin_cpu_stream_with_blend_shapes_into, skin_cpu_with_weights,
 };

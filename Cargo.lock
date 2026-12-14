@@ -2299,7 +2299,7 @@ checksum = "ca718471876992059f251e33aafc334346ada08042b7661dd1fe313a9bced557"
 [[package]]
 name = "unity-asset-codec"
 version = "0.3.0"
-source = "git+https://github.com/NaeCqde/unity-asset?branch=main#930fe36eb7dbea98084a44f8d25df8e49790006f"
+source = "git+https://github.com/NaeCqde/unity-asset?branch=main#0248b853b79bb8813b7aaf612a9feb7cf1ba72da"
 dependencies = [
  "anyhow",
  "unity-asset-io",
@@ -2308,7 +2308,7 @@ dependencies = [
 [[package]]
 name = "unity-asset-io"
 version = "0.3.0"
-source = "git+https://github.com/NaeCqde/unity-asset?branch=main#930fe36eb7dbea98084a44f8d25df8e49790006f"
+source = "git+https://github.com/NaeCqde/unity-asset?branch=main#0248b853b79bb8813b7aaf612a9feb7cf1ba72da"
 dependencies = [
  "anyhow",
  "lz4_flex",
@@ -2320,7 +2320,7 @@ dependencies = [
 [[package]]
 name = "unity-asset-model"
 version = "0.3.0"
-source = "git+https://github.com/NaeCqde/unity-asset?branch=main#930fe36eb7dbea98084a44f8d25df8e49790006f"
+source = "git+https://github.com/NaeCqde/unity-asset?branch=main#0248b853b79bb8813b7aaf612a9feb7cf1ba72da"
 dependencies = [
  "anyhow",
  "png",
@@ -2333,7 +2333,7 @@ dependencies = [
 [[package]]
 name = "unity-asset-textures"
 version = "0.1.0"
-source = "git+https://github.com/NaeCqde/unity-asset?branch=main#930fe36eb7dbea98084a44f8d25df8e49790006f"
+source = "git+https://github.com/NaeCqde/unity-asset?branch=main#0248b853b79bb8813b7aaf612a9feb7cf1ba72da"
 dependencies = [
  "anyhow",
  "texture2ddecoder",

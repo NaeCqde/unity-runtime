@@ -3288,7 +3288,7 @@ impl Renderer {
                     submeshes,
                     bones: GpuBones { buffer, group },
                     blend_shapes: mesh.blend_shapes.clone(),
-                    blend_shape_weights: mesh.blend_shape_weights.clone(),
+                    blend_shape_weights: RefCell::new(mesh.blend_shape_weights.clone()),
                     blend_dirty: Cell::new(mesh.blend_shapes_active()),
                     bones_data: if mesh.bones.is_empty() {
                         vec![Bone {
@@ -8865,8 +8865,12 @@ impl Renderer {
     /// the morphed stream: the reproduction GPU vertex shader reads it as
     /// its vertex buffer, the CPU path and the pre-skinned real stream skin
     /// it here, and a shader-skinning real program reads it as its bind
-    /// pose. A runtime weight change marks the mesh dirty and forces this
-    /// re-evaluation at an unchanged time.
+    /// pose. The playing clip's blend-shape curves drive the weights at
+    /// `time` (the same single clip that drives the bones); a weight that
+    /// actually moves — by curve or by the runtime API — marks the mesh
+    /// dirty and forces the morphed stream to be re-evaluated and
+    /// re-uploaded, while a curve holding its weight constant costs no
+    /// re-upload.
     fn update_bones(&self, scene: &GpuScene, time: f32) {
         let mode = self.skinning_mode.get();
         let mode_changed = self.skinning_applied.get() != Some(mode);
@@ -8875,6 +8879,14 @@ impl Renderer {
         let mut flat = self.palette_flat.borrow_mut();
         let mut morph = self.morph_scratch.borrow_mut();
         for mesh in &scene.skinned_meshes {
+            // The clip's blend-shape curves at this time, over whatever
+            // weights the mesh currently holds.
+            let mut blend_weights = mesh.blend_shape_weights.borrow_mut();
+            if let Some(clip) = mesh.animations.first() {
+                if anim::sample_blend_shapes(clip, time, &mut blend_weights) {
+                    mesh.blend_dirty.set(true);
+                }
+            }
             let morph_dirty = mesh.blend_dirty.get();
             let prev = mesh.time.get();
             let time_changed =
@@ -8912,10 +8924,7 @@ impl Renderer {
             // vertex buffer and the real bind buffer re-upload it), the CPU
             // skinning path, or the pre-skinned real stream.
             let morph_active = !mesh.blend_shapes.is_empty()
-                && mesh
-                    .blend_shape_weights
-                    .iter()
-                    .any(|w| *w != 0.0 && w.is_finite());
+                && blend_weights.iter().any(|w| *w != 0.0 && w.is_finite());
             let need_base = morph_dirty
                 || mode_changed
                 || mode == SkinningMode::Cpu
@@ -8924,7 +8933,7 @@ impl Renderer {
                 skin::apply_blend_shapes_into(
                     &mesh.vertex_data,
                     &mesh.blend_shapes,
-                    &mesh.blend_shape_weights,
+                    &blend_weights,
                     &mut morph,
                 );
                 &morph
@@ -11238,14 +11247,22 @@ impl GpuScene {
         if index >= mesh.blend_shapes.len() {
             return None;
         }
-        Some(mesh.blend_shape_weights.get(index).copied().unwrap_or(0.0))
+        Some(
+            mesh.blend_shape_weights
+                .borrow()
+                .get(index)
+                .copied()
+                .unwrap_or(0.0),
+        )
     }
 
     /// Set one blend-shape channel's weight at runtime (Unity's 0..=100
     /// scale; values outside extrapolate). The next frame re-evaluates the
     /// mesh in every path — reproduction CPU/GPU skinning and both
     /// real-shader skinning shapes — even at an unchanged animation time.
-    /// Returns `false` for an out-of-range mesh or channel.
+    /// A channel the playing clip animates is driven by its curve again on
+    /// the next frame, as an Animator would overwrite it. Returns `false`
+    /// for an out-of-range mesh or channel.
     pub fn set_blend_shape_weight(&mut self, ordinal: usize, index: usize, weight: f32) -> bool {
         let Some(mesh) = self.skinned_meshes.get_mut(ordinal) else {
             return false;
@@ -11253,12 +11270,12 @@ impl GpuScene {
         if index >= mesh.blend_shapes.len() {
             return false;
         }
-        if mesh.blend_shape_weights.len() < mesh.blend_shapes.len() {
-            mesh.blend_shape_weights
-                .resize(mesh.blend_shapes.len(), 0.0);
+        let mut weights = mesh.blend_shape_weights.borrow_mut();
+        if weights.len() < mesh.blend_shapes.len() {
+            weights.resize(mesh.blend_shapes.len(), 0.0);
         }
-        if mesh.blend_shape_weights[index] != weight {
-            mesh.blend_shape_weights[index] = weight;
+        if weights[index] != weight {
+            weights[index] = weight;
             mesh.blend_dirty.set(true);
         }
         true
@@ -11382,8 +11399,10 @@ pub(crate) struct GpuSkinnedMesh {
     /// The mesh's blend-shape channels, kept so a weight change can
     /// re-evaluate the morphed stream.
     blend_shapes: Vec<BlendShape>,
-    /// Current channel weights, parallel to `blend_shapes`.
-    blend_shape_weights: Vec<f32>,
+    /// Current channel weights, parallel to `blend_shapes`. Interior
+    /// mutability because `update_bones` drives the channels the playing
+    /// clip animates at the frame time, from a shared scene.
+    blend_shape_weights: RefCell<Vec<f32>>,
     /// A weight changed since the uploaded streams were last evaluated
     /// (set at upload when the authored weights already move vertices).
     blend_dirty: Cell<bool>,

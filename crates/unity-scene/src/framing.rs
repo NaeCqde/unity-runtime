@@ -30,25 +30,31 @@ pub fn frame_scene_at(
     for mesh in &scene.meshes {
         // A blend-shape mesh frames at its morphed positions too, even
         // without bones (`skin_cpu` morphs, then skins when it can).
-        let skinned = ((mesh.skin.is_some() && !mesh.bones.is_empty())
-            || mesh.blend_shapes_active())
-        .then(|| {
-            let poses = mesh.animations.first().map_or_else(
-                || {
-                    mesh.bones
-                        .iter()
-                        .map(|b| {
-                            crate::anim::BonePose::from_matrix(&unity_render_core::Mat4(
-                                b.bind_local,
-                            ))
-                        })
-                        .collect::<Vec<_>>()
-                },
-                |clip| crate::anim::sample_bones(clip, time, &mesh.bones),
-            );
-            let palette = crate::skin::palette(mesh, &poses);
-            crate::skin::skin_cpu(mesh, &palette)
-        });
+        // The weights the clip drives at `time`, over the authored ones.
+        let mut weights = mesh.blend_shape_weights.clone();
+        if let Some(clip) = mesh.animations.first() {
+            crate::anim::sample_blend_shapes(clip, time, &mut weights);
+        }
+        let morph_active =
+            !mesh.blend_shapes.is_empty() && weights.iter().any(|w| *w != 0.0 && w.is_finite());
+        let skinned =
+            ((mesh.skin.is_some() && !mesh.bones.is_empty()) || morph_active).then(|| {
+                let poses = mesh.animations.first().map_or_else(
+                    || {
+                        mesh.bones
+                            .iter()
+                            .map(|b| {
+                                crate::anim::BonePose::from_matrix(&unity_render_core::Mat4(
+                                    b.bind_local,
+                                ))
+                            })
+                            .collect::<Vec<_>>()
+                    },
+                    |clip| crate::anim::sample_bones(clip, time, &mesh.bones),
+                );
+                let palette = crate::skin::palette(mesh, &poses);
+                crate::skin::skin_cpu_with_weights(mesh, &palette, &weights)
+            });
         let placed = |p: [f32; 3]| mesh.transform.transform_point(p);
         match skinned {
             Some(vertices) => positions.extend(vertices.into_iter().map(placed)),

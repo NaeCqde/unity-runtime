@@ -1763,8 +1763,9 @@ mod tests {
     use crate::renderer::SkinningMode;
     use unity_render_core::camera::Camera;
     use unity_render_core::model::{
-        BlendShape, BlendShapeDelta, BlendShapeFrame, Bone, CullMode as CoreCullMode,
-        MaterialProperty, RealShaderPass, RenderScene, ShaderFamily, SkinWeights, Texture,
+        Animation, BlendShape, BlendShapeDelta, BlendShapeFrame, BlendShapeKey, BlendShapeTrack,
+        Bone, CullMode as CoreCullMode, MaterialProperty, RealShaderPass, RenderScene,
+        ShaderFamily, SkinWeights, Texture,
     };
     use unity_render_core::primitives::{self, Primitive};
 
@@ -2464,6 +2465,67 @@ mod tests {
             centre(&pixels, 64, 64)[1] > 150,
             "shader-skins centre morphed"
         );
+    }
+
+    #[test]
+    fn animated_blend_shape_weight_follows_the_clip_time() {
+        let Ok(renderer) = Renderer::new() else {
+            return;
+        };
+        renderer.set_quality(QualityTier::Medium);
+        renderer.set_real_shaders_enabled(false);
+
+        // The cancel shape driven by a clip curve: weight 0 at t=0 rising
+        // linearly to 100 at t=1, so the quad moves from right-of-centre
+        // (pose only) to centred (morph cancels the pose) as time passes,
+        // and back when time rewinds — the dirty re-upload both ways.
+        let mut scene = blend_shape_quad_scene(real_material(vertex_spirv(), fragment_spirv()));
+        scene.meshes[0].animations = vec![Animation {
+            name: "cancel".to_owned(),
+            length: 1.0,
+            tracks: Vec::new(),
+            blend_shape_tracks: vec![BlendShapeTrack {
+                channel: 0,
+                keys: vec![
+                    BlendShapeKey {
+                        time: 0.0,
+                        coeff: [0.0, 0.0, 100.0, 0.0],
+                    },
+                    BlendShapeKey {
+                        time: 1.0,
+                        coeff: [0.0, 0.0, 0.0, 100.0],
+                    },
+                ],
+            }],
+        }];
+        let gpu = renderer.upload(&scene).unwrap();
+        assert_eq!(gpu.animation_length(), 1.0);
+        for mode in [SkinningMode::Gpu, SkinningMode::Cpu] {
+            renderer.set_skinning_mode(mode);
+            let pixels = renderer.render(&gpu, &camera(), 0.0, 64, 64).unwrap();
+            assert_eq!(gpu.blend_shape_weight(0, 0), Some(0.0));
+            assert!(
+                centre(&pixels, 64, 64)[0] < 80,
+                "centre empty at t=0 ({mode:?})"
+            );
+            assert!(
+                sample(&pixels, 64, 56, 32)[0] > 80,
+                "right at t=0 ({mode:?})"
+            );
+            let pixels = renderer.render(&gpu, &camera(), 1.0, 64, 64).unwrap();
+            assert_eq!(gpu.blend_shape_weight(0, 0), Some(100.0));
+            assert!(
+                centre(&pixels, 64, 64)[0] > 80,
+                "centre morphed at t=1 ({mode:?})"
+            );
+            // Rewinding time morphs back.
+            let pixels = renderer.render(&gpu, &camera(), 0.0, 64, 64).unwrap();
+            assert_eq!(gpu.blend_shape_weight(0, 0), Some(0.0));
+            assert!(
+                centre(&pixels, 64, 64)[0] < 80,
+                "centre empty again at t=0 ({mode:?})"
+            );
+        }
     }
 
     #[test]

@@ -99,15 +99,30 @@ pub fn palette_into(
 /// four bone matrices. A mesh with blend shapes but no skinning returns its morphed positions;
 /// a mesh with neither returns an empty vector.
 pub fn skin_cpu(mesh: &RenderMesh, palette: &[[f32; 16]]) -> Vec<[f32; 3]> {
+    skin_cpu_with_weights(mesh, palette, &mesh.blend_shape_weights)
+}
+
+/// [`skin_cpu`] with explicit blend-shape weights instead of the mesh's
+/// own — the weights an animation clip drives at the framing time (see
+/// [`crate::anim::sample_blend_shapes`]).
+pub fn skin_cpu_with_weights(
+    mesh: &RenderMesh,
+    palette: &[[f32; 16]],
+    blend_shape_weights: &[f32],
+) -> Vec<[f32; 3]> {
     if mesh.skin.is_none() && mesh.blend_shapes.is_empty() {
         return Vec::new();
     }
     let mut morphed = Vec::new();
-    let vertex_data: &[f32] = if mesh.blend_shapes_active() {
+    let morph_active = !mesh.blend_shapes.is_empty()
+        && blend_shape_weights
+            .iter()
+            .any(|w| *w != 0.0 && w.is_finite());
+    let vertex_data: &[f32] = if morph_active {
         apply_blend_shapes_into(
             &mesh.vertex_data,
             &mesh.blend_shapes,
-            &mesh.blend_shape_weights,
+            blend_shape_weights,
             &mut morphed,
         );
         &morphed
