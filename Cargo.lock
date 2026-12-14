@@ -2475,6 +2475,7 @@ dependencies = [
  "unity-render-core",
  "unity-scene",
  "wgpu",
+ "windows",
 ]
 
 [[package]]
