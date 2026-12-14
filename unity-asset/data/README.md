@@ -79,7 +79,7 @@
 | 279 件（VRChat モバイル系と Poiyomi 9.3 を入れる前） | 11 | Poiyomi 9.3 / VRChat モバイル / スプライト / NadeShadow / OpenLitRKS |
 | **311 件（2026-12-03 の追加後）** | **2** | `RedNightWorks/NadeShadow`, `SuperNekoya/OpenLitRKS`（公開 `.meta` が無い 2 件） |
 | **316 件（2026-12-05 の BOOTH 追加後）** | **0** | — （`vrchat package` の出力が `unresolved: 0 missing shaders, 0 unresolved scripts`） |
-| 299 件（ここから `VRChat/*` の 17 件を `vrc-toolkit` へ移した後。`unity-toolkit asset package` 単体） | 17 | すべて `VRChat/*`。`vrchat package` は `vrc-restore` が VRChat の表を重ねるので 0 に戻る |
+| 299 件（`unity-toolkit asset package` 単体） | 17 | すべて `VRChat/*`。VRChat 側では表を重ねるので 0 に戻る |
 
 ## 再現手順
 

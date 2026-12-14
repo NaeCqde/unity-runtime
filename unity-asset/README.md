@@ -45,11 +45,11 @@ Unity のアセットバンドル(UnityFS)と Unity プロジェクトのテキ�
 | `unity-asset-retarget` | 2019.4 / 2022.3 の相互変換、2022.3 から 6000.0、および一致検査 |
 | `unity-asset-rig` | humanoid のボーン名と `m_TOS` をシーングラフのノードに解決する |
 | `unity-asset-restore` | バンドルを `.unitypackage` に書き出す(プレハブ、マテリアル、テクスチャ、クリップ、メッシュ、GUID の配線)。API は feature `export` の後ろにあり、既定では無効 |
-| `unity-toolkit-cli`（リポジトリ直下 `crates/`） | `unity-toolkit asset` サブコマンド（旧 `unity-asset` バイナリ） |
+| `unity-toolkit-cli`（リポジトリ直下 `crates/`） | `unity-toolkit asset` サブコマンド |
 
-`unity-asset-rig` と `unity-asset-restore` は `vrc-toolkit` から移ってきたものです(旧 `unity-export` → `unity-extract`)。VRChat 専用の `unity-asset-vrc`(エクスプレッションメニュー)は `vrc-toolkit` の `vrc-toolkit-vrc` に移しました。`unity-asset-restore` の API は feature `export`(ほかに `json`、`trivial`、`tables`)の後ろにあり、既定では無効です。`unity-toolkit asset` と `vrchat` は `features = ["export"]` 付きで読むので、どちらのバイナリでも `package` / `restore` が使えます。
+`unity-asset-restore` の API は feature `export`(ほかに `json`、`trivial`、`tables`)の後ろにあり、既定では無効です。`unity-toolkit asset` は `features = ["export"]` 付きで読むので、`package` / `restore` が使えます。
 
-`unity-asset-restore` が使う対応表はリポジトリ直下の `data/` にあります(`shader-map.json` 299 件、`script-map.json` 35 件)。VRChat 固有の行はここには置かず、`vrc-toolkit` の `data/` にあります(`vrc-toolkit-restore` が重ねます)。
+`unity-asset-restore` が使う対応表は `unity-asset/data/` にあります(`shader-map.json` 299 件、`script-map.json` 35 件)。VRChat 固有の行はここには置かず、VRChat 側の表を重ねます。
 
 `unity-asset-io` は純粋なパーサのままです。テクスチャのデコーダにも、特定の製品を知るコードにも依存しません。クラスの意味を知るのは `unity-asset-model` から上です。
 

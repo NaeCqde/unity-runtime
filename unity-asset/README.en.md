@@ -66,9 +66,7 @@ re-serialized with only the edited values replaced.
 | `unity-asset-restore` | exports a bundle as a `.unitypackage`: prefabs, materials, textures, clips, meshes, with GUID wiring |
 | `unity-toolkit-cli` (repository-root `crates/`) | the `unity-toolkit asset` subcommand (formerly the `unity-asset` binary) |
 
-The tables `unity-asset-restore` reads live in `data/` at the root of this repository: `shader-map.json`
-(299 entries) and `script-map.json` (35 entries). VRChat's own rows are not here; they live in
-`vrc-toolkit`'s `data/`, and its `vrc-toolkit-restore` layers them on top.
+The tables `unity-asset-restore` reads live in `unity-asset/data/`: `shader-map.json` (299 entries) and `script-map.json` (35 entries). VRChat-specific rows are not kept here; they are layered on top from the VRChat side.
 
 VRChat's expressions menus (`VRCExpressionsMenu`) are VRChat-only code, so the crate that reads them moved to `vrc-toolkit`'s `vrc-toolkit-vrc`.
 

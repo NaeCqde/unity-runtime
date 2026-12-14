@@ -1,18 +1,15 @@
 # unity-render
 
-A general-purpose renderer for Unity inputs, built as a rebuild of the broken
-[vrc-toolkit](https://github.com/NaeCqde/vrc-toolkit) `view` reference,
-[Swamp Viewer](https://viewer.avatarrecovery.com). It loads any Unity input and draws it the way
+A general-purpose renderer for Unity inputs. It loads any Unity input and draws it the way
 Unity's play mode does: textured, skinned, animated and lit meshes in a window you can orbit.
 
 It is **not** limited to `.vrca`. Every Unity input the
-[unity-asset](https://github.com/NaeCqde/unity-asset) library reads loads into the same render
-scene:
+`unity-asset` library (in `../unity-asset/`) reads loads into the same render scene:
 
 | Input | What it is |
 |---|---|
 | `.bundle` / `.assets` | a UnityFS bundle: meshes, textures, materials, animations |
-| `.vrca` | a VRChat asset bundle, the format the old viewer showed |
+| `.vrca` | a VRChat asset bundle |
 | `.unitypackage` | a Unity package archive of assets |
 | `.unity` | a Unity scene |
 | a project directory | a whole Unity project, loaded through its asset database |
@@ -25,7 +22,7 @@ reader:
 - **`unity-render-core`** — the render-scene data model and everything that *fills* it: the loaders
   for each input format, the uGUI canvas data model, frustum culling and LOD settings, procedural
   primitives and the orbit camera. It contains no Unity-format parsing of its own — every field read
-  out of a bundle or scene goes through typed-class accessors on [`unity-asset`](https://github.com/NaeCqde/unity-asset), which owns the formats. No GPU, no window; it runs and is tested anywhere.
+  out of a bundle or scene goes through typed-class accessors on `unity-asset` (`../unity-asset/`), which owns the formats. No GPU, no window; it runs and is tested anywhere.
 - **`unity-scene`** — the per-frame *evaluation* layer between a loaded scene and the renderer:
   scene framing, animation-clip sampling into bone poses, bone skinning on the CPU, and the whole
   uGUI runtime (layout solving, mesh tessellation from canvas batches, hit-testing, glyph atlases).
@@ -34,10 +31,9 @@ reader:
   bone skinning, animation and lighting, to a window surface or to an offscreen PNG. It prefers a
   hardware adapter and falls back to a CPU software adapter (Mesa's lavapipe, or SwiftShader), so it
   also runs with the integrated graphics disabled or on a headless machine.
-- The CLI lives outside this directory now: `crates/unity-toolkit-cli` at the
-  repository root provides the `unity-toolkit` binary, whose `render`
-  subcommand is the former `unity-render` CLI (load an input, open a window,
-  or write one frame to a PNG with `--png`), next to the `asset` subcommand
+- The CLI lives at the repository root: `crates/unity-toolkit-cli` provides the
+  `unity-toolkit` binary, whose `render` subcommand loads an input, opens a window,
+  or writes one frame to a PNG with `--png`, next to the `asset` subcommand.
   (the former `unity-asset` CLI).
 - **`unity-render-game`** — the `orb-runner` binary: a third-person arena game on top of the
   renderer. A procedural arena of static decor plus uniquely-identified dynamic meshes (orbs,
@@ -126,10 +122,8 @@ is absent, the provider declines and the fallback is warned about on stderr.
 - **macOS**: one executable; only Apple system frameworks (Metal, Core ML)
   are dynamic, as the OS requires.
 
-## Relationship to the other repos
+## Relationship to the rest of the workspace
 
-- [unity-asset](https://github.com/NaeCqde/unity-asset) is the general-purpose Unity reader and
-  writer this renderer is built on. It reads bundles, scenes and projects and writes `.vrca` and
-  `.unitypackage`. This repo only draws what it reads.
-- [vrc-toolkit](https://github.com/NaeCqde/vrc-toolkit) is the VRChat-specific toolkit whose
-  `view` command this rebuilds. Its `view` will call into this crate once it is done.
+- `../unity-asset/` is the general-purpose Unity reader and writer this renderer
+  is built on. It reads bundles, scenes and projects and writes `.vrca` and
+  `.unitypackage`. This directory only draws what it reads.
