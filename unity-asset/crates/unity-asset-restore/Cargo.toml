@@ -1,0 +1,38 @@
+[package]
+name = "unity-asset-restore"
+description = "Restore a UnityFS bundle into an editable Unity project: prefabs, materials, textures, clips, meshes, with GUID wiring"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+## Read `.zip` inputs in [`map`](crate::map). Pulls in `zip`; off, a `.zip` has to be unpacked
+## first.
+zip = ["dep:zip"]
+## The restore itself. Off, the crate is only the shader and script tables ([`maps`]) and
+## nothing heavy: no `unity-asset-io`, no `unity-asset-model`, no `unity-asset-textures`.
+export = [
+    "dep:tokio",
+    "dep:unity-asset-io",
+    "dep:unity-asset-model",
+    "dep:unity-asset-textures",
+    "dep:unity-asset-yaml",
+    "dep:unity-asset-yaml-bridge",
+]
+
+[dependencies]
+anyhow.workspace = true
+serde_json.workspace = true
+unity-asset-package = { path = "../unity-asset-package" }
+zip = { version = "2", default-features = false, features = ["deflate"], optional = true }
+tokio = { workspace = true, features = ["fs"], optional = true }
+unity-asset-io = { path = "../unity-asset-io", optional = true }
+unity-asset-model = { path = "../unity-asset-model", optional = true }
+unity-asset-textures = { path = "../unity-asset-textures", optional = true }
+unity-asset-yaml = { path = "../unity-asset-yaml", optional = true }
+unity-asset-yaml-bridge = { path = "../unity-asset-yaml-bridge", optional = true }
+
+[dev-dependencies]
+png.workspace = true

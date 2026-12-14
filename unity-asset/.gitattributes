@@ -1,0 +1,6 @@
+# Unity のアセットはテキスト YAML。Windows のチェックアウトでも LF にして、
+# テストが行末の違いで落ちないようにする。
+* text=auto eol=lf
+*.png binary
+*.jpg binary
+*.jpg.meta text

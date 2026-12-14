@@ -1,0 +1,12 @@
+[package]
+name = "unity-asset-yaml-bridge"
+description = "Bridge between unity-asset-io's Val trees and Unity text YAML (unity-asset-yaml)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+unity-asset-io = { path = "../unity-asset-io" }
+unity-asset-yaml = { path = "../unity-asset-yaml" }

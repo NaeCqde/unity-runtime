@@ -1,0 +1,21 @@
+[package]
+name = "unity-asset"
+description = "Unity project text assets (.unity, .prefab, .asset, .mat, ...) as typed objects"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+unity-asset-io = { path = "../unity-asset-io" }
+unity-asset-yaml = { path = "../unity-asset-yaml" }
+unity-asset-yaml-bridge = { path = "../unity-asset-yaml-bridge" }
+tokio = { workspace = true, optional = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt"] }
+
+[features]
+default = ["async"]
+async = ["dep:tokio"]

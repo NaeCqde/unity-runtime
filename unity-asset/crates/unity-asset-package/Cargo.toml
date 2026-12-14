@@ -1,0 +1,19 @@
+[package]
+name = "unity-asset-package"
+description = "Read and write Unity .unitypackage archives (gzip + ustar) and the .meta importer blocks"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+flate2.workspace = true
+tokio = { workspace = true, optional = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt"] }
+
+[features]
+default = ["async"]
+async = ["dep:tokio"]
