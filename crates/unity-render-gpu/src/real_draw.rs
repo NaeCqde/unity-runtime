@@ -8,7 +8,7 @@
 //! [`RealMaterial`] and draws through it whenever the real path is active
 //! (feature compiled in, [`Renderer::set_real_shaders_enabled`] on, quality
 //! tier above Low, no explicit reproduction shader-mode override). Every other
-//! case — no SPIR-V in the bundle (DXBC-only, SMOL-V), a conversion error, an
+//! case — no SPIR-V in the bundle (DXBC-only), a conversion error, an
 //! unsupported binding or vertex channel, a pipeline wgpu rejects — keeps the
 //! material on the reproduction path, with the reason in its route label
 //! ([`Renderer::material_route_labels`]). Skinned meshes always take the

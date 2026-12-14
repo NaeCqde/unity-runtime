@@ -689,8 +689,9 @@ impl Material {
 ///
 /// Only the first usable pass is carried (the forward pass a renderer draws; shadow,
 /// depth and meta passes are the reproduction path's business). A material whose shader
-/// has no SPIR-V variant for its keywords — DXBC-only, SMOL-V-encoded, an external
-/// built-in shader — carries no program at all and falls back.
+/// has no SPIR-V variant for its keywords — DXBC-only, an external built-in
+/// shader — carries no program at all and falls back. (SMOL-V-encoded Vulkan
+/// programs are decoded to SPIR-V during extraction, so they do carry one.)
 #[derive(Debug, Clone, PartialEq)]
 pub struct RealShaderPass {
     /// The shader asset's name (`m_ParsedForm.m_Name`), for debug display.

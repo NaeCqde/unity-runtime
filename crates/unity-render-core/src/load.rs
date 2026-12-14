@@ -767,7 +767,8 @@ fn add_material(
 struct CachedShader {
     /// The typed shader (parsed form: keyword names, properties, sub-shaders/passes).
     shader: unity_asset_model::classes::shader::Shader,
-    /// Its extracted raw SPIR-V programs, by platform row and segment index.
+    /// Its extracted SPIR-V programs (SMOL-V ones decoded), by platform row and
+    /// segment index.
     spirv: Vec<unity_asset_model::classes::shader::ExtractedProgram>,
 }
 
@@ -775,8 +776,8 @@ struct CachedShader {
 /// `real-shaders` feature), or `(None, [])` when there is no usable SPIR-V program:
 /// the shader reference does not resolve inside the bundle (a built-in/external
 /// shader), the Shader object carries no parsed form this loader can read, the
-/// selected keyword variant has no compiled program, or the program bytes are not
-/// raw SPIR-V (DXBC-only, SMOL-V-encoded, source text). Every such case is the
+/// selected keyword variant has no compiled program, or the program bytes hold no
+/// SPIR-V (DXBC-only, source text; SMOL-V programs arrive decoded). Every such case is the
 /// reproduction path's material, never a load error.
 #[cfg(feature = "real-shaders")]
 fn real_shader_parts(

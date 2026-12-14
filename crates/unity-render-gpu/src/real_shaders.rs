@@ -10,8 +10,9 @@
 //!   extracted by unity-asset (`Shader::spirv_programs_from_bytes`, with the keyword
 //!   variant picked by `select_variant` there or [`select_variant_candidate`] here),
 //!   transpiled SPIR-V → WGSL by [`convert_spirv_to_wgsl`]. Only Vulkan programs are
-//!   usable this way; a Windows (DXBC) or SMOL-V-encoded program has no SPIR-V to
-//!   convert, and conversion itself can fail on features WGSL cannot express. Every
+//!   usable this way; a Windows (DXBC) program has no SPIR-V to convert (SMOL-V
+//!   programs are decoded to SPIR-V during extraction), and conversion itself can
+//!   fail on features WGSL cannot express. Every
 //!   such case falls back to reproduction — [`decide_route`] is that decision, and
 //!   [`RouteDecision::debug_label`] is the per-material debug display of it.
 //!
@@ -564,7 +565,7 @@ impl RouteDecision {
 /// `prefer_real` is the caller's switch (feature, quality tier, user setting).
 /// `conversion` is the result of converting the selected variant's SPIR-V program, or
 /// `None` when the bundle has no usable SPIR-V for this material at all (DXBC-only,
-/// SMOL-V-encoded, no matching variant, ...). Anything short of a successfully
+/// no matching variant, ...). Anything short of a successfully
 /// converted, drawable module falls back to reproduction, with the reason kept.
 pub fn decide_route(
     family: ShaderFamily,
