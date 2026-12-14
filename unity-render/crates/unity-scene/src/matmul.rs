@@ -2,13 +2,12 @@
 //!
 //! Several per-frame jobs are matrix products in disguise: bone-palette
 //! building (global x bind pose per bone), skinned-vertex transforms,
-//! light-probe SH evaluation, and texture super-resolution (a separable
-//! convolution, i.e. two matmuls). This module is the shared vocabulary
+//! and light-probe SH evaluation. This module is the shared vocabulary
 //! for running that work on whichever chip the user assigns it to, in
 //! whatever proportion:
 //!
 //! ```text
-//! skinning=gpu@70+npu@30      texture-sr=tensor@50+cpu@50
+//! skinning=gpu@70+npu@30      skinning=tensor@50+cpu@50
 //! ```
 //!
 //! Chips: [`Chip::Cpu`] runs the tiled kernel here. [`Chip::Gpu`] is
@@ -26,9 +25,8 @@
 //!
 //! Matmul-ification is not automatically faster: on CPU and on
 //! wgpu/CUDA-style GPUs the conventional dedicated implementation of
-//! a job (direct matrix product per bone, direct bilinear sampling,
-//! the vertex-shader skinning path) usually beats reformulating it
-//! as a generic matmul. So this module is the common *entry point*
+//! a job (direct matrix product per bone, the vertex-shader skinning
+//! path) usually beats reformulating it as a generic matmul. So this module is the common *entry point*
 //! (assignment, chip selection, fallback reporting — see
 //! [`run_assigned`]), while CPU/GPU shares keep executing the
 //! conventional path. The matmul form is used for NPU/Tensor shares,
@@ -283,8 +281,8 @@ pub fn run_assigned<F: FnMut(Chip, Range<usize>) -> Chip>(
 }
 
 /// One assignable job, whatever chips it can run on. Matrix-shaped
-/// jobs (bone palettes, texture super-resolution) and CPU/GPU-only
-/// jobs (hidden-mesh ray determination) share this one interface:
+/// jobs (bone palettes) and CPU/GPU-only jobs (hidden-mesh ray
+/// determination) share this one interface:
 /// the same [`Assignment`] vocabulary in, the same [`ShareOutcome`]
 /// reporting out. Chip support is a capability declaration
 /// ([`AssignedWork::available_chips`]); shares assigned to an
@@ -294,7 +292,7 @@ pub fn run_assigned<F: FnMut(Chip, Range<usize>) -> Chip>(
 /// and use the matmul form only on NPU/Tensor shares (or where
 /// measurement shows it faster).
 pub trait AssignedWork {
-    /// Job name for reports (`"skinning"`, `"texture-sr"`, ...).
+    /// Job name for reports (`"skinning"`, `"hidden-mesh"`, ...).
     fn name(&self) -> &'static str;
     /// Chips this job can actually execute on in this build.
     fn available_chips(&self) -> &'static [Chip];
@@ -438,105 +436,6 @@ pub fn batched_mat4_assigned(
     (out, outcomes)
 }
 
-/// Texture super-resolution as separable convolution matmuls: upscale
-/// an RGBA8 image by an integer `scale` with a triangle (bilinear)
-/// kernel, computed as `H * image * W^T` per channel through
-/// [`matmul_assigned`], so the work divides between chips by the same
-/// assignment vocabulary. Returns the upscaled pixels and outcomes.
-pub fn texture_sr_assigned(
-    rgba: &[u8],
-    width: usize,
-    height: usize,
-    scale: usize,
-    assignment: &Assignment,
-    providers: &[&dyn MatmulProvider],
-) -> (Vec<u8>, Vec<ShareOutcome>) {
-    let scale = scale.max(1);
-    let (ow, oh) = (width * scale, height * scale);
-    if width == 0 || height == 0 || rgba.len() < width * height * 4 {
-        return (Vec::new(), Vec::new());
-    }
-    let mut result = vec![0u8; ow * oh * 4];
-    // CPU/GPU shares: conventional direct bilinear sampling (faster
-    // than the matmul form there). NPU/Tensor shares: separable
-    // convolution as matmuls, where matrix units are the point.
-    let outcomes = run_assigned(
-        oh,
-        assignment,
-        &[Chip::Cpu, Chip::Gpu, Chip::Npu, Chip::Tensor],
-        |chip, rows| match chip {
-            Chip::Cpu | Chip::Gpu => {
-                for oy in rows {
-                    let sy =
-                        ((oy as f32 + 0.5) / scale as f32 - 0.5).clamp(0.0, (height - 1) as f32);
-                    let y0 = sy.floor() as usize;
-                    let y1 = (y0 + 1).min(height - 1);
-                    let fy = sy - y0 as f32;
-                    for ox in 0..ow {
-                        let sx =
-                            ((ox as f32 + 0.5) / scale as f32 - 0.5).clamp(0.0, (width - 1) as f32);
-                        let x0 = sx.floor() as usize;
-                        let x1 = (x0 + 1).min(width - 1);
-                        let fx = sx - x0 as f32;
-                        for c in 0..4 {
-                            let v = |x: usize, y: usize| rgba[(y * width + x) * 4 + c] as f32;
-                            let top = v(x0, y0) * (1.0 - fx) + v(x1, y0) * fx;
-                            let bot = v(x0, y1) * (1.0 - fx) + v(x1, y1) * fx;
-                            result[(oy * ow + ox) * 4 + c] =
-                                (top * (1.0 - fy) + bot * fy).round().clamp(0.0, 255.0) as u8;
-                        }
-                    }
-                }
-                chip
-            }
-            Chip::Npu | Chip::Tensor => {
-                let axis = |inp: usize, out_len: usize| -> Vec<f32> {
-                    let mut m = vec![0.0f32; out_len * inp];
-                    for i in 0..out_len {
-                        let src = (i as f32 + 0.5) / scale as f32 - 0.5;
-                        let lo = src.floor();
-                        let frac = src - lo;
-                        for (j, w) in [(lo as i32, 1.0 - frac), (lo as i32 + 1, frac)] {
-                            let jj = j.clamp(0, inp as i32 - 1) as usize;
-                            m[i * inp + jj] += w;
-                        }
-                    }
-                    m
-                };
-                let mh = axis(height, oh);
-                let mw = axis(width, ow);
-                let mut mw_t = vec![0.0f32; width * ow];
-                for i in 0..ow {
-                    for j in 0..width {
-                        mw_t[j * ow + i] = mw[i * width + j];
-                    }
-                }
-                let single = Assignment::single(chip);
-                let mut executed = Chip::Cpu;
-                for channel in 0..4 {
-                    let plane: Vec<f32> = (0..width * height)
-                        .map(|i| rgba[i * 4 + channel] as f32)
-                        .collect();
-                    let (tmp, _) =
-                        matmul_assigned(&mh, &plane, oh, height, width, &single, providers);
-                    let (up, o) = matmul_assigned(&tmp, &mw_t, oh, width, ow, &single, providers);
-                    if let Some(first) = o.first() {
-                        executed = first.executed_on;
-                    }
-                    for oy in rows.clone() {
-                        for ox in 0..ow {
-                            result[(oy * ow + ox) * 4 + channel] =
-                                up[oy * ow + ox].round().clamp(0.0, 255.0) as u8;
-                        }
-                    }
-                }
-                executed
-            }
-        },
-    );
-    (result, outcomes)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -641,17 +540,5 @@ mod tests {
         assert_eq!(out[0][14], 31.0);
         assert_eq!(outcomes[0].assigned, Chip::Tensor);
         assert_eq!(outcomes[0].executed_on, Chip::Cpu);
-    }
-
-    #[test]
-    fn texture_sr_upscales_and_covers_rows() {
-        let rgba = vec![0, 0, 0, 255, 255, 255, 255, 255];
-        let assignment = Assignment::parse("npu@50+cpu@50").unwrap();
-        let (out, outcomes) = texture_sr_assigned(&rgba, 2, 1, 2, &assignment, &[]);
-        assert_eq!(out.len(), 4 * 2 * 4);
-        assert!(!outcomes.is_empty());
-        // Left edge stays dark, right edge bright.
-        assert!(out[0] < 64);
-        assert!(out[(4 - 1) * 4] > 192);
     }
 }

@@ -143,11 +143,11 @@ pub struct RenderArgs {
     no_controls: bool,
 
     /// Choose which chip runs a feature: `--backend <feature>=<chip>`, repeatable.
-    /// Features: `hidden-mesh` (hidden-mesh closing), `texture-sr` (texture
-    /// super-resolution) and `skinning` (skinned-vertex evaluation). Chips:
-    /// `auto` (default), `cpu`, `gpu` or `npu`. Examples:
+    /// Features: `hidden-mesh` (hidden-mesh closing) and `skinning`
+    /// (skinned-vertex evaluation). Chips: `auto` (default), `cpu`,
+    /// `gpu` or `npu`. Examples:
     /// `--backend hidden-mesh=gpu --backend skinning=cpu`,
-    /// `--backend texture-sr=npu`. A chip this build or machine cannot run
+    /// `--backend skinning=npu`. A chip this build or machine cannot run
     /// for that feature falls back with a warning instead of failing.
     #[arg(long = "backend", value_name = "FEATURE=CHIP")]
     backends: Vec<String>,

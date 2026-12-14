@@ -104,9 +104,9 @@ pub struct Options {
     /// `real-shaders` feature, a tier above Low, and no shader override).
     pub real_shaders: bool,
     /// Per-feature compute-backend choices (`--backend <feature>=<chip>`):
-    /// which chip runs hidden-mesh closing, texture super-resolution and
-    /// skinning. Defaults to `auto` for every feature; unavailable
-    /// requests fall back with a warning instead of failing.
+    /// which chip runs hidden-mesh closing and skinning. Defaults to
+    /// `auto` for every feature; unavailable requests fall back with a
+    /// warning instead of failing.
     pub backends: BackendConfig,
     /// User-selected precision level for approximation paths
     /// (skinning influences, texture mip skipping, LOD thresholds).

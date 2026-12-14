@@ -5,13 +5,13 @@
 //!
 //! ```text
 //! unity-render scene.vrca --backend hidden-mesh=gpu --backend skinning=cpu
-//! unity-render scene.vrca --backend texture-sr=npu
+//! unity-render scene.vrca --backend skinning=npu
 //! unity-render scene.vrca --backend skinning=gpu@70+npu@30
 //! ```
 //!
 //! A chip may carry a share weight (`gpu@70+npu@30`): matrix-shaped
-//! work (bone palettes, texture super-resolution) then divides its
-//! rows between chips in that proportion. `tensor` names a discrete
+//! work (bone palettes) then divides its rows between chips in that
+//! proportion. `tensor` names a discrete
 //! GPU's tensor cores; without a host tensor provider the share runs
 //! the tiled compute kernel on that GPU (see `unity_scene::matmul`),
 //! and the fallback is reported, never silent.
@@ -72,19 +72,16 @@ impl Backend {
 pub enum BackendFeature {
     /// Hidden-mesh closing (lightweighting ray determination).
     HiddenMesh,
-    /// Texture super-resolution / compression at load time.
-    TextureSr,
     /// Skinned-vertex evaluation.
     Skinning,
 }
 
 impl BackendFeature {
-    pub const ALL: [Self; 3] = [Self::HiddenMesh, Self::TextureSr, Self::Skinning];
+    pub const ALL: [Self; 2] = [Self::HiddenMesh, Self::Skinning];
 
     pub fn from_name(name: &str) -> Option<Self> {
         match name.trim().to_ascii_lowercase().as_str() {
             "hidden-mesh" | "hidden_mesh" | "hiddenmesh" => Some(Self::HiddenMesh),
-            "texture-sr" | "texture_sr" | "texturesr" => Some(Self::TextureSr),
             "skinning" => Some(Self::Skinning),
             _ => None,
         }
@@ -93,14 +90,13 @@ impl BackendFeature {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::HiddenMesh => "hidden-mesh",
-            Self::TextureSr => "texture-sr",
             Self::Skinning => "skinning",
         }
     }
 
     /// Backends this feature can actually run on in this build. A request
     /// outside this list falls back with a warning instead of crashing.
-    /// Matrix-shaped features (skinning palettes, texture-sr) execute on
+    /// Matrix-shaped features (skinning palettes) execute on
     /// every chip through `unity_scene::matmul`; NPU/Tensor shares without
     /// a linked device provider run the tiled kernel and report it.
     pub fn available(&self) -> &'static [Backend] {
@@ -120,7 +116,6 @@ impl BackendFeature {
             Self::HiddenMesh => &[Backend::Gpu],
             #[cfg(any(not(feature = "hidden-mesh-close"), not(feature = "backend-gpu")))]
             Self::HiddenMesh => &[Backend::Cpu],
-            Self::TextureSr => &[Backend::Cpu, Backend::Gpu, Backend::Npu, Backend::Tensor],
             Self::Skinning => &[Backend::Cpu, Backend::Gpu, Backend::Npu, Backend::Tensor],
         }
     }
@@ -134,7 +129,6 @@ impl BackendFeature {
             Self::HiddenMesh => Backend::Auto,
             #[cfg(any(not(feature = "hidden-mesh-close"), not(feature = "backend-gpu")))]
             Self::HiddenMesh => Backend::Cpu,
-            Self::TextureSr => Backend::Auto,
             Self::Skinning => Backend::Gpu,
         }
     }
@@ -144,7 +138,6 @@ impl BackendFeature {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct BackendConfig {
     pub hidden_mesh: Backend,
-    pub texture_sr: Backend,
     pub skinning: Backend,
     /// Primary rendering device (`--gpu-device`); `auto` is the
     /// discrete GPU when present.
@@ -153,7 +146,6 @@ pub struct BackendConfig {
     /// `--backend <feature>=gpu:<device>` (the largest gpu share's
     /// device; `gpu:dual` therefore reports the discrete GPU).
     pub hidden_mesh_device: Option<unity_render_gpu::GpuDeviceSelector>,
-    pub texture_sr_device: Option<unity_render_gpu::GpuDeviceSelector>,
     pub skinning_device: Option<unity_render_gpu::GpuDeviceSelector>,
     /// Per-feature weighted GPU device shares, in flag order. The
     /// `gpu:dual` preset lands here already expanded:
@@ -161,12 +153,10 @@ pub struct BackendConfig {
     /// `gpu:dual`, exactly as if `gpu:dgpu@74+gpu:igpu@26` (scaled)
     /// had been written. Empty when no gpu share named a device.
     pub hidden_mesh_device_shares: Vec<(unity_render_gpu::GpuDeviceSelector, f32)>,
-    pub texture_sr_device_shares: Vec<(unity_render_gpu::GpuDeviceSelector, f32)>,
     pub skinning_device_shares: Vec<(unity_render_gpu::GpuDeviceSelector, f32)>,
     /// Per-feature chip shares (`gpu@70+npu@30`); `None` = the single
     /// chip in the fields above carries all the work.
     pub hidden_mesh_assignment: Option<unity_scene::matmul::Assignment>,
-    pub texture_sr_assignment: Option<unity_scene::matmul::Assignment>,
     pub skinning_assignment: Option<unity_scene::matmul::Assignment>,
 }
 
@@ -185,7 +175,6 @@ impl BackendConfig {
     pub fn get(&self, feature: BackendFeature) -> Backend {
         match feature {
             BackendFeature::HiddenMesh => self.hidden_mesh,
-            BackendFeature::TextureSr => self.texture_sr,
             BackendFeature::Skinning => self.skinning,
         }
     }
@@ -193,7 +182,6 @@ impl BackendConfig {
     pub fn set(&mut self, feature: BackendFeature, backend: Backend) {
         match feature {
             BackendFeature::HiddenMesh => self.hidden_mesh = backend,
-            BackendFeature::TextureSr => self.texture_sr = backend,
             BackendFeature::Skinning => self.skinning = backend,
         }
     }
@@ -201,7 +189,6 @@ impl BackendConfig {
     pub fn device(&self, feature: BackendFeature) -> Option<&unity_render_gpu::GpuDeviceSelector> {
         match feature {
             BackendFeature::HiddenMesh => self.hidden_mesh_device.as_ref(),
-            BackendFeature::TextureSr => self.texture_sr_device.as_ref(),
             BackendFeature::Skinning => self.skinning_device.as_ref(),
         }
     }
@@ -213,7 +200,6 @@ impl BackendConfig {
     ) {
         match feature {
             BackendFeature::HiddenMesh => self.hidden_mesh_device = device,
-            BackendFeature::TextureSr => self.texture_sr_device = device,
             BackendFeature::Skinning => self.skinning_device = device,
         }
     }
@@ -226,7 +212,6 @@ impl BackendConfig {
     ) -> &[(unity_render_gpu::GpuDeviceSelector, f32)] {
         match feature {
             BackendFeature::HiddenMesh => &self.hidden_mesh_device_shares,
-            BackendFeature::TextureSr => &self.texture_sr_device_shares,
             BackendFeature::Skinning => &self.skinning_device_shares,
         }
     }
@@ -238,7 +223,6 @@ impl BackendConfig {
     ) {
         match feature {
             BackendFeature::HiddenMesh => self.hidden_mesh_device_shares = shares,
-            BackendFeature::TextureSr => self.texture_sr_device_shares = shares,
             BackendFeature::Skinning => self.skinning_device_shares = shares,
         }
     }
@@ -250,7 +234,6 @@ impl BackendConfig {
         use unity_scene::matmul::{Assignment, Chip};
         let explicit = match feature {
             BackendFeature::HiddenMesh => &self.hidden_mesh_assignment,
-            BackendFeature::TextureSr => &self.texture_sr_assignment,
             BackendFeature::Skinning => &self.skinning_assignment,
         };
         if let Some(a) = explicit {
@@ -271,7 +254,6 @@ impl BackendConfig {
     ) {
         match feature {
             BackendFeature::HiddenMesh => self.hidden_mesh_assignment = assignment,
-            BackendFeature::TextureSr => self.texture_sr_assignment = assignment,
             BackendFeature::Skinning => self.skinning_assignment = assignment,
         }
     }
@@ -609,13 +591,12 @@ mod tests {
         let config = parse(&[
             "hidden-mesh=gpu",
             "skinning=cpu",
-            "texture-sr=npu",
+            "skinning=npu",
             "hidden-mesh=cpu",
         ])
         .unwrap();
         assert_eq!(config.hidden_mesh, Backend::Cpu);
-        assert_eq!(config.skinning, Backend::Cpu);
-        assert_eq!(config.texture_sr, Backend::Npu);
+        assert_eq!(config.skinning, Backend::Npu);
     }
 
     #[test]
@@ -631,17 +612,15 @@ mod tests {
 
     #[test]
     fn unavailable_requests_fall_back_with_a_warning() {
-        let config = parse(&["hidden-mesh=npu", "texture-sr=npu", "skinning=npu"]).unwrap();
+        let config = parse(&["hidden-mesh=npu", "skinning=npu"]).unwrap();
         let hidden = config.resolve(BackendFeature::HiddenMesh);
         #[cfg(not(feature = "hidden-mesh-close"))]
         assert_eq!(hidden.used, Backend::Cpu);
         #[cfg(feature = "hidden-mesh-close")]
         assert_eq!(hidden.used, Backend::Auto);
         assert!(hidden.warning.unwrap().contains("falling back"));
-        // texture-sr and skinning are matrix work: npu shares execute
+        // Skinning is matrix work: npu shares execute
         // (tiled-kernel fallback reported), they do not fall back.
-        let texture = config.resolve(BackendFeature::TextureSr);
-        assert_eq!(texture.used, Backend::Npu);
         let skinning = config.resolve(BackendFeature::Skinning);
         assert_eq!(skinning.used, Backend::Npu);
         assert!(!config.warnings().is_empty());
@@ -649,12 +628,12 @@ mod tests {
 
     #[test]
     fn chip_shares_parse_and_primary_wins() {
-        let config = parse(&["skinning=gpu@70+npu@30", "texture-sr=tensor@50+cpu@50"]).unwrap();
+        let config = parse(&["skinning=gpu@70+npu@30", "hidden-mesh=tensor@50+cpu@50"]).unwrap();
         assert_eq!(config.skinning, Backend::Gpu);
         let a = config.assignment(BackendFeature::Skinning);
         assert_eq!(a.split_ranges(100)[0].1, 0..70);
         assert_eq!(a.split_ranges(100)[1].1, 70..100);
-        assert_eq!(config.texture_sr, Backend::Tensor);
+        assert_eq!(config.hidden_mesh, Backend::Tensor);
         assert!(parse(&["skinning=gpu@0"]).is_err());
         assert!(parse(&["skinning=gpu@x"]).is_err());
         // A later plain flag clears earlier shares.
@@ -665,12 +644,7 @@ mod tests {
     #[test]
     fn gpu_device_suffix_parses_per_feature() {
         use unity_render_gpu::GpuDeviceSelector;
-        let config = parse(&[
-            "hidden-mesh=gpu:igpu",
-            "skinning=gpu:dual",
-            "texture-sr=gpu:name:5080",
-        ])
-        .unwrap();
+        let config = parse(&["hidden-mesh=gpu:igpu", "skinning=gpu:dual"]).unwrap();
         assert_eq!(config.hidden_mesh, Backend::Gpu);
         assert_eq!(
             config.hidden_mesh_device,
@@ -718,8 +692,9 @@ mod tests {
             unity_scene::matmul::DUAL_PRESET_IGPU_WEIGHT as f64,
             unity_render_gpu::DUAL_PRESET_IGPU_WEIGHT
         );
+        let named = parse(&["skinning=gpu:name:5080"]).unwrap();
         assert_eq!(
-            config.texture_sr_device,
+            named.skinning_device,
             Some(GpuDeviceSelector::Name("5080".to_string()))
         );
         // Plain gpu clears a previous device assignment.
