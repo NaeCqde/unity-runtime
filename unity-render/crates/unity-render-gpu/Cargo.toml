@@ -66,6 +66,10 @@ directml = ["unity-scene/tensor", "dep:windows"]
 # trait and fallback dispatch. No model, no interpolation; off by default
 # and native-resolution passthrough when enabled without a provider.
 upscale = []
+# External frame sources (see external_source): video / browser-view
+# entry points. Host supplies frames; no decoder or WebView inside.
+# Off by default, no behaviour change unless a source is registered.
+external-sources = []
 
 [[example]]
 name = "hidden_mesh_backend"

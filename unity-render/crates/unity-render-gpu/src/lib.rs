@@ -21,6 +21,8 @@
 
 #[cfg(feature = "directml")]
 pub mod directml;
+#[cfg(feature = "external-sources")]
+pub mod external_source;
 pub mod gpu_devices;
 #[cfg(feature = "hidden-mesh-close-gpu")]
 pub mod hidden_mesh;
@@ -45,6 +47,11 @@ pub mod vr_display;
 
 #[cfg(feature = "directml")]
 pub use directml::DirectMLMatmulProvider;
+#[cfg(feature = "external-sources")]
+pub use external_source::{
+    BrowserInputEvent, ExternalFrame, ExternalFrameOutcome, ExternalFrameSource,
+    ExternalPixelFormat, ExternalSourceConfig, ExternalSourceKind, ExternalSourceRegistry,
+};
 pub use gpu_devices::{
     dual_adapter_indices, dual_preset_weight, list_gpu_adapters, resolve_adapter_index,
     select_adapter_index, split_ranges, GpuAdapterInfo, GpuDeviceKind, GpuDeviceSelector,

@@ -126,6 +126,7 @@ directml = ["unity-render-gpu/directml"]
 # Upscaler trait + fallback). No model ships; off by default, and native
 # passthrough without a provider.
 upscale = ["unity-render-gpu/upscale"]
+external-sources = ["unity-render-gpu/external-sources"]
 
 # Forwarded to unity-render-core: which --precision presets are compiled
 # into the binary. All on by default; a small build turns default features
