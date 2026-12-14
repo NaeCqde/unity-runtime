@@ -104,6 +104,28 @@ cargo run --release -p unity-render-game -- --seed 7
 cargo run --release -p unity-render-game -- --render-png out.png --time 2.0
 ```
 
+## Distribution: one executable
+
+The shipped form is a single executable file. Everything except GPU/NPU
+(and window-system) libraries is bundled into it; those are loaded from the
+host at runtime — Vulkan/OpenGL drivers, `libcuda`, rocBLAS/HIP, DirectML,
+Core ML, Wayland/X11 — and are never shipped alongside. When such a library
+is absent, the provider declines and the fallback is warned about on stderr.
+
+- **Linux (musl)**: `x86_64-unknown-linux-musl` / `aarch64-unknown-linux-musl`
+  with static CRT (`.cargo/config.toml`): one self-contained file, no libc
+  and no ELF interpreter. Caveat: a fully static musl binary cannot
+  `dlopen()` the host's glibc-linked GPU drivers, so on a glibc system this
+  build runs its CPU/headless paths and GPU providers decline with a stderr
+  warning. For host-GPU rendering on glibc systems use the
+  `*-unknown-linux-gnu` build, which bundles everything except glibc and the
+  GPU/window system libraries.
+- **Windows**: MSVC runtime linked statically (`+crt-static`, x86_64 and
+  aarch64), so the single `.exe` needs no Visual C++ redistributable.
+  DirectML/D3D12 and the NVIDIA driver library are loaded dynamically.
+- **macOS**: one executable; only Apple system frameworks (Metal, Core ML)
+  are dynamic, as the OS requires.
+
 ## Relationship to the other repos
 
 - [unity-asset](https://github.com/NaeCqde/unity-asset) is the general-purpose Unity reader and

@@ -80,3 +80,55 @@ jobs:
           cargo check --profile ${{ matrix.profile }}
           -p unity-render-core -p unity-scene -p unity-render-gpu
           --all-features --target ${{ matrix.target }}
+  # Single-file Linux distribution builds: musl + static CRT. Everything
+  # except GPU/NPU/window system libraries (loaded from the host at runtime)
+  # is bundled into the one executable; verify there is no ELF interpreter
+  # and no dynamic dependency, and that the binary at least starts.
+  # LTO policy: x86_64 fat LTO (`release`); aarch64 cross-builds from the x64
+  # host, so it also keeps fat LTO, matching the Linux ARM rule.
+  # Caveat: a fully static musl binary cannot dlopen() the host's
+  # glibc-linked GPU drivers, so on a glibc system it runs its CPU/headless
+  # paths and GPU providers decline with a stderr warning.
+  musl-static:
+    name: musl-static (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [x86_64-unknown-linux-musl, aarch64-unknown-linux-musl]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Build CLI (musl, static)
+        # rust-lld + the self-contained musl libc from rustup; no C toolchain
+        # needed. x11-dl/libloading pass -ldl, which on musl is an empty stub
+        # archive (dlopen itself lives in libc), so provide that stub.
+        run: |
+          mkdir -p /tmp/musl-stubs
+          printf '!<arch>\n' > /tmp/musl-stubs/libdl.a
+          linker="$(rustc --print sysroot)/lib/rustlib/x86_64-unknown-linux-gnu/bin/rust-lld"
+          env_name="CARGO_TARGET_$(echo '${{ matrix.target }}' | tr 'a-z-' 'A-Z_')_LINKER"
+          export "$env_name=$linker"
+          export RUSTFLAGS="-C target-feature=+crt-static -L /tmp/musl-stubs"
+          cargo build --profile release -p unity-toolkit-cli --target ${{ matrix.target }}
+      - name: Verify single-file (no interpreter, no dynamic deps)
+        run: |
+          bin=target/${{ matrix.target }}/release/unity-toolkit
+          file "$bin"
+          if readelf -lW "$bin" | grep -q INTERP; then
+            echo "unexpected ELF interpreter in static musl binary" >&2; exit 1
+          fi
+          if readelf -dW "$bin" 2>/dev/null | grep -q NEEDED; then
+            echo "unexpected dynamic dependency in static musl binary" >&2
+            readelf -dW "$bin" >&2; exit 1
+          fi
+      - name: Smoke test (native arch only)
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        run: ./target/${{ matrix.target }}/release/unity-toolkit --help > /dev/null
+      - uses: actions/upload-artifact@v4
+        with:
+          name: unity-toolkit-${{ matrix.target }}
+          path: target/${{ matrix.target }}/release/unity-toolkit
