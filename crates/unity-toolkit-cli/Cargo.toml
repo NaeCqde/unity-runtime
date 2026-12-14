@@ -63,7 +63,7 @@ serde_json.workspace = true
 [features]
 # What a full desktop build wants: the interactive window plus decoded textures and animation,
 # and the `asset` subcommand.
-default = ["window", "textures", "animation", "world", "vr", "reproduction", "precision-exact", "precision-balanced", "precision-fast", "backend-cpu", "backend-gpu", "matmul-gpu", "asset"]
+default = ["window", "textures", "animation", "world", "vr", "reproduction", "precision-exact", "precision-balanced", "precision-fast", "backend-cpu", "backend-gpu", "matmul-gpu", "npu", "tensor", "asset"]
 
 # The `asset` subcommand (the former unity-asset CLI: inspect, dump, extract and
 # restore Unity asset bundles). On by default. A render-only small build turns
@@ -109,6 +109,12 @@ real-shaders = ["unity-render-gpu/real-shaders"]
 hidden-mesh-close = ["unity-render-gpu/hidden-mesh-close-gpu"]
 # Forwarded to unity-render-gpu: wgpu compute tiled matmul for gpu/tensor shares.
 matmul-gpu = ["unity-render-gpu/matmul-gpu"]
+# Forwarded to unity-render-gpu: real NPU (macOS Core ML / Neural
+# Engine) and NVIDIA Tensor-core (game-driver dynamic load) matmul
+# providers. Default-on; both decline gracefully where the hardware
+# or driver is absent, and a build without them stays lighter.
+npu = ["unity-render-gpu/npu"]
+tensor = ["unity-render-gpu/tensor"]
 
 # Forwarded to unity-render-core: which --precision presets are compiled
 # into the binary. All on by default; a small build turns default features

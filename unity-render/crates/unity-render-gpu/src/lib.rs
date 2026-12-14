@@ -24,6 +24,10 @@ pub mod gpu_devices;
 pub mod hidden_mesh;
 #[cfg(feature = "matmul-gpu")]
 pub mod matmul;
+#[cfg(feature = "npu")]
+pub mod npu;
+#[cfg(feature = "tensor")]
+pub mod tensor;
 pub(crate) mod real_draw;
 pub mod real_shaders;
 pub mod renderer;
@@ -40,6 +44,10 @@ pub use hidden_mesh::{
 };
 #[cfg(feature = "matmul-gpu")]
 pub use matmul::GpuMatmulProvider;
+#[cfg(feature = "npu")]
+pub use npu::NpuMatmulProvider;
+#[cfg(feature = "tensor")]
+pub use tensor::TensorMatmulProvider;
 pub use real_shaders::{
     classify_skinning, convert_spirv_to_wgsl, decide_route, merge_stage_conversions, BonePalette,
     ConvertedShader, RealShaderError, RouteDecision, ShaderRoute, SkinningCompat,

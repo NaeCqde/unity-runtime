@@ -44,6 +44,14 @@ backend-gpu = ["unity-render-core/backend-gpu"]
 # wgpu compute tiled matmul: the Gpu chip path for matrix work, and the
 # discrete-GPU execution for tensor shares without a tensor provider.
 matmul-gpu = []
+# Real NPU matmul provider: on macOS, Core ML with cpuAndNeuralEngine
+# (Apple Neural Engine), model generated+compiled at runtime inside
+# the one executable. No shipped model file, no helper process.
+npu = ["unity-scene/npu"]
+# Real NVIDIA Tensor-core matmul provider: dynamically loads the
+# game-driver library (nvcuda.dll / libcuda.so.1) and JITs an
+# embedded PTX mma kernel. No CUDA Toolkit or cuBLAS required.
+tensor = ["unity-scene/tensor"]
 
 [[example]]
 name = "hidden_mesh_backend"
