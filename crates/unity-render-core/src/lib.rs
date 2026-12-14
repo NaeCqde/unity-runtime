@@ -27,6 +27,8 @@
 
 pub mod camera;
 pub mod culling;
+#[cfg(feature = "hidden-mesh-close")]
+pub mod lightweight;
 pub mod load;
 pub mod math;
 pub mod model;

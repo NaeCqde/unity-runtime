@@ -53,3 +53,8 @@ fs = []
 # scene carries no shader bytecode, and every material takes the reproduction path.
 # The renderer crate's `real-shaders` feature turns this on.
 real-shaders = ["bundle"]
+
+# Automatic hidden-mesh closing (lightweighting): remove triangles no outside
+# viewpoint can see and cap the boundary. Off by default: skinning and blend
+# shapes can reveal bind-pose-hidden parts, so enabling is a deliberate choice.
+hidden-mesh-close = []
