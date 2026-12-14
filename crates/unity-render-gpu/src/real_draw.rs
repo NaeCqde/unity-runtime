@@ -2237,6 +2237,7 @@ mod tests {
             .map(|i| Bone {
                 parent: u32::MAX,
                 name: format!("bone{i}"),
+                path: String::new(),
                 bind_local: if i == 0 { translated } else { identity },
             })
             .collect();

@@ -3294,6 +3294,7 @@ impl Renderer {
                         vec![Bone {
                             parent: u32::MAX,
                             name: "(blend shape root)".to_owned(),
+                            path: String::new(),
                             bind_local: IDENTITY,
                         }]
                     } else {

@@ -59,7 +59,7 @@ use crate::model::RenderScene;
 #[cfg(feature = "textures")]
 use crate::model::Texture;
 #[cfg(feature = "animation")]
-use crate::model::{Animation, BlendShapeKey, BlendShapeTrack, BoneTrack};
+use crate::model::{Animation, BlendShapeKey, BlendShapeTrack, BoneTrack, CurveKey};
 #[cfg(feature = "bundle")]
 use crate::model::{
     BlendShape, BlendShapeDelta, BlendShapeFrame, Bone, Material as RenderMaterial, RenderLayer,
@@ -701,7 +701,7 @@ fn mesh_filter_mesh(
 #[cfg(feature = "bundle")]
 fn build_bones(
     resolver: &Resolver<'_>,
-    _scene: &Scene,
+    scene: &Scene,
     renderer: &Renderer,
     from_file: usize,
 ) -> Result<Vec<Bone>> {
@@ -712,10 +712,15 @@ fn build_bones(
         if bone_ptr.is_null() {
             continue;
         }
-        let transform = match resolver.resolve_opt(from_file, *bone_ptr) {
-            Some(o) => o.typed::<unity_asset_model::classes::transform::Transform>()?,
-            None => continue,
+        let Some(bone_obj) = resolver.resolve_opt(from_file, *bone_ptr) else {
+            continue;
         };
+        let transform = bone_obj.typed::<unity_asset_model::classes::transform::Transform>()?;
+        // The animation path a clip binding names this bone by.
+        let path = scene
+            .by_transform(bone_obj.file_index, bone_obj.path_id())
+            .map(|node| scene.nodes[node].anim_path.clone())
+            .unwrap_or_default();
         let idx = bones.len() as u32;
         index_of.insert(bone_ptr.path_id, idx);
 
@@ -741,6 +746,7 @@ fn build_bones(
         bones.push(Bone {
             parent,
             name,
+            path,
             bind_local,
         });
     }
@@ -1241,99 +1247,348 @@ fn add_texture(
 ///
 /// A non-legacy clip's generic bindings carry a `path` hash (the CRC-32 of the animated
 /// object's animation path relative to the Animator root) and, for a blend-shape weight, an
-/// `attribute` hash that is the CRC-32 of the channel name. A legacy clip's `m_FloatCurves`
-/// carry the same information as strings (`path`, `blendShape.<name>`). Either way the curve
-/// is attached to the mesh whose renderer sits at that path and which has that channel; when
+/// `attribute` hash that is the CRC-32 of the channel name; a Transform binding (typeID 4)
+/// instead carries the property number in `attribute` (1 position, 2 rotation, 3 scale,
+/// 4 Euler angles) and owns that vector's curves. A legacy clip's `m_FloatCurves` carry the
+/// same information as strings (`path`, `blendShape.<name>`, `m_LocalPosition.x`, ...).
+/// Either way a curve is attached to the mesh whose renderer or bone sits at that path; when
 /// no mesh matches the full path (the Animator sits below the scene root, so binding paths
 /// are relative to it), a unique suffix match is used instead. The clip itself is attached
 /// to every mesh with bones (the common avatar case: one skeleton) and to any mesh it drives
-/// blend shapes on, with only that mesh's own blend-shape tracks.
+/// blend shapes on, with only that mesh's own bone and blend-shape tracks.
+///
+/// Humanoid muscle curves (Animator bindings whose attribute is a muscle index) are not
+/// decoded yet: they need the Avatar's humanoid mapping and muscle limits to turn into bone
+/// rotations, so a humanoid clip currently contributes only its generic Transform and
+/// blend-shape curves.
 #[cfg(feature = "animation")]
 fn add_animations(
     resolver: &Resolver<'_>,
-    scene: &Scene,
+    _scene: &Scene,
     out: &mut RenderScene,
     mesh_anim_paths: &[Option<String>],
 ) {
+    // Each mesh's bones' path hashes (exact, then every suffix), computed
+    // once: a clip's Transform bindings resolve against them per mesh.
+    let bone_hashes: Vec<Vec<(u32, Vec<u32>)>> = out
+        .meshes
+        .iter()
+        .map(|mesh| {
+            mesh.bones
+                .iter()
+                .map(|bone| path_hashes(&bone.path))
+                .collect()
+        })
+        .collect();
     for obj in &resolver.of_class(ids::ANIMATION_CLIP) {
         let clip = match obj.typed::<AnimationClip>() {
             Ok(c) => c,
             Err(_) => continue,
         };
-        let base = build_animation(&clip, scene);
+        let decoded = decode_bone_tracks(&clip);
         let blend_tracks = blend_shape_tracks(&clip, out, mesh_anim_paths);
         for (mesh_idx, mesh) in out.meshes.iter_mut().enumerate() {
-            let tracks = blend_tracks.get(mesh_idx).cloned().unwrap_or_default();
-            if !mesh.bones.is_empty() || !tracks.is_empty() {
-                mesh.animations.push(Animation {
-                    blend_shape_tracks: tracks,
-                    ..base.clone()
-                });
+            let blend = blend_tracks.get(mesh_idx).cloned().unwrap_or_default();
+            if mesh.bones.is_empty() && blend.is_empty() {
+                continue;
             }
+            let tracks = resolve_bone_tracks(&decoded, mesh, &bone_hashes[mesh_idx]);
+            mesh.animations.push(Animation {
+                name: clip.name.clone(),
+                length: clip_length(&clip),
+                tracks,
+                blend_shape_tracks: blend,
+            });
         }
     }
 }
 
-/// Build the bone half of an [`Animation`] from an [`AnimationClip`], mapping its bindings to
-/// bones. The blend-shape half is per mesh; see [`blend_shape_tracks`].
+/// A clip's length in seconds: the muscle clip's stop time, or the last
+/// legacy float-curve key.
 #[cfg(feature = "animation")]
-fn build_animation(clip: &AnimationClip, scene: &Scene) -> Animation {
-    let mut tracks = Vec::new();
-    let length = if clip.legacy {
+fn clip_length(clip: &AnimationClip) -> f32 {
+    if clip.legacy {
         clip.float_curves
             .iter()
             .filter_map(|fc| fc.curve.keys.last().map(|k| k.time))
             .fold(0.0f32, f32::max)
     } else {
         clip.muscle.stop_time.max(clip.muscle.start_time)
-    };
-
-    // Map each node's animation path hash to its node index. The hashes are the ones an
-    // AnimationClip binding carries (`crc32` of the transform's animation path); unity-asset
-    // computes them so this side never hashes a path itself.
-    let path_hash_to_node: std::collections::HashMap<u32, usize> = scene
-        .path_hashes()
-        .into_iter()
-        .filter_map(|(hash, path)| scene.find_by_path(&path).map(|i| (hash, i)))
-        .collect();
-
-    // For each binding, find the bone it drives and read its curves.
-    for binding in clip.binding.bindings.iter() {
-        let node_idx = match path_hash_to_node.get(&binding.path) {
-            Some(&i) => i,
-            None => continue,
-        };
-        let node = &scene.nodes[node_idx];
-        // The attribute hash tells us which transform property this binding drives.
-        let attr = binding.attribute;
-        let track = build_track(clip, node, attr);
-        if track.times.is_empty() {
-            continue;
-        }
-        tracks.push(track);
-    }
-
-    Animation {
-        name: clip.name.clone(),
-        length,
-        tracks,
-        blend_shape_tracks: Vec::new(),
     }
 }
 
-/// Build one [`BoneTrack`] for a binding's attribute.
-///
-/// The curve data lives in the clip's [`Clip`]; the binding's position among the bindings of the
-/// same attribute selects the curve. This is a first pass: it reads the dense/streamed curve for
-/// the binding and samples it at the clip's keyframe times.
+/// The CRC-32 of an animation path and of each of its suffixes (the path
+/// with leading components dropped, as a binding relative to a nested
+/// Animator root would name it).
+#[cfg(feature = "animation")]
+fn path_hashes(path: &str) -> (u32, Vec<u32>) {
+    use unity_asset_model::hash::crc32;
+    let suffixes = path
+        .split('/')
+        .enumerate()
+        .skip(1)
+        .map(|(i, _)| crc32(&path.split('/').skip(i).collect::<Vec<_>>().join("/")))
+        .collect();
+    (crc32(path), suffixes)
+}
+
+/// One decoded bone track before it is assigned to a mesh's bone: the path
+/// it drives (a generic binding's hash, or a legacy curve's path string)
+/// and its curves, with `track.bone` still unset.
+#[cfg(feature = "animation")]
+struct DecodedBoneTrack {
+    path_hash: Option<u32>,
+    path: Option<String>,
+    track: BoneTrack,
+}
+
+/// Decode a clip's Transform curves into bone tracks, one per animated
+/// path: the generic Transform bindings of a non-legacy clip, or the
+/// legacy `m_LocalPosition` / `m_LocalRotation` / `m_LocalScale` / Euler
+/// float curves of a legacy one. Humanoid muscle bindings are skipped
+/// (see [`add_animations`]).
+#[cfg(feature = "animation")]
+fn decode_bone_tracks(clip: &AnimationClip) -> Vec<DecodedBoneTrack> {
+    let mut decoded: Vec<DecodedBoneTrack> = Vec::new();
+    if clip.legacy {
+        for fc in &clip.float_curves {
+            if fc.class_id != ids::TRANSFORM {
+                continue;
+            }
+            let Some((property, axis)) = legacy_transform_property(&fc.attribute) else {
+                continue;
+            };
+            let entry = match decoded
+                .iter_mut()
+                .find(|d| d.path.as_deref() == Some(fc.path.as_str()))
+            {
+                Some(entry) => entry,
+                None => {
+                    decoded.push(DecodedBoneTrack {
+                        path_hash: None,
+                        path: Some(fc.path.clone()),
+                        track: BoneTrack::default(),
+                    });
+                    decoded.last_mut().expect("just pushed")
+                }
+            };
+            set_track_curve(
+                &mut entry.track,
+                property,
+                axis,
+                legacy_curve_keys(&fc.curve),
+            );
+        }
+    } else {
+        let transform_bindings: Vec<_> = clip
+            .curve_ranges()
+            .into_iter()
+            .filter(|(binding, _)| {
+                binding.type_id == ids::TRANSFORM
+                    && !binding.is_pptr_curve
+                    && (1..=4).contains(&binding.attribute)
+            })
+            .collect();
+        if !transform_bindings.is_empty() {
+            if let Ok(curves) = clip.muscle.clip.curves() {
+                for (binding, range) in transform_bindings {
+                    let Some(track) = build_track(
+                        binding.attribute,
+                        &curves[range.start.min(curves.len())..range.end.min(curves.len())],
+                        clip.muscle.start_time,
+                        clip.muscle.stop_time,
+                    ) else {
+                        continue;
+                    };
+                    // Position, rotation and scale of one bone arrive as
+                    // separate bindings; merge them into one track.
+                    match decoded
+                        .iter_mut()
+                        .find(|d| d.path_hash == Some(binding.path))
+                    {
+                        Some(entry) => merge_track(&mut entry.track, track),
+                        None => decoded.push(DecodedBoneTrack {
+                            path_hash: Some(binding.path),
+                            path: None,
+                            track,
+                        }),
+                    }
+                }
+            }
+        }
+    }
+    decoded.retain(|d| !d.track.is_empty());
+    decoded
+}
+
+/// Which transform property a curve drives.
+#[cfg(feature = "animation")]
+#[derive(Clone, Copy)]
+enum TransformProperty {
+    Position,
+    Rotation,
+    Euler,
+    Scale,
+}
+
+/// A legacy float curve's attribute as a transform property and axis:
+/// `m_LocalPosition.x`, `m_LocalRotation.w`, `m_LocalScale.y`,
+/// `localEulerAnglesRaw.z`, ...
+#[cfg(feature = "animation")]
+fn legacy_transform_property(attribute: &str) -> Option<(TransformProperty, usize)> {
+    let (property, axis) = attribute.rsplit_once('.')?;
+    let axis = match axis {
+        "x" => 0,
+        "y" => 1,
+        "z" => 2,
+        "w" => 3,
+        _ => return None,
+    };
+    let property = match property {
+        "m_LocalPosition" => TransformProperty::Position,
+        "m_LocalRotation" if axis < 4 => TransformProperty::Rotation,
+        "m_LocalScale" => TransformProperty::Scale,
+        "localEulerAnglesRaw" | "m_LocalEulerAnglesRaw" | "localEulerAngles" => {
+            TransformProperty::Euler
+        }
+        _ => return None,
+    };
+    if axis == 3 && !matches!(property, TransformProperty::Rotation) {
+        return None;
+    }
+    Some((property, axis))
+}
+
+/// Store one axis curve of a track.
+#[cfg(feature = "animation")]
+fn set_track_curve(
+    track: &mut BoneTrack,
+    property: TransformProperty,
+    axis: usize,
+    keys: Vec<CurveKey>,
+) {
+    match property {
+        TransformProperty::Position => track.position[axis] = keys,
+        TransformProperty::Rotation => track.rotation[axis] = keys,
+        TransformProperty::Euler => track.euler[axis] = keys,
+        TransformProperty::Scale => track.scale[axis] = keys,
+    }
+}
+
+/// Merge `other`'s driven axes into `track` (the later binding wins an
+/// axis both drive, which Unity does not produce).
+#[cfg(feature = "animation")]
+fn merge_track(track: &mut BoneTrack, other: BoneTrack) {
+    for (dst, src) in track.position.iter_mut().zip(other.position) {
+        if !src.is_empty() {
+            *dst = src;
+        }
+    }
+    for (dst, src) in track.rotation.iter_mut().zip(other.rotation) {
+        if !src.is_empty() {
+            *dst = src;
+        }
+    }
+    for (dst, src) in track.euler.iter_mut().zip(other.euler) {
+        if !src.is_empty() {
+            *dst = src;
+        }
+    }
+    for (dst, src) in track.scale.iter_mut().zip(other.scale) {
+        if !src.is_empty() {
+            *dst = src;
+        }
+    }
+}
+
+/// Build one [`BoneTrack`] from a generic Transform binding: `attribute`
+/// names the property (1 position, 2 rotation, 3 scale, 4 Euler angles)
+/// and `curves` are the binding's baked curves in axis order, read as
+/// cubic keys spanning the clip's `start..=stop`.
 #[cfg(feature = "animation")]
 fn build_track(
-    clip: &AnimationClip,
-    node: &unity_asset_model::scene::Node,
-    attr: u32,
-) -> BoneTrack {
-    let _ = (clip, node, attr);
-    BoneTrack::default()
+    attribute: u32,
+    curves: &[unity_asset_model::classes::animation_curves::SampledCurve],
+    start: f32,
+    stop: f32,
+) -> Option<BoneTrack> {
+    let property = match attribute {
+        1 => TransformProperty::Position,
+        2 => TransformProperty::Rotation,
+        3 => TransformProperty::Scale,
+        4 => TransformProperty::Euler,
+        _ => return None,
+    };
+    let mut track = BoneTrack::default();
+    for (axis, curve) in curves.iter().enumerate() {
+        set_track_curve(
+            &mut track,
+            property,
+            axis,
+            sampled_curve_keys(curve, start, stop),
+        );
+    }
+    (!track.is_empty()).then_some(track)
+}
+
+/// Attach decoded bone tracks to `mesh`'s bones: an exact path match wins
+/// (every bone at that path, should a skeleton list one transform twice);
+/// a suffix match — the binding path relative to a nested Animator root —
+/// is used only when it names exactly one bone, so two bones sharing a
+/// suffix never both take a curve meant for one of them.
+#[cfg(feature = "animation")]
+fn resolve_bone_tracks(
+    decoded: &[DecodedBoneTrack],
+    mesh: &RenderMesh,
+    bone_hashes: &[(u32, Vec<u32>)],
+) -> Vec<BoneTrack> {
+    let mut tracks = Vec::new();
+    for entry in decoded {
+        let exact: Vec<usize> = mesh
+            .bones
+            .iter()
+            .enumerate()
+            .filter(|(i, bone)| match (&entry.path_hash, &entry.path) {
+                (Some(hash), _) => bone_hashes[*i].0 == *hash,
+                (None, Some(path)) => &bone.path == path,
+                (None, None) => false,
+            })
+            .map(|(i, _)| i)
+            .collect();
+        let chosen: Vec<usize> = if !exact.is_empty() {
+            exact
+        } else {
+            let suffix: Vec<usize> = mesh
+                .bones
+                .iter()
+                .enumerate()
+                .filter(|(i, bone)| match (&entry.path_hash, &entry.path) {
+                    (Some(hash), _) => bone_hashes[*i].1.contains(hash),
+                    (None, Some(path)) => {
+                        !path.is_empty()
+                            && bone
+                                .path
+                                .strip_suffix(path.as_str())
+                                .is_some_and(|head| head.ends_with('/'))
+                    }
+                    (None, None) => false,
+                })
+                .map(|(i, _)| i)
+                .collect();
+            if suffix.len() == 1 {
+                suffix
+            } else {
+                Vec::new()
+            }
+        };
+        for bone in chosen {
+            tracks.push(BoneTrack {
+                bone: bone as u32,
+                ..entry.track.clone()
+            });
+        }
+    }
+    tracks
 }
 
 /// One blend-shape curve of a clip before it is assigned to a mesh: the
@@ -1468,9 +1723,9 @@ fn sampled_curve_keys(
     curve: &unity_asset_model::classes::animation_curves::SampledCurve,
     start: f32,
     stop: f32,
-) -> Vec<BlendShapeKey> {
+) -> Vec<CurveKey> {
     if stop <= start {
-        return vec![BlendShapeKey {
+        return vec![CurveKey {
             time: start,
             coeff: [0.0, 0.0, 0.0, curve.value(start)],
         }];
@@ -1481,7 +1736,7 @@ fn sampled_curve_keys(
         Some(key) => {
             let s = start - key.time;
             let [a, b, c, _] = key.coeff;
-            keys.push(BlendShapeKey {
+            keys.push(CurveKey {
                 time: start,
                 coeff: [
                     a,
@@ -1491,20 +1746,20 @@ fn sampled_curve_keys(
                 ],
             });
         }
-        None => keys.push(BlendShapeKey {
+        None => keys.push(CurveKey {
             time: start,
             coeff: [0.0, 0.0, 0.0, curve.value(start)],
         }),
     }
     for key in &curve.keys {
         if key.time > start && key.time < stop {
-            keys.push(BlendShapeKey {
+            keys.push(CurveKey {
                 time: key.time,
                 coeff: key.coeff,
             });
         }
     }
-    keys.push(BlendShapeKey {
+    keys.push(CurveKey {
         time: stop,
         coeff: [0.0, 0.0, 0.0, curve.value(stop)],
     });
@@ -1516,9 +1771,7 @@ fn sampled_curve_keys(
 /// stepped segment, infinite tangent, holds its left value), and a flat
 /// key at the last keyframe.
 #[cfg(feature = "animation")]
-fn legacy_curve_keys(
-    curve: &unity_asset_model::classes::curves::AnimationCurve,
-) -> Vec<BlendShapeKey> {
+fn legacy_curve_keys(curve: &unity_asset_model::classes::curves::AnimationCurve) -> Vec<CurveKey> {
     let mut keys = Vec::new();
     for pair in curve.keys.windows(2) {
         let (a, b) = (&pair[0], &pair[1]);
@@ -1534,13 +1787,13 @@ fn legacy_curve_keys(
                 / (dt * dt);
             [cubic, quad, a.out_slope, a.value]
         };
-        keys.push(BlendShapeKey {
+        keys.push(CurveKey {
             time: a.time,
             coeff,
         });
     }
     if let Some(last) = curve.keys.last() {
-        keys.push(BlendShapeKey {
+        keys.push(CurveKey {
             time: last.time,
             coeff: [0.0, 0.0, 0.0, last.value],
         });
@@ -4161,5 +4414,39 @@ mod tests {
             );
         }
         assert!(!scene.meshes.is_empty(), "the scene should have meshes");
+
+        // The wing clip's generic Transform bindings decode into bone
+        // tracks on the mesh that skins the wing bones, and its rotation
+        // curves actually move over the clip.
+        let wing = scene
+            .meshes
+            .iter()
+            .flat_map(|mesh| mesh.animations.iter().map(move |clip| (mesh, clip)))
+            .filter(|(_, clip)| clip.name == "Anim_Sanatia_Wing")
+            .max_by_key(|(_, clip)| clip.tracks.len())
+            .expect("the wing clip is attached to a mesh");
+        let (mesh, clip) = wing;
+        // Only the wing bones the mesh actually skins get tracks: the
+        // clip also drives intermediate wing transforms that are not in
+        // this mesh's bone list.
+        assert!(
+            clip.tracks.len() >= 4,
+            "wing bone tracks: {}",
+            clip.tracks.len()
+        );
+        for track in &clip.tracks {
+            let bone = &mesh.bones[track.bone as usize];
+            assert!(bone.path.contains("Wing"), "track bone path {}", bone.path);
+            assert!(!track.is_empty());
+        }
+        let moves = clip.tracks.iter().any(|track| {
+            track.rotation.iter().any(|curve| {
+                curve.len() > 1
+                    && curve
+                        .iter()
+                        .any(|key| (key.coeff[3] - curve[0].coeff[3]).abs() > 0.01)
+            })
+        });
+        assert!(moves, "a wing rotation curve changes over the clip");
     }
 }

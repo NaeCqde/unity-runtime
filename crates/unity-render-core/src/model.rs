@@ -1013,8 +1013,14 @@ pub struct Texture {
 pub struct Bone {
     /// The parent bone's index, or `u32::MAX` for the root.
     pub parent: u32,
-    /// The bone's name, for debugging and for matching animation curves.
+    /// The bone's name, for debugging.
     pub name: String,
+    /// The bone's Unity animation path relative to the scene root (the
+    /// root itself is `""`, e.g. `Armature/Hips/Spine`): what an
+    /// AnimationClip binding's path (or its CRC-32) names, so the loader
+    /// can attach a clip's Transform curves to this bone. Empty when the
+    /// bone was not read from a scene hierarchy.
+    pub path: String,
     /// The bone's local transform in the bind pose (column-major 4x4).
     pub bind_local: [f32; 16],
 }
@@ -1046,33 +1052,58 @@ pub struct BlendShapeTrack {
     pub keys: Vec<BlendShapeKey>,
 }
 
-/// One key of a [`BlendShapeTrack`]: the cubic polynomial of the segment
-/// that starts at `time`, `coeff[0] s^3 + coeff[1] s^2 + coeff[2] s +
-/// coeff[3]` with `s` the time since the key — the shape Unity bakes a
-/// curve segment into, so sampling reproduces its easing exactly. A
-/// segment whose upper coefficients are all zero holds its value until
-/// the next key (a stepped key).
+/// One key of a baked animation curve: the cubic polynomial of the
+/// segment that starts at `time`, `coeff[0] s^3 + coeff[1] s^2 +
+/// coeff[2] s + coeff[3]` with `s` the time since the key — the shape
+/// Unity bakes a curve segment into, so sampling reproduces its easing
+/// exactly. A segment whose upper coefficients are all zero holds its
+/// value until the next key (a stepped key). The value before the first
+/// key is the first key's and after the last key the last key's, so a
+/// track the loader built spans the whole clip.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct BlendShapeKey {
+pub struct CurveKey {
     /// Key time in seconds.
     pub time: f32,
-    /// Polynomial coefficients `[a, b, c, d]`; `d` is the weight at the key.
+    /// Polynomial coefficients `[a, b, c, d]`; `d` is the value at the key.
     pub coeff: [f32; 4],
 }
 
-/// One bone's animated transform over a clip's time range.
-#[derive(Debug, Clone, Default)]
+/// One key of a [`BlendShapeTrack`]; see [`CurveKey`].
+pub type BlendShapeKey = CurveKey;
+
+/// One bone's animated transform over a clip's time range, as the
+/// per-component curves of its Transform bindings (generic bindings
+/// `m_LocalPosition` / `m_LocalRotation` / `m_LocalScale` /
+/// Euler angles, or the legacy float curves of the same properties).
+///
+/// Each component is one curve per axis; an empty curve means the clip
+/// does not drive that axis, and sampling keeps the bone's bind-pose
+/// value for it, so a clip that only rotates a bone leaves its position
+/// and scale at the bind pose. `rotation` is a quaternion `x, y, z, w`
+/// (normalized when sampled); `euler` is degrees and is only used when
+/// no `rotation` axis is driven (Unity stores one or the other).
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct BoneTrack {
     /// The index of the bone this track drives.
     pub bone: u32,
-    /// The keyframe times, in seconds, ascending.
-    pub times: Vec<f32>,
-    /// The keyframe translations, one per time, as `x, y, z`.
-    pub translations: Vec<[f32; 3]>,
-    /// The keyframe rotations, one per time, as quaternions `x, y, z, w`.
-    pub rotations: Vec<[f32; 4]>,
-    /// The keyframe scales, one per time, as `x, y, z`.
-    pub scales: Vec<[f32; 3]>,
+    /// Local position curves, `x, y, z`.
+    pub position: [Vec<CurveKey>; 3],
+    /// Local rotation curves, quaternion `x, y, z, w`.
+    pub rotation: [Vec<CurveKey>; 4],
+    /// Local Euler-angle curves in degrees, `x, y, z`.
+    pub euler: [Vec<CurveKey>; 3],
+    /// Local scale curves, `x, y, z`.
+    pub scale: [Vec<CurveKey>; 3],
+}
+
+impl BoneTrack {
+    /// Whether the track drives no axis at all.
+    pub fn is_empty(&self) -> bool {
+        self.position.iter().all(Vec::is_empty)
+            && self.rotation.iter().all(Vec::is_empty)
+            && self.euler.iter().all(Vec::is_empty)
+            && self.scale.iter().all(Vec::is_empty)
+    }
 }
 
 /// The trimmed bounds of a set of positions: the outermost two percent of each axis is dropped.

@@ -7,8 +7,8 @@
 //! blend-shape tracks are sampled by [`sample_blend_shapes`] into the
 //! mesh's weights, which [`crate::skin`] morphs with before skinning.
 
-use unity_render_core::math::{decompose_trs, lerp3, slerp, Mat4};
-use unity_render_core::model::{Animation, Bone, BoneTrack};
+use unity_render_core::math::{decompose_trs, Mat4};
+use unity_render_core::model::{Animation, Bone, BoneTrack, CurveKey};
 
 /// The local transform of one bone at time `t`: translation, rotation and scale.
 #[derive(Debug, Clone, Copy, Default)]
@@ -50,100 +50,104 @@ impl BonePose {
 /// Sample every track of `animation` at time `t`, returning one [`BonePose`] per bone.
 ///
 /// The returned vector is indexed by bone, so bone `i`'s pose is `poses[i]`, and it is as long as
-/// the highest bone index any track drives plus one. Bones the clip does not drive are filled with
-/// [`BonePose::neutral`]; the caller replaces those with the bone's bind pose (see
-/// [`sample_bones`], which does exactly that).
+/// the highest bone index any track drives plus one. Bones the clip does not drive, and axes a
+/// track does not drive, are filled from [`BonePose::neutral`]; the caller that knows the bind
+/// pose replaces those with it (see [`sample_bones`], which does exactly that).
 pub fn sample(animation: &Animation, t: f32) -> Vec<BonePose> {
-    let mut max_bone = 0usize;
-    for track in &animation.tracks {
-        max_bone = max_bone.max(track.bone as usize);
-    }
-    let mut poses = vec![BonePose::neutral(); max_bone + 1];
+    let Some(max_bone) = animation.tracks.iter().map(|track| track.bone).max() else {
+        return Vec::new();
+    };
+    let mut poses = vec![BonePose::neutral(); max_bone as usize + 1];
     for track in &animation.tracks {
         let idx = track.bone as usize;
-        if idx < poses.len() {
-            poses[idx] = sample_track(track, t);
-        }
+        poses[idx] = sample_track(track, t, poses[idx]);
     }
     poses
 }
 
-/// Sample `animation` at time `t` into one pose per bone of `bones`, filling bones the clip does
-/// not drive with their bind pose. This is the form the renderer and [`crate::skin`] consume.
+/// Sample `animation` at time `t` into one pose per bone of `bones`, filling bones (and axes)
+/// the clip does not drive with their bind pose. This is the form the renderer and
+/// [`crate::skin`] consume.
 pub fn sample_bones(animation: &Animation, t: f32, bones: &[Bone]) -> Vec<BonePose> {
     let mut poses: Vec<BonePose> = bones
         .iter()
         .map(|b| BonePose::from_matrix(&Mat4(b.bind_local)))
         .collect();
-    let sampled = sample(animation, t);
-    for (i, pose) in sampled.into_iter().enumerate() {
-        if i < poses.len() {
-            poses[i] = pose;
+    for track in &animation.tracks {
+        if let Some(pose) = poses.get_mut(track.bone as usize) {
+            *pose = sample_track(track, t, *pose);
         }
     }
     poses
 }
 
-/// Interpolate one track at time `t`. Exposed for the unit tests.
-///
-/// Translations and scales interpolate linearly; rotations slerp. Times outside the keyframe range
-/// clamp to the first or last keyframe. An empty track yields [`BonePose::neutral`].
-pub fn sample_track(track: &BoneTrack, t: f32) -> BonePose {
-    if track.times.is_empty() {
-        return BonePose::neutral();
+/// Sample one track at time `t` over `base` (the bone's bind pose): an axis
+/// the track drives takes its curve's value then, an axis it does not
+/// keeps `base`'s, so a rotation-only track leaves the position and scale
+/// at the bind pose. Curve segments are the cubic polynomials Unity baked,
+/// so easing and stepped keys reproduce exactly; a driven quaternion is
+/// normalized (a degenerate one keeps `base`'s rotation), and Euler angles
+/// (degrees, Unity's Z-X-Y application order) are used only when no
+/// quaternion axis is driven.
+pub fn sample_track(track: &BoneTrack, t: f32, base: BonePose) -> BonePose {
+    let mut pose = base;
+    for axis in 0..3 {
+        if let Some(value) = sample_curve(&track.position[axis], t) {
+            pose.translation[axis] = value;
+        }
+        if let Some(value) = sample_curve(&track.scale[axis], t) {
+            pose.scale[axis] = value;
+        }
     }
-    if track.times.len() == 1 || t <= track.times[0] {
-        return keyframe(track, 0);
+    if track.rotation.iter().any(|curve| !curve.is_empty()) {
+        let mut quat = base.rotation;
+        for axis in 0..4 {
+            if let Some(value) = sample_curve(&track.rotation[axis], t) {
+                quat[axis] = value;
+            }
+        }
+        let norm = quat.iter().map(|v| v * v).sum::<f32>().sqrt();
+        if norm > 1e-6 && norm.is_finite() {
+            pose.rotation = quat.map(|v| v / norm);
+        }
+    } else if track.euler.iter().any(|curve| !curve.is_empty()) {
+        let degrees = [0, 1, 2].map(|axis| sample_curve(&track.euler[axis], t).unwrap_or(0.0));
+        pose.rotation = quat_from_euler_degrees(degrees);
     }
-    let last = track.times.len() - 1;
-    if t >= track.times[last] {
-        return keyframe(track, last);
-    }
-    // Find the interval [i, i+1] containing t.
-    let mut i = 0;
-    while i + 1 < track.times.len() && track.times[i + 1] < t {
-        i += 1;
-    }
-    let t0 = track.times[i];
-    let t1 = track.times[i + 1];
-    let span = t1 - t0;
-    let f = if span.abs() < 1e-12 {
-        0.0
-    } else {
-        (t - t0) / span
-    };
-    let translation = if track.translations.len() == track.times.len() {
-        lerp3(track.translations[i], track.translations[i + 1], f)
-    } else {
-        [0.0; 3]
-    };
-    let scale = if track.scales.len() == track.times.len() {
-        lerp3(track.scales[i], track.scales[i + 1], f)
-    } else {
-        [1.0; 3]
-    };
-    let rotation = if track.rotations.len() == track.times.len() {
-        slerp(track.rotations[i], track.rotations[i + 1], f)
-    } else {
-        [0.0, 0.0, 0.0, 1.0]
-    };
-    BonePose {
-        translation,
-        rotation,
-        scale,
-    }
+    pose
 }
 
-/// The keyframe at index `i` of a track, as a full pose.
-fn keyframe(track: &BoneTrack, i: usize) -> BonePose {
-    let translation = *track.translations.get(i).unwrap_or(&[0.0; 3]);
-    let rotation = *track.rotations.get(i).unwrap_or(&[0.0, 0.0, 0.0, 1.0]);
-    let scale = *track.scales.get(i).unwrap_or(&[1.0; 3]);
-    BonePose {
-        translation,
-        rotation,
-        scale,
+/// One curve's value at time `t`, or `None` when the curve is empty (the
+/// axis is not driven). Times before the first key clamp to its value and
+/// after the last key to the last key's value.
+fn sample_curve(keys: &[CurveKey], t: f32) -> Option<f32> {
+    let first = keys.first()?;
+    if t <= first.time {
+        return Some(first.coeff[3]);
     }
+    let last = keys[keys.len() - 1];
+    if t >= last.time {
+        return Some(last.coeff[3]);
+    }
+    let n = keys.partition_point(|k| k.time <= t);
+    let key = keys[n - 1];
+    // Double precision: short segments carry huge coefficients that cancel.
+    let s = f64::from(t - key.time);
+    let [a, b, c, d] = key.coeff.map(f64::from);
+    Some((((a * s + b) * s + c) * s + d) as f32)
+}
+
+/// The quaternion `x, y, z, w` of Euler angles in degrees, applied in
+/// Unity's order: around Z, then X, then Y (`q = qy * qx * qz`).
+fn quat_from_euler_degrees(degrees: [f32; 3]) -> [f32; 4] {
+    let half = degrees.map(|d| (d.to_radians() * 0.5).sin_cos());
+    let [(sx, cx), (sy, cy), (sz, cz)] = half;
+    [
+        cy * sx * cz + sy * cx * sz,
+        sy * cx * cz - cy * sx * sz,
+        cy * cx * sz - sy * sx * cz,
+        cy * cx * cz + sy * sx * sz,
+    ]
 }
 
 /// Sample one blend-shape track at time `t`: the weight (Unity's 0..=100
@@ -152,22 +156,7 @@ fn keyframe(track: &BoneTrack, i: usize) -> BonePose {
 /// segment's cubic polynomial is evaluated as Unity baked it, so easing
 /// and stepped keys reproduce exactly. An empty track yields 0.
 pub fn sample_blend_shape_track(track: &unity_render_core::model::BlendShapeTrack, t: f32) -> f32 {
-    let Some(first) = track.keys.first() else {
-        return 0.0;
-    };
-    if t <= first.time {
-        return first.coeff[3];
-    }
-    let last = track.keys[track.keys.len() - 1];
-    if t >= last.time {
-        return last.coeff[3];
-    }
-    let n = track.keys.partition_point(|k| k.time <= t);
-    let key = track.keys[n - 1];
-    // Double precision: short segments carry huge coefficients that cancel.
-    let s = f64::from(t - key.time);
-    let [a, b, c, d] = key.coeff.map(f64::from);
-    (((a * s + b) * s + c) * s + d) as f32
+    sample_curve(&track.keys, t).unwrap_or(0.0)
 }
 
 /// Drive `weights` (a mesh's [`unity_render_core::model::RenderMesh::blend_shape_weights`])
@@ -261,5 +250,88 @@ mod tests {
         // A later time moves the weight again.
         assert!(sample_blend_shapes(&animation, 1.0, &mut weights));
         assert_eq!(weights[1], 100.0);
+    }
+
+    /// A linear curve `from -> to` over the first second, then flat.
+    fn ramp(from: f32, to: f32) -> Vec<CurveKey> {
+        vec![
+            CurveKey {
+                time: 0.0,
+                coeff: [0.0, 0.0, to - from, from],
+            },
+            CurveKey {
+                time: 1.0,
+                coeff: [0.0, 0.0, 0.0, to],
+            },
+        ]
+    }
+
+    fn bone(translation: [f32; 3]) -> Bone {
+        Bone {
+            parent: u32::MAX,
+            name: String::new(),
+            path: String::new(),
+            bind_local: Mat4::from_trs(translation, [0.0, 0.0, 0.0, 1.0], [2.0, 2.0, 2.0]).0,
+        }
+    }
+
+    #[test]
+    fn bone_pose_follows_its_curves_over_time() {
+        // Bone 1 rotates from identity to 90 degrees around Y (quaternion
+        // y/w ramps, normalized when sampled) and rises; bone 0 is not
+        // driven and keeps its bind pose at every time.
+        let half = std::f32::consts::FRAC_1_SQRT_2;
+        let animation = Animation {
+            name: "wave".to_owned(),
+            length: 1.0,
+            tracks: vec![BoneTrack {
+                bone: 1,
+                position: [Vec::new(), ramp(0.5, 1.5), Vec::new()],
+                rotation: [Vec::new(), ramp(0.0, half), Vec::new(), ramp(1.0, half)],
+                euler: Default::default(),
+                scale: Default::default(),
+            }],
+            blend_shape_tracks: Vec::new(),
+        };
+        let bones = [bone([1.0, 0.0, 0.0]), bone([0.0, 0.5, 0.0])];
+
+        let start = sample_bones(&animation, 0.0, &bones);
+        assert_eq!(start[0].translation, [1.0, 0.0, 0.0]);
+        assert_eq!(start[1].translation, [0.0, 0.5, 0.0]);
+        assert!((start[1].rotation[3] - 1.0).abs() < 1e-6);
+
+        let end = sample_bones(&animation, 1.0, &bones);
+        assert_eq!(end[0].translation, [1.0, 0.0, 0.0]);
+        assert_eq!(end[1].translation, [0.0, 1.5, 0.0]);
+        assert!((end[1].rotation[1] - half).abs() < 1e-6);
+        assert!((end[1].rotation[3] - half).abs() < 1e-6);
+        // The axes the clip does not drive keep the bind pose: x/z
+        // position and the whole scale.
+        assert_eq!(end[1].scale, [2.0, 2.0, 2.0]);
+
+        // Halfway the pose is between the two, and past the end it clamps.
+        let mid = sample_bones(&animation, 0.5, &bones);
+        assert!((mid[1].translation[1] - 1.0).abs() < 1e-6);
+        assert!(mid[1].rotation[1] > 0.0 && mid[1].rotation[1] < half);
+        let past = sample_bones(&animation, 5.0, &bones);
+        assert_eq!(past[1].translation, end[1].translation);
+    }
+
+    #[test]
+    fn euler_track_rotates_in_degrees() {
+        let animation = Animation {
+            tracks: vec![BoneTrack {
+                bone: 0,
+                euler: [Vec::new(), ramp(0.0, 90.0), Vec::new()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let poses = sample(&animation, 1.0);
+        let half = std::f32::consts::FRAC_1_SQRT_2;
+        assert!((poses[0].rotation[1] - half).abs() < 1e-6);
+        assert!((poses[0].rotation[3] - half).abs() < 1e-6);
+        // No tracks at all samples to nothing.
+        assert!(sample(&Animation::default(), 0.0).is_empty());
     }
 }

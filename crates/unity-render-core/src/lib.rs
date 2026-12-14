@@ -43,9 +43,10 @@ pub use culling::{BoundingSphere, Frustum, LodSettings};
 pub use math::Mat4;
 pub use model::{
     Animation, BlendFactor, BlendOp, BlendShape, BlendShapeDelta, BlendShapeFrame, BlendShapeKey,
-    BlendShapeTrack, BlendState, Bone, CullMode, DepthCompare, LightmapAssignment, LodAssignment,
-    Material, MaterialProperty, MaterialPropertyValue, PassRenderState, RealShaderPass,
-    RenderLayer, RenderMesh, RenderScene, ShaderFamily, SubMesh, Texture,
+    BlendShapeTrack, BlendState, Bone, BoneTrack, CullMode, CurveKey, DepthCompare,
+    LightmapAssignment, LodAssignment, Material, MaterialProperty, MaterialPropertyValue,
+    PassRenderState, RealShaderPass, RenderLayer, RenderMesh, RenderScene, ShaderFamily, SubMesh,
+    Texture,
 };
 pub use primitives::Primitive;
 // The canvas data model stays here (the loaded scene owns it); the per-frame evaluation over it —
