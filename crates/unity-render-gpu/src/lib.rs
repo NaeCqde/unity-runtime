@@ -22,6 +22,8 @@
 pub mod gpu_devices;
 #[cfg(feature = "hidden-mesh-close-gpu")]
 pub mod hidden_mesh;
+#[cfg(feature = "matmul-gpu")]
+pub mod matmul;
 pub(crate) mod real_draw;
 pub mod real_shaders;
 pub mod renderer;
@@ -36,6 +38,8 @@ pub use hidden_mesh::{
     close_hidden_mesh_with_backend, close_hidden_mesh_with_devices, HiddenMeshBackend,
     HiddenMeshBackendOutcome, CPU_BACKEND_COMPILED, GPU_BACKEND_COMPILED,
 };
+#[cfg(feature = "matmul-gpu")]
+pub use matmul::GpuMatmulProvider;
 pub use real_shaders::{
     classify_skinning, convert_spirv_to_wgsl, decide_route, merge_stage_conversions, BonePalette,
     ConvertedShader, RealShaderError, RouteDecision, ShaderRoute, SkinningCompat,

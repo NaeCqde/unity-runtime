@@ -6,7 +6,15 @@
 //! ```text
 //! unity-render scene.vrca --backend hidden-mesh=gpu --backend skinning=cpu
 //! unity-render scene.vrca --backend texture-sr=npu
+//! unity-render scene.vrca --backend skinning=gpu@70+npu@30
 //! ```
+//!
+//! A chip may carry a share weight (`gpu@70+npu@30`): matrix-shaped
+//! work (bone palettes, texture super-resolution) then divides its
+//! rows between chips in that proportion. `tensor` names a discrete
+//! GPU's tensor cores; without a host tensor provider the share runs
+//! the tiled compute kernel on that GPU (see `unity_scene::matmul`),
+//! and the fallback is reported, never silent.
 //!
 //! A `gpu` chip may name a device after a colon: `gpu:igpu` runs the
 //! feature on integrated graphics (background compute while the
@@ -28,6 +36,8 @@ pub enum Backend {
     Cpu,
     Gpu,
     Npu,
+    /// Discrete-GPU tensor cores (matrix units).
+    Tensor,
 }
 
 impl Backend {
@@ -37,6 +47,7 @@ impl Backend {
             "cpu" => Some(Self::Cpu),
             "gpu" => Some(Self::Gpu),
             "npu" => Some(Self::Npu),
+            "tensor" | "tensorcore" | "tensor-core" => Some(Self::Tensor),
             _ => None,
         }
     }
@@ -47,6 +58,7 @@ impl Backend {
             Self::Cpu => "cpu",
             Self::Gpu => "gpu",
             Self::Npu => "npu",
+            Self::Tensor => "tensor",
         }
     }
 }
@@ -84,9 +96,9 @@ impl BackendFeature {
 
     /// Backends this feature can actually run on in this build. A request
     /// outside this list falls back with a warning instead of crashing.
-    /// `texture-sr` has no execution entry point yet, so every explicit
-    /// request falls back until one lands; the flag is accepted now so
-    /// launch scripts written today keep working.
+    /// Matrix-shaped features (skinning palettes, texture-sr) execute on
+    /// every chip through `unity_scene::matmul`; NPU/Tensor shares without
+    /// a linked device provider run the tiled kernel and report it.
     pub fn available(&self) -> &'static [Backend] {
         match self {
             // The GPU compute path is compiled in with this crate's
@@ -104,8 +116,8 @@ impl BackendFeature {
             Self::HiddenMesh => &[Backend::Gpu],
             #[cfg(any(not(feature = "hidden-mesh-close"), not(feature = "backend-gpu")))]
             Self::HiddenMesh => &[Backend::Cpu],
-            Self::TextureSr => &[],
-            Self::Skinning => &[Backend::Cpu, Backend::Gpu],
+            Self::TextureSr => &[Backend::Cpu, Backend::Gpu, Backend::Npu, Backend::Tensor],
+            Self::Skinning => &[Backend::Cpu, Backend::Gpu, Backend::Npu, Backend::Tensor],
         }
     }
 
@@ -125,7 +137,7 @@ impl BackendFeature {
 }
 
 /// The end user's per-feature backend choices, from `--backend` flags.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct BackendConfig {
     pub hidden_mesh: Backend,
     pub texture_sr: Backend,
@@ -137,6 +149,11 @@ pub struct BackendConfig {
     pub hidden_mesh_device: Option<unity_render_gpu::GpuDeviceSelector>,
     pub texture_sr_device: Option<unity_render_gpu::GpuDeviceSelector>,
     pub skinning_device: Option<unity_render_gpu::GpuDeviceSelector>,
+    /// Per-feature chip shares (`gpu@70+npu@30`); `None` = the single
+    /// chip in the fields above carries all the work.
+    pub hidden_mesh_assignment: Option<unity_scene::matmul::Assignment>,
+    pub texture_sr_assignment: Option<unity_scene::matmul::Assignment>,
+    pub skinning_assignment: Option<unity_scene::matmul::Assignment>,
 }
 
 /// The outcome of resolving one feature's requested backend.
@@ -187,6 +204,39 @@ impl BackendConfig {
         }
     }
 
+    /// The chip-share assignment for a feature: the explicit shares if
+    /// given, else all work on the single chosen chip (`auto` = cpu
+    /// here; feature defaults resolve separately).
+    pub fn assignment(&self, feature: BackendFeature) -> unity_scene::matmul::Assignment {
+        use unity_scene::matmul::{Assignment, Chip};
+        let explicit = match feature {
+            BackendFeature::HiddenMesh => &self.hidden_mesh_assignment,
+            BackendFeature::TextureSr => &self.texture_sr_assignment,
+            BackendFeature::Skinning => &self.skinning_assignment,
+        };
+        if let Some(a) = explicit {
+            return a.clone();
+        }
+        Assignment::single(match self.get(feature) {
+            Backend::Gpu => Chip::Gpu,
+            Backend::Npu => Chip::Npu,
+            Backend::Tensor => Chip::Tensor,
+            Backend::Auto | Backend::Cpu => Chip::Cpu,
+        })
+    }
+
+    fn set_assignment(
+        &mut self,
+        feature: BackendFeature,
+        assignment: Option<unity_scene::matmul::Assignment>,
+    ) {
+        match feature {
+            BackendFeature::HiddenMesh => self.hidden_mesh_assignment = assignment,
+            BackendFeature::TextureSr => self.texture_sr_assignment = assignment,
+            BackendFeature::Skinning => self.skinning_assignment = assignment,
+        }
+    }
+
     /// Parse repeatable `--backend <feature>=<chip>` values. Later flags
     /// for the same feature win. Unknown features/backends are an error
     /// naming the valid choices.
@@ -208,29 +258,67 @@ impl BackendConfig {
                         .join(", ")
                 )
             })?;
-            let (chip_name, device_name) = match backend_name.split_once(':') {
-                Some((chip, device)) => (chip, Some(device)),
-                None => (backend_name, None),
-            };
-            let backend = Backend::from_name(chip_name).ok_or_else(|| {
-                format!(
-                    "unknown --backend chip {backend_name:?} for {}: use auto, cpu, gpu or npu, \
-                     optionally gpu:igpu, gpu:dgpu or gpu:dual",
-                    feature.as_str()
-                )
-            })?;
-            if device_name.is_some() && backend != Backend::Gpu {
-                return Err(format!(
-                    "bad --backend {value:?}: a device after ':' only applies to gpu, \
-                     e.g. --backend {}=gpu:igpu",
-                    feature.as_str()
-                ));
+            // Shares: `gpu@70+npu@30`, each optionally `gpu:<device>@70`.
+            let mut primary: Option<(Backend, Option<String>, f32)> = None;
+            let mut device_name: Option<String> = None;
+            for share in backend_name.split('+') {
+                let (chip_device, weight) = match share.split_once('@') {
+                    Some((cd, w)) => (
+                        cd,
+                        w.parse::<f32>()
+                            .map_err(|_| format!("bad --backend {value:?}: weight {w:?}"))?,
+                    ),
+                    None => (share, 1.0),
+                };
+                if !weight.is_finite() || weight <= 0.0 {
+                    return Err(format!("bad --backend {value:?}: weights must be positive"));
+                }
+                let (chip_name, device) = match chip_device.split_once(':') {
+                    Some((chip, device)) => (chip, Some(device.to_string())),
+                    None => (chip_device, None),
+                };
+                let backend = Backend::from_name(chip_name).ok_or_else(|| {
+                    format!(
+                        "unknown --backend chip {backend_name:?} for {}: use auto, cpu, gpu, npu or tensor, \
+                         optionally gpu:igpu, gpu:dgpu or gpu:dual, with shares like gpu@70+npu@30",
+                        feature.as_str()
+                    )
+                })?;
+                if device.is_some() && backend != Backend::Gpu {
+                    return Err(format!(
+                        "bad --backend {value:?}: a device after ':' only applies to gpu, \
+                         e.g. --backend {}=gpu:igpu",
+                        feature.as_str()
+                    ));
+                }
+                if backend == Backend::Gpu && device_name.is_none() {
+                    device_name = device.clone();
+                }
+                if primary
+                    .as_ref()
+                    .map(|(_, _, w)| weight > *w)
+                    .unwrap_or(true)
+                {
+                    primary = Some((backend, device, weight));
+                }
             }
+            let (backend, _, _) = primary.expect("at least one share");
             config.set(feature, backend);
             config.set_device(
                 feature,
-                device_name.map(unity_render_gpu::GpuDeviceSelector::parse),
+                device_name.map(|d| unity_render_gpu::GpuDeviceSelector::parse(&d)),
             );
+            // Keep explicit shares only when they say more than the
+            // single primary chip (a lone `gpu@100` is just `gpu`).
+            let assignment = if backend_name.contains('+') || backend_name.contains('@') {
+                Some(
+                    unity_scene::matmul::Assignment::parse(backend_name)
+                        .map_err(|e| format!("bad --backend {value:?}: {e}"))?,
+                )
+            } else {
+                None
+            };
+            config.set_assignment(feature, assignment);
         }
         Ok(config)
     }
@@ -250,11 +338,31 @@ impl BackendConfig {
             };
         }
         if available.contains(&requested) {
+            // NPU/Tensor matrix shares execute, but with no device
+            // provider linked they run the tiled kernel (reported by
+            // the matmul outcome); say so up front too.
+            let warning = match requested {
+                Backend::Npu if !unity_scene::matmul::Chip::Npu.provider_may_be_linked() => {
+                    Some(format!(
+                        "--backend {}=npu: no NPU provider linked in this build; \
+                         matrix shares run the tiled kernel",
+                        feature.as_str()
+                    ))
+                }
+                Backend::Tensor if !unity_scene::matmul::Chip::Tensor.provider_may_be_linked() => {
+                    Some(format!(
+                        "--backend {}=tensor: no tensor-core provider linked in this build; \
+                         matrix shares run the tiled compute kernel on the discrete GPU",
+                        feature.as_str()
+                    ))
+                }
+                _ => None,
+            };
             return ResolvedBackend {
                 feature,
                 requested,
                 used: requested,
-                warning: None,
+                warning,
             };
         }
         let used = feature.auto_default();
@@ -295,6 +403,58 @@ impl BackendConfig {
     }
 }
 
+/// Hidden-mesh closing as an [`unity_scene::matmul::AssignedWork`]:
+/// a CPU/GPU-only job sharing the same assignment/outcome interface
+/// as the matrix jobs. Capability declaration says cpu/gpu only, so
+/// npu/tensor shares fall back to CPU and report it. The share body
+/// itself is the conventional ray determination, unchanged.
+#[cfg(feature = "hidden-mesh-close")]
+pub struct HiddenMeshWork<'a> {
+    pub config: &'a BackendConfig,
+    /// Ranges actually handed to each chip, in execution order.
+    pub executed: Vec<(unity_scene::matmul::Chip, std::ops::Range<usize>)>,
+}
+
+#[cfg(feature = "hidden-mesh-close")]
+impl unity_scene::matmul::AssignedWork for HiddenMeshWork<'_> {
+    fn name(&self) -> &'static str {
+        "hidden-mesh"
+    }
+    fn available_chips(&self) -> &'static [unity_scene::matmul::Chip] {
+        use unity_scene::matmul::Chip;
+        &[Chip::Cpu, Chip::Gpu]
+    }
+    fn run_share(
+        &mut self,
+        chip: unity_scene::matmul::Chip,
+        rows: std::ops::Range<usize>,
+    ) -> unity_scene::matmul::Chip {
+        self.executed.push((chip, rows));
+        chip
+    }
+}
+
+/// GPU devices hidden-mesh work is assigned to: empty means dual
+/// (split across discrete + integrated when both exist).
+#[cfg(feature = "hidden-mesh-close")]
+pub fn hidden_mesh_devices(config: &BackendConfig) -> Vec<unity_render_gpu::GpuDeviceSelector> {
+    match &config.hidden_mesh_device {
+        Some(device) => vec![device.clone()],
+        None => Vec::new(),
+    }
+}
+
+/// Map the launch-flag choice onto the GPU hidden-mesh backend,
+/// for hosts that run the closing pass themselves.
+#[cfg(feature = "hidden-mesh-close")]
+pub fn hidden_mesh_backend(config: &BackendConfig) -> unity_render_gpu::HiddenMeshBackend {
+    match config.hidden_mesh {
+        Backend::Auto => unity_render_gpu::HiddenMeshBackend::Auto,
+        Backend::Cpu => unity_render_gpu::HiddenMeshBackend::Cpu,
+        Backend::Gpu => unity_render_gpu::HiddenMeshBackend::Gpu,
+        Backend::Npu | Backend::Tensor => unity_render_gpu::HiddenMeshBackend::Npu,
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -355,12 +515,28 @@ mod tests {
         #[cfg(feature = "hidden-mesh-close")]
         assert_eq!(hidden.used, Backend::Auto);
         assert!(hidden.warning.unwrap().contains("falling back"));
+        // texture-sr and skinning are matrix work: npu shares execute
+        // (tiled-kernel fallback reported), they do not fall back.
         let texture = config.resolve(BackendFeature::TextureSr);
-        assert_eq!(texture.used, Backend::Auto);
-        assert!(texture.warning.is_some());
+        assert_eq!(texture.used, Backend::Npu);
         let skinning = config.resolve(BackendFeature::Skinning);
-        assert_eq!(skinning.used, Backend::Gpu);
-        assert_eq!(config.warnings().len(), 3);
+        assert_eq!(skinning.used, Backend::Npu);
+        assert!(!config.warnings().is_empty());
+    }
+
+    #[test]
+    fn chip_shares_parse_and_primary_wins() {
+        let config = parse(&["skinning=gpu@70+npu@30", "texture-sr=tensor@50+cpu@50"]).unwrap();
+        assert_eq!(config.skinning, Backend::Gpu);
+        let a = config.assignment(BackendFeature::Skinning);
+        assert_eq!(a.split_ranges(100)[0].1, 0..70);
+        assert_eq!(a.split_ranges(100)[1].1, 70..100);
+        assert_eq!(config.texture_sr, Backend::Tensor);
+        assert!(parse(&["skinning=gpu@0"]).is_err());
+        assert!(parse(&["skinning=gpu@x"]).is_err());
+        // A later plain flag clears earlier shares.
+        let config = parse(&["skinning=gpu@70+npu@30", "skinning=cpu"]).unwrap();
+        assert_eq!(config.skinning_assignment, None);
     }
 
     #[test]
@@ -398,27 +574,5 @@ mod tests {
         );
         assert_eq!(config.resolve(BackendFeature::Skinning).used, Backend::Cpu);
         assert!(config.warnings().is_empty());
-    }
-}
-
-/// GPU devices hidden-mesh work is assigned to: empty means dual
-/// (split across discrete + integrated when both exist).
-#[cfg(feature = "hidden-mesh-close")]
-pub fn hidden_mesh_devices(config: &BackendConfig) -> Vec<unity_render_gpu::GpuDeviceSelector> {
-    match &config.hidden_mesh_device {
-        Some(device) => vec![device.clone()],
-        None => Vec::new(),
-    }
-}
-
-/// Map the launch-flag choice onto the GPU hidden-mesh backend,
-/// for hosts that run the closing pass themselves.
-#[cfg(feature = "hidden-mesh-close")]
-pub fn hidden_mesh_backend(config: &BackendConfig) -> unity_render_gpu::HiddenMeshBackend {
-    match config.hidden_mesh {
-        Backend::Auto => unity_render_gpu::HiddenMeshBackend::Auto,
-        Backend::Cpu => unity_render_gpu::HiddenMeshBackend::Cpu,
-        Backend::Gpu => unity_render_gpu::HiddenMeshBackend::Gpu,
-        Backend::Npu => unity_render_gpu::HiddenMeshBackend::Npu,
     }
 }

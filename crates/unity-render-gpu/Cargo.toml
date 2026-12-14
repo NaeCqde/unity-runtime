@@ -41,6 +41,9 @@ hidden-mesh-close-gpu = ["unity-render-core/hidden-mesh-close"]
 # compiled one with a warning, never a crash.
 backend-cpu = ["unity-render-core/backend-cpu"]
 backend-gpu = ["unity-render-core/backend-gpu"]
+# wgpu compute tiled matmul: the Gpu chip path for matrix work, and the
+# discrete-GPU execution for tensor shares without a tensor provider.
+matmul-gpu = []
 
 [[example]]
 name = "hidden_mesh_backend"

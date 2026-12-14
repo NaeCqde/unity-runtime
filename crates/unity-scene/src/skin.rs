@@ -11,6 +11,7 @@
 //! morph-then-skin order.
 
 use crate::anim::BonePose;
+use crate::matmul::{batched_mat4_assigned, run_assigned, Assignment, Chip, MatmulProvider};
 use unity_render_core::math::Mat4;
 use unity_render_core::model::{BlendShape, RenderMesh};
 use unity_render_core::Precision;
@@ -81,15 +82,111 @@ pub fn palette_into(
             break;
         }
     }
-    // palette[i] = global[i] × bind_pose[i].
-    out.resize(n, [0.0f32; 16]);
-    for i in 0..n {
-        let g = global[i].unwrap_or(local[i]);
-        let bp = Mat4(bind_poses.get(i).copied().unwrap_or([
-            0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0,
-        ]));
-        out[i] = g.mul(&bp).0;
+    palette_finish(
+        &global,
+        &local,
+        bind_poses,
+        &Assignment::default(),
+        &[],
+        out,
+    );
+}
+
+/// [`palette_into`] with the palette products (one 4x4 matmul per bone)
+/// divided between chips by `assignment` -- e.g. `gpu@70+npu@30` for
+/// load balancing. Providers supply real device paths; shares without
+/// one execute on the tiled kernel, reported by the matmul outcome.
+/// The default assignment reproduces [`palette_into`] exactly.
+pub fn palette_into_with_assignment(
+    bones: &[unity_render_core::model::Bone],
+    bind_poses: &[[f32; 16]],
+    poses: &[BonePose],
+    assignment: &Assignment,
+    providers: &[&dyn MatmulProvider],
+    out: &mut Vec<[f32; 16]>,
+) {
+    let n = bones.len();
+    out.clear();
+    if n == 0 {
+        return;
     }
+    let mut local = vec![Mat4::identity(); n];
+    for (i, pose) in poses.iter().enumerate().take(n) {
+        local[i] = pose.to_matrix();
+    }
+    let mut global: Vec<Option<Mat4>> = vec![None; n];
+    for _ in 0..n {
+        let mut progressed = false;
+        for i in 0..n {
+            if global[i].is_some() {
+                continue;
+            }
+            let parent = bones[i].parent;
+            if parent == u32::MAX {
+                global[i] = Some(local[i]);
+                progressed = true;
+            } else if (parent as usize) < n {
+                if let Some(pm) = global[parent as usize] {
+                    global[i] = Some(pm.mul(&local[i]));
+                    progressed = true;
+                }
+            }
+        }
+        if !progressed {
+            break;
+        }
+    }
+    palette_finish(&global, &local, bind_poses, assignment, providers, out);
+}
+
+fn palette_finish(
+    global: &[Option<Mat4>],
+    local: &[Mat4],
+    bind_poses: &[[f32; 16]],
+    assignment: &Assignment,
+    providers: &[&dyn MatmulProvider],
+    out: &mut Vec<[f32; 16]>,
+) {
+    // palette[i] = global[i] x bind_pose[i], as batched 4x4 matmuls
+    // divided between chips by the assignment.
+    let globals: Vec<[f32; 16]> = (0..local.len())
+        .map(|i| global[i].unwrap_or(local[i]).0)
+        .collect();
+    let binds: Vec<[f32; 16]> = (0..local.len())
+        .map(|i| {
+            bind_poses.get(i).copied().unwrap_or([
+                0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+            ])
+        })
+        .collect();
+    // CPU/GPU shares keep the conventional direct product (the
+    // generic matmul form is not faster there); NPU/Tensor shares
+    // take the batched-matmul form. One common entry either way.
+    let mut palette = vec![[0.0f32; 16]; local.len()];
+    run_assigned(
+        local.len(),
+        assignment,
+        &[Chip::Cpu, Chip::Gpu, Chip::Npu, Chip::Tensor],
+        |chip, rows| match chip {
+            Chip::Cpu | Chip::Gpu => {
+                for i in rows {
+                    palette[i] = Mat4(globals[i]).mul(&Mat4(binds[i])).0;
+                }
+                chip
+            }
+            Chip::Npu | Chip::Tensor => {
+                let (done, outcomes) = batched_mat4_assigned(
+                    &globals[rows.clone()],
+                    &binds[rows.clone()],
+                    &Assignment::single(chip),
+                    providers,
+                );
+                palette[rows].copy_from_slice(&done);
+                outcomes.first().map(|o| o.executed_on).unwrap_or(Chip::Cpu)
+            }
+        },
+    );
+    *out = palette;
 }
 
 /// Skin `mesh`'s vertices on the CPU and return the transformed positions.

@@ -27,7 +27,7 @@ winit = { workspace = true, optional = true }
 
 [features]
 # What a full desktop build wants: the interactive window plus decoded textures and animation.
-default = ["window", "textures", "animation", "world", "vr", "reproduction", "precision-exact", "precision-balanced", "precision-fast", "backend-cpu", "backend-gpu"]
+default = ["window", "textures", "animation", "world", "vr", "reproduction", "precision-exact", "precision-balanced", "precision-fast", "backend-cpu", "backend-gpu", "matmul-gpu"]
 
 # The winit window and its frame loop. Without it the binary only renders stills (`--png`), which
 # is what a headless machine or a CI runner needs.
@@ -64,6 +64,8 @@ real-shaders = ["unity-render-gpu/real-shaders"]
 # backend selection (`--backend hidden-mesh=<chip>`). Off by default, like
 # the core lightweighting pass; without it the flag falls back to CPU.
 hidden-mesh-close = ["unity-render-gpu/hidden-mesh-close-gpu"]
+# Forwarded to unity-render-gpu: wgpu compute tiled matmul for gpu/tensor shares.
+matmul-gpu = ["unity-render-gpu/matmul-gpu"]
 
 # Forwarded to unity-render-core: which --precision presets are compiled
 # into the binary. All on by default; a small build turns default features

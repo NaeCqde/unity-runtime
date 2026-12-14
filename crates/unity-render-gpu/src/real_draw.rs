@@ -2485,6 +2485,8 @@ mod tests {
             name: "cancel".to_owned(),
             length: 1.0,
             tracks: Vec::new(),
+            muscle_tracks: Vec::new(),
+            root_track: None,
             blend_shape_tracks: vec![BlendShapeTrack {
                 channel: 0,
                 keys: vec![

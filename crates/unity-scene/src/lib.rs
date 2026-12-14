@@ -21,6 +21,7 @@ pub mod anim;
 #[cfg(feature = "world")]
 pub mod components;
 pub mod framing;
+pub mod matmul;
 #[cfg(feature = "world")]
 pub mod particles;
 #[cfg(feature = "world")]
@@ -35,7 +36,7 @@ pub use anim::{
 };
 pub use framing::{frame_scene, frame_scene_at};
 pub use skin::{
-    apply_blend_shapes_into, palette, palette_from, palette_into, skin_cpu, skin_cpu_stream_into,
-    skin_cpu_stream_into_with_precision, skin_cpu_stream_with_blend_shapes_into,
-    skin_cpu_with_weights,
+    apply_blend_shapes_into, palette, palette_from, palette_into, palette_into_with_assignment,
+    skin_cpu, skin_cpu_stream_into, skin_cpu_stream_into_with_precision,
+    skin_cpu_stream_with_blend_shapes_into, skin_cpu_with_weights,
 };

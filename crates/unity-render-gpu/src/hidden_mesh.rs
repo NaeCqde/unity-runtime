@@ -117,6 +117,7 @@ pub fn close_hidden_mesh_with_backend(
 /// matching nothing falls back with a warning; one GPU total is the
 /// plain single-device path.
 #[allow(unused_variables)] // devices/want_gpu unused in a CPU-only build
+#[allow(clippy::needless_return)] // cfg branches: the CPU return is load-bearing in GPU-only builds
 pub fn close_hidden_mesh_with_devices(
     mesh: &mut RenderMesh,
     occluders: &[&RenderMesh],

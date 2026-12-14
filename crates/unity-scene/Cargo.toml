@@ -20,3 +20,8 @@ fonts = ["dep:fontdue"]
 # world data model. Off by default: an avatar-only build never compiles it, and the
 # renderer turns it on together with its own `world` feature.
 world = ["unity-render-core/world"]
+# A host may link a real NPU matmul provider (unity_scene::matmul::MatmulProvider).
+# Without it, npu shares execute on the tiled kernel and report the fallback.
+npu = []
+# Same for a discrete-GPU tensor-core provider.
+tensor = []
