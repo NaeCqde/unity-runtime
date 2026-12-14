@@ -304,8 +304,8 @@ fn positional_shadow_factor(i: u32, world: vec3<f32>, normal: vec3<f32>) -> f32 
     if (globals.world.count_and_flags.w < 0.5) {
         return 1.0;
     }
-    let meta = globals.world.lights_shadow[i];
-    let slot = i32(meta.x);
+    let shadow_meta = globals.world.lights_shadow[i];
+    let slot = i32(shadow_meta.x);
     if (slot < 0) {
         return 1.0;
     }
@@ -334,7 +334,7 @@ fn positional_shadow_factor(i: u32, world: vec3<f32>, normal: vec3<f32>) -> f32 
         if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 || ndc.z < 0.0 || ndc.z > 1.0) {
             return 1.0;
         }
-        depth = ndc.z - meta.z;
+        depth = ndc.z - shadow_meta.z;
     } else if (kind > 1.5 && kind < 2.5) {
         let d = biased - lp;
         let ad = abs(d);
@@ -377,12 +377,12 @@ fn positional_shadow_factor(i: u32, world: vec3<f32>, normal: vec3<f32>) -> f32 
         // Perspective depth of the receiver along this face, matching the
         // projection the shadow pass rendered with (near = meta2.z, far = meta2.w).
         depth = meta2.w / (meta2.w - meta2.z)
-            - meta2.w * meta2.z / ((meta2.w - meta2.z) * axial) - meta.z;
+            - meta2.w * meta2.z / ((meta2.w - meta2.z) * axial) - shadow_meta.z;
     } else {
         return 1.0;
     }
     var lit = 0.0;
-    if (meta.w > 0.5) {
+    if (shadow_meta.w > 0.5) {
         let spacing = clamp(max(1.0, meta2.y / max(texel_world, 1e-6)), 1.0, 2.5);
         for (var y = 0; y <= 1; y = y + 1) {
             for (var x = 0; x <= 1; x = x + 1) {
@@ -401,7 +401,7 @@ fn positional_shadow_factor(i: u32, world: vec3<f32>, normal: vec3<f32>) -> f32 
     } else {
         lit = textureSampleCompare(point_shadow_map, shadow_sampler, uv, layer, depth);
     }
-    return mix(1.0, lit, clamp(meta.y, 0.0, 1.0));
+    return mix(1.0, lit, clamp(shadow_meta.y, 0.0, 1.0));
 }
 
 fn layer_uv(layer: u32, uv: vec2<f32>) -> vec2<f32> {
