@@ -468,6 +468,10 @@ pub struct RenderMesh {
     /// The submeshes (material slots) of this mesh.
     pub submeshes: Vec<SubMesh>,
     /// The bone hierarchy this mesh is skinned to, if it is skinned.
+    /// The first entries are the renderer's `m_Bones` in order (the
+    /// indices skin weights name); ancestor transforms that are not
+    /// themselves bones are appended after them so the palette
+    /// accumulates the full hierarchy above the root bones.
     pub bones: Vec<Bone>,
     /// The per-vertex skinning weights and bone indices, if the mesh is skinned.
     pub skin: Option<SkinWeights>,
@@ -480,10 +484,18 @@ pub struct RenderMesh {
     /// through [`Self::set_blend_shape_weight`] before upload, or through
     /// the renderer's runtime API after it.
     pub blend_shape_weights: Vec<f32>,
-    /// The animation clips that drive `bones`, if any.
+    /// The animation clips that drive `bones`, if any. When the loader
+    /// could evaluate an Animator (or a descriptor's playable layers),
+    /// the first entry is the composed initial pose — every layer's
+    /// entry/default state merged in layer order — and the remaining
+    /// entries are the bundle's individual clips; playback uses the
+    /// first entry.
     pub animations: Vec<Animation>,
     /// The bind-pose bone matrices (the inverse of the bind-pose bone transforms), used by
-    /// [`crate::skin`] to build the bone palette.
+    /// [`crate::skin`] to build the bone palette. Parallel to `bones`;
+    /// entries past the source mesh's bind poses (the ancestor
+    /// transforms the loader appends to `bones`, which no vertex skins
+    /// to) are the identity.
     pub bind_poses: Vec<[f32; 16]>,
     /// The mesh's own transform: local space to the scene's world space, from the Transform
     /// hierarchy the mesh sits in. [`crate::math::Mat4::identity`] when the mesh is at the origin.
@@ -506,6 +518,14 @@ pub struct RenderMesh {
     /// a member mesh is drawn only while its level is the group's chosen level, instead of
     /// the renderer's automatic distance-LOD simplification.
     pub lod: Option<LodAssignment>,
+    /// Whether the mesh is drawn: Unity's `activeInHierarchy` for the
+    /// renderer's GameObject (its own `m_IsActive` and every
+    /// ancestor's), after the Animator's initial state has been
+    /// evaluated over it (an FX toggle whose default state turns the
+    /// object on or off wins over the authored flag). Inactive meshes
+    /// stay in the scene — a later toggle could show them — but the
+    /// renderer and the framing skip them.
+    pub active: bool,
 }
 
 /// A mesh's authored-LOD assignment: which group (index into the world data's
@@ -663,6 +683,7 @@ impl Default for RenderMesh {
             uv2: Vec::new(),
             lightmap: None,
             lod: None,
+            active: true,
         }
     }
 }

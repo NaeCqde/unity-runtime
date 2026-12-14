@@ -3032,7 +3032,9 @@ impl Renderer {
         let mut has_ui_layer = false;
 
         for mesh in &scene.meshes {
-            if mesh.vertex_count == 0 || mesh.indices.is_empty() {
+            // An inactive mesh (Unity's `activeInHierarchy` after the
+            // Animator's initial state) is not drawn and not uploaded.
+            if !mesh.active || mesh.vertex_count == 0 || mesh.indices.is_empty() {
                 continue;
             }
             if mesh.layer == RenderLayer::Ui {
@@ -11291,11 +11293,14 @@ impl GpuScene {
         self.static_batches.iter().map(|b| b.instances.len()).sum()
     }
 
-    /// The length of the longest animation clip in the scene, or zero when nothing is animated.
+    /// The length of the playing animation, or zero when nothing is
+    /// animated: the longest first clip across the skinned meshes
+    /// (the composed Animator initial state when the loader built
+    /// one). The individual clips behind it do not stretch the loop.
     pub fn animation_length(&self) -> f32 {
         self.skinned_meshes
             .iter()
-            .flat_map(|m| m.animations.iter())
+            .filter_map(|m| m.animations.first())
             .map(|a| a.length)
             .fold(0.0f32, f32::max)
     }

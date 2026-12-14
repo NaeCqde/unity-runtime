@@ -229,6 +229,15 @@ fn load_bundle(name: &str, bytes: &[u8]) -> Result<RenderScene> {
     // scene root), so a clip's blend-shape curves can find the mesh they
     // drive. Parallel to `out.meshes` while renderers are being added.
     let mut mesh_anim_paths: Vec<Option<String>> = Vec::new();
+    // Each mesh's scene node, parallel to `mesh_anim_paths`: the
+    // Animator evaluation resolves a clip's `m_IsActive` curves to
+    // nodes and applies them to the meshes under them.
+    let mut mesh_nodes: Vec<Option<usize>> = Vec::new();
+    // Each mesh's renderer `m_Enabled`, parallel to `mesh_nodes`:
+    // kept apart from `RenderMesh::active` so the Animator
+    // evaluation can tell a disabled renderer from an inactive
+    // GameObject when a clip toggles one of them.
+    let mut mesh_enabled: Vec<bool> = Vec::new();
     // Terrain tree/detail prototype prefabs are instancing assets, not scene
     // objects; their renderers are extracted as prototype parts instead.
     #[cfg(feature = "world")]
@@ -242,9 +251,10 @@ fn load_bundle(name: &str, bytes: &[u8]) -> Result<RenderScene> {
         let renderer = obj
             .typed::<Renderer>()
             .with_context(|| format!("reading renderer {}", obj.path_id()))?;
-        if !renderer.enabled {
-            continue;
-        }
+        // A disabled renderer still becomes a mesh, marked inactive:
+        // the Animator's initial state may enable it (an FX toggle),
+        // and dropping it here would lose that. The renderer skips
+        // inactive meshes at upload, so the cost is the parse only.
         let before = out.meshes.len();
         match add_renderer(
             &resolver,
@@ -258,10 +268,14 @@ fn load_bundle(name: &str, bytes: &[u8]) -> Result<RenderScene> {
                 if out.meshes.len() > before {
                     renderer_meshes.insert((obj.file_index, obj.path_id()), before);
                     mesh_anim_paths.resize(out.meshes.len(), None);
-                    mesh_anim_paths[before] = resolver
+                    mesh_nodes.resize(out.meshes.len(), None);
+                    mesh_enabled.resize(out.meshes.len(), true);
+                    mesh_enabled[before] = renderer.enabled;
+                    let node = resolver
                         .resolve_opt(obj.file_index, renderer.game_object)
-                        .and_then(|go| scene.by_game_object(go.file_index, go.path_id()))
-                        .map(|node| scene.nodes[node].anim_path.clone());
+                        .and_then(|go| scene.by_game_object(go.file_index, go.path_id()));
+                    mesh_nodes[before] = node;
+                    mesh_anim_paths[before] = node.map(|node| scene.nodes[node].anim_path.clone());
                 }
             }
             Err(e) => {
@@ -273,7 +287,14 @@ fn load_bundle(name: &str, bytes: &[u8]) -> Result<RenderScene> {
 
     // Animations: every AnimationClip in the bundle, bound to the bones of the meshes they
     // drive and to the blend-shape channels their curves drive.
-    add_animations(&resolver, &scene, &mut out, &mesh_anim_paths);
+    add_animations(
+        &resolver,
+        &scene,
+        &mut out,
+        &mesh_anim_paths,
+        &mesh_nodes,
+        &mesh_enabled,
+    );
 
     // Unity uGUI canvases (ScreenSpace & WorldSpace) + WorldSpace 3D baking.
     add_ugui_canvases(&resolver, &scene, &mut out, &mut cache);
@@ -350,6 +371,61 @@ fn blend_shapes_of(mesh: &Mesh) -> Vec<BlendShape> {
         .collect()
 }
 
+/// Normalize a mesh's skin channels to the render model's four
+/// influences per vertex. Unity stores as many influences as the
+/// mesh was imported with — commonly two for a face or a wing — in
+/// channels 12/13, so the flat arrays are `influences` long per
+/// vertex, not four. Reading them as four shifts every later
+/// vertex onto another vertex's bones and tears the mesh apart
+/// (a head floating off the body, one wing folded onto the other).
+/// Fewer than four influences pad with zero weight; more keep the
+/// four strongest, renormalized.
+#[cfg(feature = "bundle")]
+fn normalize_skin(indices: Vec<u32>, weights: Vec<f32>, vertex_count: usize) -> SkinWeights {
+    if vertex_count == 0 || indices.len() == vertex_count * 4 && weights.len() == vertex_count * 4 {
+        return SkinWeights { indices, weights };
+    }
+    let influences = indices.len().checked_div(vertex_count).unwrap_or(0);
+    if influences == 0 || !indices.len().is_multiple_of(vertex_count) {
+        eprintln!(
+            "unity-render: skin channels hold {} indices for {vertex_count} vertices;              keeping them as stored",
+            indices.len()
+        );
+        return SkinWeights { indices, weights };
+    }
+    let mut out_indices = Vec::with_capacity(vertex_count * 4);
+    let mut out_weights = Vec::with_capacity(vertex_count * 4);
+    for vertex in 0..vertex_count {
+        let mut pairs: Vec<(u32, f32)> = (0..influences)
+            .map(|k| {
+                (
+                    indices[vertex * influences + k],
+                    weights.get(vertex * influences + k).copied().unwrap_or(0.0),
+                )
+            })
+            .collect();
+        if pairs.len() > 4 {
+            pairs.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+            pairs.truncate(4);
+            let sum: f32 = pairs.iter().map(|(_, w)| *w).sum();
+            if sum > 0.0 {
+                for pair in &mut pairs {
+                    pair.1 /= sum;
+                }
+            }
+        }
+        for k in 0..4 {
+            let (index, weight) = pairs.get(k).copied().unwrap_or((0, 0.0));
+            out_indices.push(index);
+            out_weights.push(weight);
+        }
+    }
+    SkinWeights {
+        indices: out_indices,
+        weights: out_weights,
+    }
+}
+
 /// Turn one [`Renderer`] into a [`RenderMesh`] and push it (plus its materials and textures) into
 /// the scene.
 #[cfg(feature = "bundle")]
@@ -372,6 +448,14 @@ fn add_renderer(
     };
 
     let skinned = renderer.class_id == ids::SKINNED_MESH_RENDERER;
+    // Unity draws a renderer only while its GameObject is
+    // activeInHierarchy (its own `m_IsActive` and every ancestor's)
+    // and the renderer itself is enabled. The mesh is kept either
+    // way, marked inactive, so the Animator's initial state can
+    // still turn it on; see `RenderMesh::active`.
+    let active =
+        renderer.enabled && game_object_active(resolver, scene, renderer.game_object, from_file);
+    let transform = world_matrix(resolver, renderer.game_object, from_file)?;
 
     // Built-in Unity primitives (`Library/unity default resources`): synthesize geometry from the
     // fixed pathID when the mesh lives in Unity's external default resources file.
@@ -397,13 +481,14 @@ fn add_renderer(
             blend_shape_weights: Vec::new(),
             animations: Vec::new(),
             bind_poses: Vec::new(),
-            transform: world_matrix(resolver, renderer.game_object, from_file)?,
+            transform,
             geometry_id: Some(primitive.geometry_id()),
             layer: game_object_layer(resolver, renderer.game_object, from_file),
             // A synthesized primitive has no second UV set, so it is never lightmapped.
             uv2: Vec::new(),
             lightmap: None,
             lod: None,
+            active,
         });
         return Ok(());
     }
@@ -460,7 +545,7 @@ fn add_renderer(
             .collect::<Vec<[f32; 16]>>();
         let skin = mesh
             .skin_weights()?
-            .map(|(indices, weights)| SkinWeights { indices, weights });
+            .map(|(indices, weights)| normalize_skin(indices, weights, vertex_count as usize));
         let blend_shapes = blend_shapes_of(&mesh);
         let (_, uv2) = lightmap_parts(renderer, &mesh);
         let entry = CachedMesh {
@@ -506,10 +591,15 @@ fn add_renderer(
     }
 
     let bones = if skinned {
-        build_bones(resolver, scene, renderer, from_file)?
+        build_bones(resolver, scene, renderer, from_file, &transform)?
     } else {
         Vec::new()
     };
+    // `build_bones` appends ancestor transforms past the renderer's
+    // own bones; their bind-pose entries are the identity (no vertex
+    // skins to them), keeping `bind_poses` parallel to `bones`.
+    let mut bind_poses = bind_poses;
+    bind_poses.resize(bones.len(), Mat4::identity().0);
 
     // The assignment half is per renderer; the UV2 half came with the (possibly cached)
     // geometry. When this renderer is assigned a page but the cached geometry was first read
@@ -558,14 +648,53 @@ fn add_renderer(
         },
         animations: Vec::new(),
         bind_poses,
-        transform: world_matrix(resolver, renderer.game_object, from_file)?,
+        transform,
         geometry_id,
         layer: game_object_layer(resolver, renderer.game_object, from_file),
         uv2,
         lightmap,
         lod: None,
+        active,
     });
     Ok(())
+}
+
+/// Whether a GameObject is active in the hierarchy: its own
+/// `m_IsActive` and every ancestor's, Unity's `activeInHierarchy`.
+/// A GameObject the scene tree does not know (a renderer outside the
+/// hierarchy) reads as active, matching the transform fallback.
+#[cfg(feature = "bundle")]
+fn game_object_active(
+    resolver: &Resolver<'_>,
+    scene: &Scene,
+    go: unity_asset_model::types::PPtr,
+    from_file: usize,
+) -> bool {
+    if go.is_null() {
+        return true;
+    }
+    let Some(node) = resolver
+        .resolve_opt(from_file, go)
+        .and_then(|obj| scene.by_game_object(obj.file_index, obj.path_id()))
+    else {
+        return true;
+    };
+    active_in_hierarchy(scene, node)
+}
+
+/// `activeInHierarchy` for a scene node: the node and every ancestor
+/// carry `m_IsActive`.
+#[cfg(feature = "bundle")]
+fn active_in_hierarchy(scene: &Scene, mut node: usize) -> bool {
+    loop {
+        if !scene.nodes[node].is_active {
+            return false;
+        }
+        match scene.nodes[node].parent {
+            Some(parent) => node = parent,
+            None => return true,
+        }
+    }
 }
 
 /// Unity's built-in `UI` GameObject layer index (`m_Layer == 5`).
@@ -698,61 +827,213 @@ fn mesh_filter_mesh(
 
 /// Build the bone hierarchy of a skinned mesh from its [`Renderer::bones`].
 ///
-/// Each bone is a Transform in the scene; its parent is the bone's Transform father. The bind
-/// local transform is the bone's local TRS in the bind pose.
+/// The renderer's bones keep their order and indices — skin weights
+/// and bind poses name them by index — so a null or unresolvable
+/// entry stays as an identity placeholder instead of shifting every
+/// later bone. Parent resolution is a separate pass over the whole
+/// list, so a bone whose parent appears after it in `m_Bones` still
+/// links to that parent.
+///
+/// A bone's father is often not itself a bone (the `Armature` above
+/// the hips, an intermediate transform between two bones). Cutting
+/// the chain there drops that ancestor's transform from the palette:
+/// the bind-pose palette is then not the identity and the mesh draws
+/// rotated or split apart. Ancestor transforms are therefore
+/// appended after the renderer's bones (deduplicated, no vertex
+/// skins to them) and the chain links through them, so the palette
+/// accumulates the full hierarchy and a clip driving an intermediate
+/// transform moves the bones under it.
+///
+/// The palette is `global × bind_pose` and the draw applies the
+/// renderer's own world matrix (`RenderMesh::transform`) after it,
+/// so at the bind pose the palette must be the identity: `global`
+/// has to be the bone's world matrix relative to the renderer. When
+/// the renderer's world matrix is not the identity, one shared
+/// synthetic root carrying its inverse parents every chain top,
+/// which normalizes the whole hierarchy into renderer space.
 #[cfg(feature = "bundle")]
 fn build_bones(
     resolver: &Resolver<'_>,
     scene: &Scene,
     renderer: &Renderer,
     from_file: usize,
+    renderer_transform: &Mat4,
 ) -> Result<Vec<Bone>> {
-    let mut bones = Vec::new();
-    let mut index_of: std::collections::HashMap<i64, u32> = std::collections::HashMap::new();
-
-    for bone_ptr in &renderer.bones {
+    let mut builder = BoneBuilder {
+        resolver,
+        scene,
+        from_file,
+        bones: Vec::new(),
+        filled: Vec::new(),
+        index_of: HashMap::new(),
+        renderer_space_root: None,
+        renderer_transform: *renderer_transform,
+    };
+    // Reserve the renderer's bone slots first, in order, so ancestor
+    // transforms appended during parent resolution never shift them.
+    for (idx, bone_ptr) in renderer.bones.iter().enumerate() {
+        builder.bones.push(Bone {
+            parent: u32::MAX,
+            name: format!("bone_{idx}"),
+            path: String::new(),
+            bind_local: Mat4::identity().0,
+        });
+        builder.filled.push(false);
         if bone_ptr.is_null() {
+            eprintln!(
+                "unity-render: skinned mesh bone {idx} is null; keeping an identity placeholder"
+            );
+            builder.filled[idx] = true;
             continue;
         }
-        let Some(bone_obj) = resolver.resolve_opt(from_file, *bone_ptr) else {
-            continue;
+        match resolver.resolve_opt(from_file, *bone_ptr) {
+            Some(obj) => {
+                builder
+                    .index_of
+                    .entry((obj.file_index, obj.path_id()))
+                    .or_insert(idx as u32);
+            }
+            None => {
+                eprintln!(
+                    "unity-render: skinned mesh bone {idx} does not resolve; keeping an identity placeholder"
+                );
+                builder.filled[idx] = true;
+            }
+        }
+    }
+    for (idx, bone_ptr) in renderer.bones.iter().enumerate() {
+        if !builder.filled[idx] {
+            builder.fill(idx as u32, *bone_ptr, 0)?;
+        }
+    }
+    Ok(builder.bones)
+}
+
+/// The state [`build_bones`] accumulates while resolving parents.
+#[cfg(feature = "bundle")]
+struct BoneBuilder<'a> {
+    resolver: &'a Resolver<'a>,
+    scene: &'a Scene,
+    from_file: usize,
+    bones: Vec<Bone>,
+    /// Whether each bone's fields have been read from its Transform
+    /// (a placeholder inserted before its parent resolves, so a
+    /// hierarchy cycle terminates instead of recursing forever).
+    filled: Vec<bool>,
+    /// Transform identity (file index, path id) -> bone index, for
+    /// the renderer's bones and every appended ancestor.
+    index_of: HashMap<(usize, i64), u32>,
+    /// The shared synthetic root carrying the inverse renderer
+    /// transform, created on first use when that transform is not
+    /// the identity.
+    renderer_space_root: Option<u32>,
+    renderer_transform: Mat4,
+}
+
+#[cfg(feature = "bundle")]
+impl BoneBuilder<'_> {
+    /// The bone index for the Transform `ptr` points at, appending it
+    /// (and, recursively, its own ancestors) when it is not one of
+    /// the renderer's bones. `None` when the pointer does not
+    /// resolve.
+    fn ensure(&mut self, ptr: unity_asset_model::types::PPtr, depth: usize) -> Result<Option<u32>> {
+        if ptr.is_null() || depth > 512 {
+            return Ok(None);
+        }
+        let Some(obj) = self.resolver.resolve_opt(self.from_file, ptr) else {
+            return Ok(None);
         };
-        let transform = bone_obj.typed::<unity_asset_model::classes::transform::Transform>()?;
-        // The animation path a clip binding names this bone by.
-        let path = scene
-            .by_transform(bone_obj.file_index, bone_obj.path_id())
-            .map(|node| scene.nodes[node].anim_path.clone())
+        let key = (obj.file_index, obj.path_id());
+        if let Some(&idx) = self.index_of.get(&key) {
+            if !self.filled[idx as usize] {
+                self.fill(idx, ptr, depth)?;
+            }
+            return Ok(Some(idx));
+        }
+        let idx = self.bones.len() as u32;
+        self.bones.push(Bone {
+            parent: u32::MAX,
+            name: format!("bone_{idx}"),
+            path: String::new(),
+            bind_local: Mat4::identity().0,
+        });
+        self.filled.push(false);
+        self.index_of.insert(key, idx);
+        self.fill(idx, ptr, depth)?;
+        Ok(Some(idx))
+    }
+
+    /// Read bone `idx`'s name, animation path and bind-local matrix
+    /// from its Transform, and link its parent: the father's bone
+    /// (appended when the father is not itself a bone), or the
+    /// renderer-space root at the top of the hierarchy.
+    fn fill(&mut self, idx: u32, ptr: unity_asset_model::types::PPtr, depth: usize) -> Result<()> {
+        // Mark first: a father chain that cycles back to this bone
+        // finds it filled and stops.
+        self.filled[idx as usize] = true;
+        let Some(obj) = self.resolver.resolve_opt(self.from_file, ptr) else {
+            return Ok(());
+        };
+        let transform = obj.typed::<unity_asset_model::classes::transform::Transform>()?;
+        let path = self
+            .scene
+            .by_transform(obj.file_index, obj.path_id())
+            .map(|node| self.scene.nodes[node].anim_path.clone())
             .unwrap_or_default();
-        let idx = bones.len() as u32;
-        index_of.insert(bone_ptr.path_id, idx);
-
-        // The parent bone: the Transform's father, when it is also one of our bones.
-        let parent = if transform.father.is_null() {
-            u32::MAX
-        } else {
-            *index_of.get(&transform.father.path_id).unwrap_or(&u32::MAX)
-        };
-
-        // The bone name: the game object's name.
-        let name = resolver
-            .resolve_opt(from_file, transform.game_object)
+        let name = self
+            .resolver
+            .resolve_opt(self.from_file, transform.game_object)
             .and_then(|o| o.name())
-            .unwrap_or_else(|| format!("bone_{}", idx));
-
+            .unwrap_or_else(|| format!("bone_{idx}"));
         let bind_local = trs_to_matrix(
             transform.local_position,
             transform.local_rotation,
             transform.local_scale,
         );
-
-        bones.push(Bone {
-            parent,
-            name,
-            path,
-            bind_local,
-        });
+        let parent = if transform.father.is_null() {
+            self.renderer_space_root()
+        } else {
+            match self.ensure(transform.father, depth + 1)? {
+                Some(parent) if parent != idx => parent,
+                _ => self.renderer_space_root(),
+            }
+        };
+        let bone = &mut self.bones[idx as usize];
+        bone.parent = parent;
+        bone.name = name;
+        bone.path = path;
+        bone.bind_local = bind_local;
+        Ok(())
     }
-    Ok(bones)
+
+    /// The synthetic root that normalizes the hierarchy into
+    /// renderer space, or `u32::MAX` when the renderer's world
+    /// matrix already is the identity and no normalization is due.
+    fn renderer_space_root(&mut self) -> u32 {
+        if let Some(idx) = self.renderer_space_root {
+            return idx;
+        }
+        let identity = Mat4::identity().0;
+        let is_identity = self
+            .renderer_transform
+            .0
+            .iter()
+            .zip(identity.iter())
+            .all(|(a, b)| (a - b).abs() <= 1e-6);
+        if is_identity {
+            return u32::MAX;
+        }
+        let idx = self.bones.len() as u32;
+        self.bones.push(Bone {
+            parent: u32::MAX,
+            name: "(renderer space)".to_owned(),
+            path: "(renderer space)".to_owned(),
+            bind_local: self.renderer_transform.inverse().0,
+        });
+        self.filled.push(true);
+        self.renderer_space_root = Some(idx);
+        idx
+    }
 }
 
 /// Build a column-major 4x4 from a local TRS.
@@ -815,8 +1096,26 @@ fn add_material(
     #[cfg(not(feature = "real-shaders"))]
     let (program, properties) = (None, Vec::new());
 
+    // A depth-based shadow-blob shader (the head-pat shadow spheres
+    // on avatars): its saved properties carry the depth curve it
+    // fades by, and the reproduction path has no depth texture to
+    // fade with. Drawing it as its saved opaque black colour puts
+    // solid black spheres over the head and hands, so fall back to
+    // fully transparent and say so.
+    let depth_shadow =
+        mat.saved.float("_DepthCurve").is_some() && mat.saved.float("_DepthTrend").is_some();
+    if depth_shadow {
+        eprintln!(
+            "unity-render: material {:?} is a depth-shadow shader the reproduction path cannot fade; drawing it transparent",
+            mat.name
+        );
+    }
+    let mut color = mat.base_color();
+    if depth_shadow {
+        color[3] = 0.0;
+    }
     out.materials.push(RenderMaterial {
-        color: mat.base_color(),
+        color,
         main_texture,
         normal_map,
         mask_map,
@@ -827,10 +1126,14 @@ fn add_material(
         cutoff: mat.cutoff(),
         shader: mat.shader_family().to_string(),
         family: ShaderFamily::from_shader_name(mat.shader_family()),
-        surface: match mat.surface_mode() {
-            SurfaceMode::Opaque => Surface::Opaque,
-            SurfaceMode::Cutout => Surface::Cutout,
-            SurfaceMode::Transparent => Surface::Transparent,
+        surface: if depth_shadow {
+            Surface::Transparent
+        } else {
+            match mat.surface_mode() {
+                SurfaceMode::Opaque => Surface::Opaque,
+                SurfaceMode::Cutout => Surface::Cutout,
+                SurfaceMode::Transparent => Surface::Transparent,
+            }
         },
         queue: mat.render_queue(),
         name: mat.name.clone(),
@@ -1223,6 +1526,8 @@ fn add_animations(
     _scene: &Scene,
     _out: &mut RenderScene,
     _mesh_anim_paths: &[Option<String>],
+    _mesh_nodes: &[Option<usize>],
+    _mesh_enabled: &[bool],
 ) {
 }
 
@@ -1266,12 +1571,19 @@ fn add_texture(
 /// bind pose at the reference root pose. The IK-goal curves (attribute 14..=41) are not
 /// applied — there is no IK solver to feed yet — and a generic Transform track on a
 /// humanoid bone wins over its muscle/root pose at sample time.
+///
+/// After the individual clips, the Animator's initial state is evaluated (see the
+/// Animator section below) and merged into a composed animation at the head of each
+/// mesh's list, where playback reads it, with the initial visibility and blend-shape
+/// weights baked into the mesh.
 #[cfg(feature = "animation")]
 fn add_animations(
     resolver: &Resolver<'_>,
     scene: &Scene,
     out: &mut RenderScene,
     mesh_anim_paths: &[Option<String>],
+    mesh_nodes: &[Option<usize>],
+    mesh_enabled: &[bool],
 ) {
     // The avatar a humanoid clip's muscle and root curves decode
     // against, when the bundle carries one.
@@ -1288,11 +1600,23 @@ fn add_animations(
                 .collect()
         })
         .collect();
+    // Where each clip landed in each mesh's animation list, and each
+    // clip's visibility curves: the Animator evaluation below picks
+    // clips by object identity and merges them.
+    let mut clip_index: Vec<HashMap<(usize, i64), usize>> = vec![HashMap::new(); out.meshes.len()];
+    let mut clip_active_curves: HashMap<(usize, i64), Vec<ActiveCurve>> = HashMap::new();
+    let mut clip_count = 0usize;
     for obj in &resolver.of_class(ids::ANIMATION_CLIP) {
         let clip = match obj.typed::<AnimationClip>() {
             Ok(c) => c,
             Err(_) => continue,
         };
+        clip_count += 1;
+        let key = (obj.file_index, obj.path_id());
+        let curves = active_curves(&clip);
+        if !curves.is_empty() {
+            clip_active_curves.insert(key, curves);
+        }
         let decoded = decode_bone_tracks(&clip);
         let humanoid = rig.as_ref().map(|rig| decode_humanoid(&clip, rig));
         let blend_tracks = blend_shape_tracks(&clip, out, mesh_anim_paths);
@@ -1309,6 +1633,7 @@ fn add_animations(
                 ),
                 _ => (Vec::new(), None),
             };
+            clip_index[mesh_idx].insert(key, mesh.animations.len());
             mesh.animations.push(Animation {
                 name: clip.name.clone(),
                 length: clip_length(&clip),
@@ -1319,6 +1644,1055 @@ fn add_animations(
             });
         }
     }
+
+    // The Animator's initial state, merged over the individual
+    // clips: without it playback would take the first clip in the
+    // bundle, which for an avatar is an empty proxy and the bind
+    // pose. A bundle with clips but no controller to evaluate keeps
+    // that first-clip playback, with a warning.
+    let selected = animator_initial_clips(resolver);
+    if selected.is_empty() {
+        if clip_count > 0 {
+            eprintln!(
+                "unity-render: no Animator controller to evaluate; playing the first animation clip"
+            );
+        }
+        return;
+    }
+
+    // Bake the initial visibility: each selected clip's `m_IsActive`
+    // curves set their node's own flag (a partial blend weight
+    // interpolates against the authored flag), `m_Enabled` curves
+    // set their meshes' renderer flag, and a mesh is then active
+    // only while its whole hierarchy is.
+    let mut node_self_active: Vec<bool> = scene.nodes.iter().map(|n| n.is_active).collect();
+    let mut enabled_state: Vec<bool> = (0..out.meshes.len())
+        .map(|i| mesh_enabled.get(i).copied().unwrap_or(true))
+        .collect();
+    for clip in &selected {
+        let Some(curves) = clip_active_curves.get(&clip.key) else {
+            continue;
+        };
+        for curve in curves {
+            let Some(value) = curve_value_at(&curve.keys, 0.0) else {
+                continue;
+            };
+            for target in active_curve_targets(scene, curve) {
+                if std::env::var_os("UNITY_RENDER_DEBUG_ANIMATOR").is_some() {
+                    eprintln!(
+                        "animator-debug: active curve path={:?} hash={:?} value={} weight={} role={:?} target={:?}",
+                        curve.path,
+                        curve.path_hash,
+                        value,
+                        clip.weight,
+                        clip.role,
+                        scene.nodes.get(target).map(|n| n.anim_path.as_str()),
+                    );
+                }
+                if curve.renderer_enabled {
+                    for (mesh_idx, node) in mesh_nodes.iter().enumerate() {
+                        if *node == Some(target) && mesh_idx < enabled_state.len() {
+                            let authored = if enabled_state[mesh_idx] { 1.0 } else { 0.0 };
+                            let effective =
+                                authored + clip.weight.clamp(0.0, 1.0) * (value - authored);
+                            enabled_state[mesh_idx] = effective > 0.5;
+                        }
+                    }
+                } else if let Some(slot) = node_self_active.get_mut(target) {
+                    let authored = if *slot { 1.0 } else { 0.0 };
+                    let effective = authored + clip.weight.clamp(0.0, 1.0) * (value - authored);
+                    *slot = effective > 0.5;
+                }
+            }
+        }
+    }
+    for (mesh_idx, mesh) in out.meshes.iter_mut().enumerate() {
+        let hierarchy_active = match mesh_nodes.get(mesh_idx).copied().flatten() {
+            Some(mut node) => loop {
+                if !node_self_active.get(node).copied().unwrap_or(true) {
+                    break false;
+                }
+                match scene.nodes[node].parent {
+                    Some(parent) => node = parent,
+                    None => break true,
+                }
+            },
+            None => true,
+        };
+        mesh.active = enabled_state.get(mesh_idx).copied().unwrap_or(true) && hierarchy_active;
+    }
+
+    // Each mesh's humanoid bone indices, for the FX mask above.
+    let humanoid_bones: Vec<std::collections::HashSet<usize>> = out
+        .meshes
+        .iter()
+        .map(|mesh| match &rig {
+            Some(rig) => rig
+                .bones
+                .iter()
+                .flat_map(|bone| bones_at_path(mesh, &bone.path))
+                .collect(),
+            None => std::collections::HashSet::new(),
+        })
+        .collect();
+
+    // Merge the selected clips in layer order into one composed
+    // animation per mesh and put it first, where playback reads it.
+    // Bone, muscle and blend-shape tracks append in order, so a
+    // later layer's track wins the axes it drives when sampled; the
+    // root track is a single slot and the later layer replaces it.
+    for (mesh_idx, mesh) in out.meshes.iter_mut().enumerate() {
+        let mut composed = Animation {
+            name: "(animator initial state)".to_owned(),
+            length: 0.0,
+            tracks: Vec::new(),
+            muscle_tracks: Vec::new(),
+            root_track: None,
+            blend_shape_tracks: Vec::new(),
+        };
+        for clip in &selected {
+            let Some(&index) = clip_index[mesh_idx].get(&clip.key) else {
+                continue;
+            };
+            let source = &mesh.animations[index];
+            if source.length.is_finite() && source.length <= 60.0 {
+                composed.length = composed.length.max(source.length);
+            }
+            match clip.role {
+                PlayableRole::Full => {
+                    composed.tracks.extend(source.tracks.iter().cloned());
+                    composed
+                        .muscle_tracks
+                        .extend(source.muscle_tracks.iter().cloned());
+                    if source.root_track.is_some() {
+                        composed.root_track = source.root_track.clone();
+                    }
+                }
+                PlayableRole::Gesture => {
+                    composed.tracks.extend(source.tracks.iter().cloned());
+                    composed
+                        .muscle_tracks
+                        .extend(source.muscle_tracks.iter().cloned());
+                }
+                PlayableRole::Fx => {
+                    // Humanoid muscle/root curves are masked out on
+                    // the FX layer; Transform tracks on humanoid
+                    // bones are too, but tracks on other bones
+                    // (wings, hair, props) play.
+                    composed.tracks.extend(
+                        source
+                            .tracks
+                            .iter()
+                            .filter(|track| {
+                                !humanoid_bones[mesh_idx].contains(&(track.bone as usize))
+                            })
+                            .cloned(),
+                    );
+                }
+            }
+            for track in &source.blend_shape_tracks {
+                let mut track = track.clone();
+                let weight = clip.weight.clamp(0.0, 1.0);
+                if weight < 1.0 {
+                    // A partial-weight blend-shape clip interpolates
+                    // between the authored weight and the curve.
+                    let authored = mesh
+                        .blend_shape_weights
+                        .get(track.channel as usize)
+                        .copied()
+                        .unwrap_or(0.0);
+                    for key in &mut track.keys {
+                        key.coeff = [
+                            key.coeff[0] * weight,
+                            key.coeff[1] * weight,
+                            key.coeff[2] * weight,
+                            authored + weight * (key.coeff[3] - authored),
+                        ];
+                    }
+                }
+                composed.blend_shape_tracks.push(track);
+            }
+        }
+        // Bake the blend-shape weights the initial state holds at
+        // t = 0, so the mesh is correct even before (or without)
+        // animation sampling; the tracks above keep driving them.
+        for track in &composed.blend_shape_tracks {
+            if let Some(value) = curve_value_at(&track.keys, 0.0) {
+                let channel = track.channel as usize;
+                if channel < mesh.blend_shapes.len() {
+                    if mesh.blend_shape_weights.len() <= channel {
+                        mesh.blend_shape_weights.resize(channel + 1, 0.0);
+                    }
+                    mesh.blend_shape_weights[channel] = value;
+                }
+            }
+        }
+        mesh.animations.insert(0, composed);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Animator initial-state evaluation
+// ---------------------------------------------------------------------------
+//
+// Playback used to take the first AnimationClip in the bundle, which
+// for an avatar is typically an empty proxy clip: the bind (T) pose,
+// with every FX toggle at its authored state. Instead the loader
+// evaluates the Animator the way Unity starts it: for each
+// controller — a descriptor's playable layers in order (Base,
+// Additive, Gesture, Action, FX; the special Sitting/TPose/IKPose
+// layers are not standing play), or the Animator component's own
+// controller — each layer's entry transitions are tested against
+// the parameter defaults, the state they select (or the layer's
+// default state) is followed through any immediately-true
+// transitions, and its blend tree is resolved to clips at the
+// default parameter values. The selected clips merge in layer
+// order into one composed animation per mesh, which becomes
+// `animations[0]`, the clip playback uses; the bundle's individual
+// clips follow it.
+//
+// Parameter defaults come from the controller's own default values,
+// overridden by the descriptor's expression-parameter defaults,
+// overridden by the standing values of the well-known locomotion
+// parameters a runtime would drive (upright, grounded, local, no
+// velocity, no gesture). This is an initial-state evaluation, not a
+// state machine: transitions that need time or later parameter
+// changes are not followed, additive layers and layer masks are not
+// blended (additive layers are skipped with a warning), and a
+// blend tree's partial weights merge last-clip-wins per property
+// instead of interpolating poses.
+
+/// Which playable layer a selected clip came from. The descriptor's
+/// layers carry masks a plain AnimatorController does not: the FX
+/// layer may toggle objects and blend shapes and animate
+/// non-humanoid transforms, but its humanoid muscle and root curves
+/// are masked out by the runtime (the controllers themselves carry
+/// all-ones body masks, so without this an FX face clip would
+/// override the Base pose); the Gesture layer drives the hands and
+/// likewise never the root.
+#[cfg(feature = "animation")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PlayableRole {
+    /// Base / Action / a plain Animator component: everything plays.
+    Full,
+    /// Gesture: no root motion.
+    Gesture,
+    /// FX: no humanoid muscle or root curves, and no Transform
+    /// tracks on humanoid bones.
+    Fx,
+}
+
+/// One clip the Animator evaluation selected, in layer order.
+#[cfg(feature = "animation")]
+struct SelectedClip {
+    /// The clip object: (file index, path id).
+    key: (usize, i64),
+    /// The blend weight it was selected at (layer weight × blend
+    /// tree weight), in `0..=1` for the common cases.
+    weight: f32,
+    /// The playable layer it came from (see [`PlayableRole`]).
+    role: PlayableRole,
+}
+
+/// A clip curve that toggles a GameObject's `m_IsActive` (or a
+/// renderer's `m_Enabled`), decoded for the initial-state bake.
+#[cfg(feature = "animation")]
+struct ActiveCurve {
+    path_hash: Option<u32>,
+    path: Option<String>,
+    /// `true` for a renderer `m_Enabled` curve, `false` for a
+    /// GameObject `m_IsActive` curve.
+    renderer_enabled: bool,
+    keys: Vec<CurveKey>,
+}
+
+/// Decode a clip's `m_IsActive` / `m_Enabled` curves.
+#[cfg(feature = "animation")]
+fn active_curves(clip: &AnimationClip) -> Vec<ActiveCurve> {
+    use unity_asset_model::hash::crc32;
+    let mut out = Vec::new();
+    if clip.legacy {
+        for fc in &clip.float_curves {
+            let renderer_enabled = match (fc.class_id, fc.attribute.as_str()) {
+                (ids::GAME_OBJECT, "m_IsActive") => false,
+                (ids::MESH_RENDERER | ids::SKINNED_MESH_RENDERER, "m_Enabled") => true,
+                _ => continue,
+            };
+            out.push(ActiveCurve {
+                path_hash: None,
+                path: Some(fc.path.clone()),
+                renderer_enabled,
+                keys: legacy_curve_keys(&fc.curve),
+            });
+        }
+        return out;
+    }
+    let bindings: Vec<_> = clip
+        .curve_ranges()
+        .into_iter()
+        .filter(|(binding, _)| {
+            !binding.is_pptr_curve
+                && ((binding.type_id == ids::GAME_OBJECT
+                    && binding.attribute == crc32("m_IsActive"))
+                    || ((binding.type_id == ids::MESH_RENDERER
+                        || binding.type_id == ids::SKINNED_MESH_RENDERER)
+                        && binding.attribute == crc32("m_Enabled")))
+        })
+        .collect();
+    if bindings.is_empty() {
+        return out;
+    }
+    if let Ok(curves) = clip.muscle.clip.curves() {
+        for (binding, range) in bindings {
+            let Some(curve) = curves.get(range.start) else {
+                continue;
+            };
+            out.push(ActiveCurve {
+                path_hash: Some(binding.path),
+                path: None,
+                renderer_enabled: binding.type_id != ids::GAME_OBJECT,
+                keys: sampled_curve_keys(curve, clip.muscle.start_time, clip.muscle.stop_time),
+            });
+        }
+    }
+    out
+}
+
+/// One curve's value at `t`, clamped to its end keys (the same
+/// sampling `unity-scene` applies to bone and blend-shape tracks).
+#[cfg(feature = "animation")]
+fn curve_value_at(keys: &[CurveKey], t: f32) -> Option<f32> {
+    let first = keys.first()?;
+    if t <= first.time {
+        return Some(first.coeff[3]);
+    }
+    let last = keys[keys.len() - 1];
+    if t >= last.time {
+        return Some(last.coeff[3]);
+    }
+    let n = keys.partition_point(|k| k.time <= t);
+    let key = keys[n - 1];
+    let s = f64::from(t - key.time);
+    let [a, b, c, d] = key.coeff.map(f64::from);
+    Some((((a * s + b) * s + c) * s + d) as f32)
+}
+
+/// The scene nodes an active curve targets: an exact animation-path
+/// match, else a unique suffix match (the binding path relative to
+/// a nested Animator root). An ambiguous suffix targets nothing
+/// rather than toggling every object that shares the name.
+#[cfg(feature = "animation")]
+fn active_curve_targets(scene: &Scene, curve: &ActiveCurve) -> Vec<usize> {
+    use unity_asset_model::hash::crc32;
+    let exact: Vec<usize> = scene
+        .nodes
+        .iter()
+        .filter(|node| match (&curve.path_hash, &curve.path) {
+            (Some(hash), _) => crc32(&node.anim_path) == *hash,
+            (None, Some(path)) => &node.anim_path == path,
+            (None, None) => false,
+        })
+        .map(|node| node.index)
+        .collect();
+    if !exact.is_empty() {
+        return exact;
+    }
+    let suffix: Vec<usize> = scene
+        .nodes
+        .iter()
+        .filter(|node| match (&curve.path_hash, &curve.path) {
+            (Some(hash), _) => node.anim_path.split('/').enumerate().skip(1).any(|(i, _)| {
+                crc32(
+                    &node
+                        .anim_path
+                        .split('/')
+                        .skip(i)
+                        .collect::<Vec<_>>()
+                        .join("/"),
+                ) == *hash
+            }),
+            (None, Some(path)) => {
+                !path.is_empty()
+                    && node
+                        .anim_path
+                        .strip_suffix(path.as_str())
+                        .is_some_and(|head| head.ends_with('/'))
+            }
+            (None, None) => false,
+        })
+        .map(|node| node.index)
+        .collect();
+    if suffix.len() == 1 {
+        suffix
+    } else {
+        Vec::new()
+    }
+}
+
+/// A `Val` field as `f32`, accepting the numeric and bool spellings
+/// Unity serializes.
+#[cfg(feature = "animation")]
+fn val_f32(v: Option<&unity_asset_io::Val>) -> Option<f32> {
+    use unity_asset_io::Val;
+    match v {
+        Some(Val::F32(f)) => Some(*f),
+        Some(Val::F64(f)) => Some(*f as f32),
+        Some(Val::Int(i)) => Some(*i as f32),
+        Some(Val::UInt(u)) => Some(*u as f32),
+        Some(Val::Bool(b)) => Some(if *b { 1.0 } else { 0.0 }),
+        _ => None,
+    }
+}
+
+/// A `Val` field as `i64`.
+#[cfg(feature = "animation")]
+fn val_i64(v: Option<&unity_asset_io::Val>) -> Option<i64> {
+    v.and_then(|v| v.as_i64())
+}
+
+/// The struct inside a serialized constant: Unity wraps most
+/// Animator constants in a `data` field.
+#[cfg(feature = "animation")]
+fn val_data(v: &unity_asset_io::Val) -> &unity_asset_io::Val {
+    v.get("data").unwrap_or(v)
+}
+
+/// An array field of a serialized constant, empty when absent.
+#[cfg(feature = "animation")]
+fn val_arr<'a>(v: &'a unity_asset_io::Val, field: &str) -> &'a [unity_asset_io::Val] {
+    val_data(v)
+        .get(field)
+        .and_then(|a| a.as_arr())
+        .unwrap_or(&[])
+}
+
+/// The standing values of the well-known parameters a runtime
+/// drives before the first frame: standing upright on the ground,
+/// local, desktop tracking, no velocity and no gesture. Everything
+/// else defaults to the controller's and descriptor's values.
+#[cfg(feature = "animation")]
+fn standing_parameters() -> HashMap<String, f32> {
+    [
+        ("Upright", 1.0),
+        ("Grounded", 1.0),
+        ("IsLocal", 1.0),
+        ("VRMode", 0.0),
+        ("TrackingType", 3.0),
+        ("VelocityX", 0.0),
+        ("VelocityY", 0.0),
+        ("VelocityZ", 0.0),
+        ("VelocityMagnitude", 0.0),
+        ("AngularY", 0.0),
+        ("GestureLeft", 0.0),
+        ("GestureRight", 0.0),
+        ("GestureLeftWeight", 0.0),
+        ("GestureRightWeight", 0.0),
+        ("AFK", 0.0),
+        ("Seated", 0.0),
+        ("InStation", 0.0),
+        ("MuteSelf", 0.0),
+        ("VRCEmote", 0.0),
+        ("VRCFaceBlendH", 0.0),
+        ("VRCFaceBlendV", 0.0),
+        ("EyeHeightAsMeters", 1.6),
+        ("ScaleFactor", 1.0),
+        ("ScaleFactorInverse", 1.0),
+        ("AvatarVersion", 3.0),
+    ]
+    .into_iter()
+    .map(|(name, value)| (name.to_owned(), value))
+    .collect()
+}
+
+/// The controllers to evaluate, in play order, with the descriptor's
+/// expression-parameter defaults: a descriptor's base playable
+/// layers when the bundle carries one (the special sitting/TPose/
+/// IKPose layers are not standing play and are left out), else the
+/// enabled Animator components' controllers.
+/// The controllers to evaluate with their playable roles, and the
+/// descriptor's expression-parameter defaults.
+#[cfg(feature = "animation")]
+type AnimatorSelection = (
+    Vec<(usize, unity_asset_model::types::PPtr, PlayableRole)>,
+    HashMap<String, f32>,
+);
+
+#[cfg(feature = "animation")]
+fn animator_controllers(resolver: &Resolver<'_>) -> AnimatorSelection {
+    let mut controllers = Vec::new();
+    let mut parameters = HashMap::new();
+    for obj in resolver.of_class(ids::MONO_BEHAVIOUR) {
+        let Ok(raw) = obj.read() else { continue };
+        let Some(layers) = raw.get("baseAnimationLayers").and_then(|v| v.as_arr()) else {
+            continue;
+        };
+        for layer in layers {
+            if let Some(ptr) = layer.get("animatorController") {
+                let pptr = unity_asset_model::types::PPtr {
+                    file_id: val_i64(ptr.get("m_FileID")).unwrap_or(0) as i32,
+                    path_id: val_i64(ptr.get("m_PathID")).unwrap_or(0),
+                };
+                if !pptr.is_null() {
+                    // Descriptor layer types: 3 Gesture, 5 FX; the
+                    // rest (Base, Additive, Action) play in full.
+                    let role = match val_i64(layer.get("type")).unwrap_or(0) {
+                        3 => PlayableRole::Gesture,
+                        5 => PlayableRole::Fx,
+                        _ => PlayableRole::Full,
+                    };
+                    controllers.push((obj.file_index, pptr, role));
+                }
+            }
+        }
+        if let Some(ptr) = raw.get("expressionParameters") {
+            let pptr = unity_asset_model::types::PPtr {
+                file_id: val_i64(ptr.get("m_FileID")).unwrap_or(0) as i32,
+                path_id: val_i64(ptr.get("m_PathID")).unwrap_or(0),
+            };
+            if let Some(params_obj) = resolver.resolve_opt(obj.file_index, pptr) {
+                if let Ok(params) = params_obj.read() {
+                    if let Some(list) = params.get("parameters").and_then(|v| v.as_arr()) {
+                        for param in list {
+                            if let (Some(name), Some(value)) = (
+                                param.get("name").and_then(|v| v.as_str()),
+                                val_f32(param.get("defaultValue")),
+                            ) {
+                                parameters.insert(name.to_owned(), value);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !controllers.is_empty() {
+            return (controllers, parameters);
+        }
+    }
+    for obj in resolver.of_class(ids::ANIMATOR) {
+        if let Ok(animator) = obj.typed::<unity_asset_model::classes::animator::Animator>() {
+            if animator.enabled && !animator.controller.is_null() {
+                controllers.push((obj.file_index, animator.controller, PlayableRole::Full));
+            }
+        }
+    }
+    (controllers, parameters)
+}
+
+/// Whether one transition condition holds at the parameter values.
+/// Modes are Unity's `AnimatorConditionMode`: 1 If, 2 IfNot,
+/// 3 Greater, 4 Less, 6 Equals, 7 NotEqual. An unknown parameter
+/// reads as 0, its controller default.
+#[cfg(feature = "animation")]
+fn condition_holds(
+    condition: &unity_asset_io::Val,
+    controller: &unity_asset_model::classes::animator::AnimatorController,
+    parameters: &HashMap<String, f32>,
+) -> bool {
+    let data = val_data(condition);
+    let mode = val_i64(data.get("m_ConditionMode")).unwrap_or(0);
+    let event = data.get("m_EventID").and_then(|v| v.as_u32()).unwrap_or(0);
+    let value = controller
+        .name_of(event)
+        .and_then(|name| parameters.get(name).copied())
+        .unwrap_or(0.0);
+    let threshold = val_f32(data.get("m_EventThreshold")).unwrap_or(0.0);
+    match mode {
+        1 => value != 0.0,
+        2 => value == 0.0,
+        3 => value > threshold,
+        4 => value < threshold,
+        6 => value == threshold,
+        7 => value != threshold,
+        _ => false,
+    }
+}
+
+/// Whether every condition of a transition holds.
+#[cfg(feature = "animation")]
+fn transition_holds(
+    transition: &unity_asset_io::Val,
+    controller: &unity_asset_model::classes::animator::AnimatorController,
+    parameters: &HashMap<String, f32>,
+) -> bool {
+    val_arr(transition, "m_ConditionConstantArray")
+        .iter()
+        .all(|condition| condition_holds(condition, controller, parameters))
+}
+
+/// Resolve a transition destination to a state index in the layer's
+/// state machine. A destination of `30000 + n` names selector `n`
+/// (a sub-state-machine entry/exit): its transitions are tested in
+/// order and the first that holds resolves further. `u32::MAX` is
+/// the exit, which resolves to no state.
+#[cfg(feature = "animation")]
+fn resolve_destination(
+    destination: i64,
+    state_machine: &unity_asset_io::Val,
+    controller: &unity_asset_model::classes::animator::AnimatorController,
+    parameters: &HashMap<String, f32>,
+    depth: usize,
+) -> Option<usize> {
+    if destination < 0 || destination == i64::from(u32::MAX) || depth > 32 {
+        return None;
+    }
+    if destination >= 30000 {
+        let selectors = val_arr(state_machine, "m_SelectorStateConstantArray");
+        let selector = selectors.get((destination - 30000) as usize)?;
+        for transition in val_arr(selector, "m_TransitionConstantArray") {
+            if transition_holds(transition, controller, parameters) {
+                let next = val_i64(val_data(transition).get("m_Destination"))?;
+                return resolve_destination(next, state_machine, controller, parameters, depth + 1);
+            }
+        }
+        return None;
+    }
+    Some(destination as usize)
+}
+
+/// The state a layer starts in: the entry selector's first
+/// transition whose conditions hold, else the layer's default
+/// state; then any immediately-true transitions (no exit time, or
+/// an exit time already reached at `t = 0`) and any-state
+/// transitions are followed, each state at most once.
+#[cfg(feature = "animation")]
+fn initial_state(
+    state_machine: &unity_asset_io::Val,
+    controller: &unity_asset_model::classes::animator::AnimatorController,
+    parameters: &HashMap<String, f32>,
+) -> Option<usize> {
+    let states = val_arr(state_machine, "m_StateConstantArray");
+    if states.is_empty() {
+        return None;
+    }
+    let default_state = val_i64(val_data(state_machine).get("m_DefaultState"))
+        .unwrap_or(0)
+        .clamp(0, states.len() as i64 - 1) as usize;
+    let mut current = None;
+    if let Some(entry) = val_arr(state_machine, "m_SelectorStateConstantArray").first() {
+        for transition in val_arr(entry, "m_TransitionConstantArray") {
+            if transition_holds(transition, controller, parameters) {
+                if let Some(destination) = val_i64(val_data(transition).get("m_Destination")) {
+                    current =
+                        resolve_destination(destination, state_machine, controller, parameters, 0);
+                }
+                break;
+            }
+        }
+    }
+    let mut current = current.unwrap_or(default_state);
+    let mut visited = HashSet::new();
+    loop {
+        if !visited.insert(current) || visited.len() > 64 {
+            return Some(current);
+        }
+        // Any-state transitions first, as Unity evaluates them
+        // before the current state's own.
+        let mut next = None;
+        for transition in val_arr(state_machine, "m_AnyStateTransitionConstantArray") {
+            let data = val_data(transition);
+            let immediate = data.get("m_HasExitTime") != Some(&unity_asset_io::Val::Bool(true))
+                || val_f32(data.get("m_ExitTime")).unwrap_or(0.0) <= 0.0;
+            if immediate && transition_holds(transition, controller, parameters) {
+                if let Some(destination) = val_i64(data.get("m_DestinationState")) {
+                    next =
+                        resolve_destination(destination, state_machine, controller, parameters, 0);
+                }
+                break;
+            }
+        }
+        if next.is_none() {
+            if let Some(state) = states.get(current) {
+                for transition in val_arr(state, "m_TransitionConstantArray") {
+                    let data = val_data(transition);
+                    let immediate = data.get("m_HasExitTime")
+                        != Some(&unity_asset_io::Val::Bool(true))
+                        || val_f32(data.get("m_ExitTime")).unwrap_or(0.0) <= 0.0;
+                    if immediate && transition_holds(transition, controller, parameters) {
+                        if let Some(destination) = val_i64(data.get("m_DestinationState")) {
+                            next = resolve_destination(
+                                destination,
+                                state_machine,
+                                controller,
+                                parameters,
+                                0,
+                            );
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        match next {
+            Some(state) if state != current && state < states.len() => current = state,
+            _ => return Some(current),
+        }
+    }
+}
+
+/// Collect a blend-tree node's clips at the parameter values, with
+/// their weights. A leaf node is one clip. A 1D tree interpolates
+/// between the two thresholds bracketing the parameter; a direct
+/// tree weights each child by its own parameter (the toggle layers
+/// merged into one direct tree keep every child that is on); a 2D
+/// tree takes its nearest child, which at a standing parameter
+/// value is the idle clip the tree is built around.
+#[cfg(feature = "animation")]
+#[allow(clippy::too_many_arguments)]
+fn collect_blend_node(
+    nodes: &[unity_asset_io::Val],
+    index: usize,
+    weight: f32,
+    role: PlayableRole,
+    controller: &unity_asset_model::classes::animator::AnimatorController,
+    controller_file: usize,
+    resolver: &Resolver<'_>,
+    parameters: &HashMap<String, f32>,
+    out: &mut Vec<SelectedClip>,
+    depth: usize,
+) {
+    if weight <= 0.001 || depth > 32 {
+        return;
+    }
+    let Some(node) = nodes.get(index) else { return };
+    let data = val_data(node);
+    let children: Vec<usize> = val_arr(node, "m_ChildIndices")
+        .iter()
+        .filter_map(|v| v.as_i64())
+        .filter(|i| *i >= 0)
+        .map(|i| i as usize)
+        .collect();
+    if children.is_empty() {
+        let clip_id = val_i64(data.get("m_ClipID")).unwrap_or(-1);
+        if clip_id >= 0 {
+            if let Some(ptr) = controller.animation_clips.get(clip_id as usize) {
+                if let Some(obj) = resolver.resolve_opt(controller_file, *ptr) {
+                    out.push(SelectedClip {
+                        key: (obj.file_index, obj.path_id()),
+                        weight,
+                        role,
+                    });
+                }
+            }
+        }
+        return;
+    }
+    let parameter = |field: &str| -> f32 {
+        data.get(field)
+            .and_then(|v| v.as_u32())
+            .and_then(|event| controller.name_of(event))
+            .and_then(|name| parameters.get(name).copied())
+            .unwrap_or(0.0)
+    };
+    let blend_type = val_i64(data.get("m_BlendType")).unwrap_or(0);
+    match blend_type {
+        // Direct: each child carries its own weight parameter.
+        4 => {
+            let events = data
+                .get("m_BlendDirectData")
+                .map(|d| val_arr(d, "m_ChildBlendEventIDArray"))
+                .unwrap_or(&[]);
+            for (child, event) in children.iter().zip(events.iter()) {
+                let child_weight = event
+                    .as_u32()
+                    .and_then(|event| controller.name_of(event))
+                    .and_then(|name| parameters.get(name).copied())
+                    .unwrap_or(0.0)
+                    .clamp(0.0, 1.0);
+                collect_blend_node(
+                    nodes,
+                    *child,
+                    weight * child_weight,
+                    role,
+                    controller,
+                    controller_file,
+                    resolver,
+                    parameters,
+                    out,
+                    depth + 1,
+                );
+            }
+        }
+        // 2D trees: the nearest child position wins.
+        1..=3 => {
+            let point = [parameter("m_BlendEventID"), parameter("m_BlendEventYID")];
+            let positions = data
+                .get("m_Blend2dData")
+                .map(|d| val_arr(d, "m_ChildPositionArray"))
+                .unwrap_or(&[]);
+            let nearest = children
+                .iter()
+                .enumerate()
+                .min_by(|(a, _), (b, _)| {
+                    let distance = |i: usize| -> f32 {
+                        let pos = positions.get(i);
+                        let x = val_f32(pos.and_then(|p| p.get("x"))).unwrap_or(0.0);
+                        let y = val_f32(pos.and_then(|p| p.get("y"))).unwrap_or(0.0);
+                        (x - point[0]).powi(2) + (y - point[1]).powi(2)
+                    };
+                    distance(*a).total_cmp(&distance(*b))
+                })
+                .map(|(_, child)| *child);
+            if let Some(child) = nearest {
+                collect_blend_node(
+                    nodes,
+                    child,
+                    weight,
+                    role,
+                    controller,
+                    controller_file,
+                    resolver,
+                    parameters,
+                    out,
+                    depth + 1,
+                );
+            }
+        }
+        // Simple 1D (and anything unrecognised): interpolate
+        // between the bracketing thresholds.
+        _ => {
+            let value = parameter("m_BlendEventID");
+            let thresholds: Vec<f32> = data
+                .get("m_Blend1dData")
+                .map(|d| val_arr(d, "m_ChildThresholdArray"))
+                .unwrap_or(&[])
+                .iter()
+                .map(|v| val_f32(Some(v)).unwrap_or(0.0))
+                .collect();
+            if thresholds.len() != children.len() || children.len() == 1 {
+                collect_blend_node(
+                    nodes,
+                    children[0],
+                    weight,
+                    role,
+                    controller,
+                    controller_file,
+                    resolver,
+                    parameters,
+                    out,
+                    depth + 1,
+                );
+                return;
+            }
+            if value <= thresholds[0] {
+                collect_blend_node(
+                    nodes,
+                    children[0],
+                    weight,
+                    role,
+                    controller,
+                    controller_file,
+                    resolver,
+                    parameters,
+                    out,
+                    depth + 1,
+                );
+                return;
+            }
+            if value >= thresholds[thresholds.len() - 1] {
+                collect_blend_node(
+                    nodes,
+                    children[children.len() - 1],
+                    weight,
+                    role,
+                    controller,
+                    controller_file,
+                    resolver,
+                    parameters,
+                    out,
+                    depth + 1,
+                );
+                return;
+            }
+            for i in 0..children.len() - 1 {
+                let (lo, hi) = (thresholds[i], thresholds[i + 1]);
+                if value >= lo && value <= hi {
+                    let span = hi - lo;
+                    let t = if span.abs() > f32::EPSILON {
+                        (value - lo) / span
+                    } else {
+                        0.0
+                    };
+                    collect_blend_node(
+                        nodes,
+                        children[i],
+                        weight * (1.0 - t),
+                        role,
+                        controller,
+                        controller_file,
+                        resolver,
+                        parameters,
+                        out,
+                        depth + 1,
+                    );
+                    collect_blend_node(
+                        nodes,
+                        children[i + 1],
+                        weight * t,
+                        role,
+                        controller,
+                        controller_file,
+                        resolver,
+                        parameters,
+                        out,
+                        depth + 1,
+                    );
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// The clips the Animator starts with, in layer order: every
+/// controller's every weighted, non-additive layer's initial state,
+/// resolved through its blend tree at the parameter defaults.
+#[cfg(feature = "animation")]
+fn animator_initial_clips(resolver: &Resolver<'_>) -> Vec<SelectedClip> {
+    let (controllers, expression_parameters) = animator_controllers(resolver);
+    let mut selected = Vec::new();
+    let mut warned_additive = false;
+    for (controller_file, controller_ptr, role) in controllers {
+        let Some(controller_obj) = resolver.resolve_opt(controller_file, controller_ptr) else {
+            continue;
+        };
+        let Ok(controller) =
+            controller_obj.typed::<unity_asset_model::classes::animator::AnimatorController>()
+        else {
+            continue;
+        };
+        let Ok(raw) = controller_obj.read() else {
+            continue;
+        };
+        let Some(constant) = raw.get("m_Controller") else {
+            continue;
+        };
+        // Parameter defaults: the controller's own, then the
+        // descriptor's expression defaults, then the standing
+        // values of the runtime-driven parameters.
+        let mut parameters: HashMap<String, f32> = HashMap::new();
+        let defaults = constant.get("m_DefaultValues");
+        let default_list = |field: &str| -> Vec<f32> {
+            defaults
+                .map(|d| val_arr(d, field))
+                .unwrap_or(&[])
+                .iter()
+                .map(|v| val_f32(Some(v)).unwrap_or(0.0))
+                .collect()
+        };
+        let float_defaults = default_list("m_FloatValues");
+        let int_defaults = default_list("m_IntValues");
+        let bool_defaults = default_list("m_BoolValues");
+        if let Some(values) = constant.get("m_Values") {
+            for value in val_arr(values, "m_ValueArray") {
+                let data = val_data(value);
+                let Some(name) = data
+                    .get("m_ID")
+                    .and_then(|v| v.as_u32())
+                    .and_then(|id| controller.name_of(id))
+                else {
+                    continue;
+                };
+                let index = val_i64(data.get("m_Index")).unwrap_or(-1);
+                if index < 0 {
+                    continue;
+                }
+                // m_Type: 1 float, 3 int, 4 bool.
+                let list = match val_i64(data.get("m_Type")).unwrap_or(0) {
+                    1 => &float_defaults,
+                    3 => &int_defaults,
+                    4 => &bool_defaults,
+                    _ => continue,
+                };
+                if let Some(default) = list.get(index as usize) {
+                    parameters.insert(name.to_owned(), *default);
+                }
+            }
+        }
+        parameters.extend(expression_parameters.clone());
+        parameters.extend(standing_parameters());
+
+        let state_machines = val_arr(constant, "m_StateMachineArray");
+        for (layer_index, layer) in val_arr(constant, "m_LayerArray").iter().enumerate() {
+            let data = val_data(layer);
+            // Unity forces the first layer's weight to 1.
+            let weight = if layer_index == 0 {
+                1.0
+            } else {
+                val_f32(data.get("m_DefaultWeight")).unwrap_or(0.0)
+            };
+            if weight <= 0.001 {
+                continue;
+            }
+            let blending = val_i64(
+                data.get("(int&)m_LayerBlendingMode")
+                    .or_else(|| data.get("m_LayerBlendingMode")),
+            )
+            .unwrap_or(0);
+            if blending != 0 {
+                if !warned_additive {
+                    eprintln!(
+                        "unity-render: additive Animator layers are not blended in the initial-state evaluation; skipping them"
+                    );
+                    warned_additive = true;
+                }
+                continue;
+            }
+            let Some(state_machine) = val_i64(data.get("m_StateMachineIndex"))
+                .and_then(|i| usize::try_from(i).ok())
+                .and_then(|i| state_machines.get(i))
+            else {
+                continue;
+            };
+            let Some(state_index) = initial_state(state_machine, &controller, &parameters) else {
+                continue;
+            };
+            let states = val_arr(state_machine, "m_StateConstantArray");
+            let Some(state) = states.get(state_index) else {
+                continue;
+            };
+            if std::env::var_os("UNITY_RENDER_DEBUG_ANIMATOR").is_some() {
+                let layer_name = data
+                    .get("m_Binding")
+                    .and_then(|v| v.as_u32())
+                    .and_then(|id| controller.name_of(id))
+                    .unwrap_or("?");
+                let state_name = val_data(state)
+                    .get("m_NameID")
+                    .and_then(|v| v.as_u32())
+                    .and_then(|id| controller.name_of(id))
+                    .unwrap_or("?");
+                eprintln!(
+                    "animator-debug: controller={:?} layer={} {:?} weight={} blending={} body_mask={:?} skeleton_mask={:?} state={:?}",
+                    controller.name,
+                    layer_index,
+                    layer_name,
+                    weight,
+                    blending,
+                    data.get("m_BodyMask"),
+                    data.get("m_SkeletonMask"),
+                    state_name,
+                );
+            }
+            for blend_tree in val_arr(state, "m_BlendTreeConstantArray") {
+                let nodes = val_arr(blend_tree, "m_NodeArray");
+                if !nodes.is_empty() {
+                    collect_blend_node(
+                        nodes,
+                        0,
+                        weight,
+                        role,
+                        &controller,
+                        controller_obj.file_index,
+                        resolver,
+                        &parameters,
+                        &mut selected,
+                        0,
+                    );
+                }
+            }
+        }
+    }
+    selected
 }
 
 /// A clip's length in seconds: the muscle clip's stop time, or the last
@@ -4702,6 +6076,28 @@ mod tests {
         }
         assert!(!scene.meshes.is_empty(), "the scene should have meshes");
 
+        // The Animator's initial state is composed into the first
+        // animation of every mesh (playback reads it), with the
+        // Base pose's muscle and root tracks, and every skin is
+        // normalized to four influences per vertex (the face and
+        // wing meshes store two, which used to tear them apart).
+        for mesh in &scene.meshes {
+            if let Some(skin) = &mesh.skin {
+                assert_eq!(skin.indices.len(), mesh.vertex_count as usize * 4);
+                assert_eq!(skin.weights.len(), mesh.vertex_count as usize * 4);
+            }
+            if !mesh.bones.is_empty() {
+                let first = mesh.animations.first().expect("composed animation");
+                assert_eq!(first.name, "(animator initial state)");
+            }
+        }
+        let posed = scene
+            .meshes
+            .iter()
+            .filter_map(|mesh| mesh.animations.first())
+            .any(|clip| clip.muscle_tracks.len() >= 10 && clip.root_track.is_some());
+        assert!(posed, "the composed initial state carries a Base pose");
+
         // The wing clip's generic Transform bindings decode into bone
         // tracks on the mesh that skins the wing bones, and its rotation
         // curves actually move over the clip.
@@ -4809,5 +6205,25 @@ mod tests {
             animated.length,
             animated.muscle_tracks.len()
         );
+    }
+
+    #[test]
+    fn normalize_skin_pads_two_influences_to_four() {
+        // Two influences per vertex, as a face mesh stores them.
+        let skin = normalize_skin(vec![1, 2, 3, 4], vec![0.75, 0.25, 1.0, 0.0], 2);
+        assert_eq!(skin.indices, vec![1, 2, 0, 0, 3, 4, 0, 0]);
+        assert_eq!(skin.weights, vec![0.75, 0.25, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]);
+        // Four influences pass through unchanged.
+        let skin = normalize_skin(vec![5, 6, 7, 8], vec![0.4, 0.3, 0.2, 0.1], 1);
+        assert_eq!(skin.indices, vec![5, 6, 7, 8]);
+        // More than four keep the strongest four, renormalized.
+        let skin = normalize_skin(
+            vec![1, 2, 3, 4, 5, 6],
+            vec![0.1, 0.2, 0.3, 0.4, 0.5, 0.5],
+            1,
+        );
+        assert_eq!(skin.indices.len(), 4);
+        let sum: f32 = skin.weights.iter().sum();
+        assert!((sum - 1.0).abs() < 1e-6, "weights sum {sum}");
     }
 }

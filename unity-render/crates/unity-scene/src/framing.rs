@@ -27,7 +27,7 @@ pub fn frame_scene_at(
     aspect: f32,
 ) -> Camera {
     let mut positions: Vec<[f32; 3]> = Vec::new();
-    for mesh in &scene.meshes {
+    for mesh in scene.meshes.iter().filter(|mesh| mesh.active) {
         // A blend-shape mesh frames at its morphed positions too, even
         // without bones (`skin_cpu` morphs, then skins when it can).
         // The weights the clip drives at `time`, over the authored ones.
