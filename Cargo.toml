@@ -51,6 +51,16 @@ fontdue = "0.9.5"
 lto = true
 codegen-units = 1
 
+# ARM release profile: thin LTO. Used for Android / iOS / Windows ARM (and
+# any ARM-host build), where fat LTO's single-threaded link step is the
+# bottleneck. Linux ARM is the exception: it cross-builds from an x64 host
+# in CI, so it keeps the fat-LTO `release` profile above. x64 and other
+# existing profiles are unchanged.
+# Build with: cargo build --profile release-thin --target aarch64-apple-ios ...
+[profile.release-thin]
+inherits = "release"
+lto = "thin"
+
 [profile.release-size]
 inherits = "release"
 opt-level = "z"

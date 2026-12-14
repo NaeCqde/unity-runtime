@@ -46,6 +46,30 @@ reader:
   UI layer, and an offscreen `--render-png` mode. Pass `--avatar path.vrca` to replace the capsule
   body with an animated avatar at skinned ordinal 0.
 
+## As a library on Android / iOS / ARM
+
+The library crates — `unity-render-core`, `unity-scene` and
+`unity-render-gpu` — build for ARM targets and are meant to be embedded:
+the host app owns the window, the surface and input, and feeds the renderer
+a `wgpu` surface/texture plus pointer coordinates (the uGUI interaction API
+in `unity-scene` is coordinate-based: `pointer_move` / `pointer_down` /
+`pointer_up`). Desktop-only dependencies such as winit live only in the CLI
+crate behind its `window` feature, so a mobile build never links them.
+
+Checked in CI (`cargo check --all-features`, no device needed):
+
+| Target | Host | Release profile |
+|---|---|---|
+| `aarch64-unknown-linux-gnu` (Linux ARM) | Linux x64 (cross) | `release` (fat LTO) |
+| `aarch64-linux-android` (Android) | Linux x64 | `release-thin` (thin LTO) |
+| `aarch64-pc-windows-msvc` (Windows ARM) | Linux x64 | `release-thin` (thin LTO) |
+| `aarch64-apple-ios` (iOS) | macOS | `release-thin` (thin LTO) |
+
+ARM builds use thin LTO via the `release-thin` profile, except Linux ARM,
+which cross-builds from an x64 host and keeps fat LTO. Existing x64
+profiles are unchanged. Fallbacks (adapter, backend or provider) always
+warn on stderr; stdout is left to the host.
+
 ## Using it
 
 ```sh

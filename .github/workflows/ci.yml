@@ -45,3 +45,38 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --workspace --all-targets -- -D warnings
+  # Library crates (core/scene/gpu) cross-checked for ARM targets: Android,
+  # iOS, Linux ARM and Windows ARM. No device or linker needed for `check`;
+  # the window/input layer stays with the host app on mobile. LTO policy:
+  # Linux ARM cross-builds from the x64 ubuntu host, so it uses the fat-LTO
+  # `release` profile; every other ARM target uses `release-thin` (thin LTO).
+  arm-check:
+    name: arm-check (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-latest
+            profile: release
+          - target: aarch64-linux-android
+            os: ubuntu-latest
+            profile: release-thin
+          - target: aarch64-pc-windows-msvc
+            os: ubuntu-latest
+            profile: release-thin
+          - target: aarch64-apple-ios
+            os: macos-latest
+            profile: release-thin
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Check library crates
+        run: >-
+          cargo check --profile ${{ matrix.profile }}
+          -p unity-render-core -p unity-scene -p unity-render-gpu
+          --all-features --target ${{ matrix.target }}
