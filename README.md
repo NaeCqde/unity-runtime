@@ -23,6 +23,42 @@ unity-toolkit asset <SUBCOMMAND> ...   # info / ls / extract / package / bundle 
 - 埋め込み用ライブラリ（旧 `unity_render_cli` の window ループ）は
   `unity_toolkit_cli` として同じクレートに残る。
 
+## Output contract（出力の契約）
+
+ほかのプログラムから使うときの約束。人間が読む行と機械が読むデータを
+別の stream に分ける。
+
+| stream | 中身 |
+|---|---|
+| stdout | データだけ。`--json` なら 1 つの JSON ドキュメント、`asset --out -` なら作ったファイルの中身そのもの |
+| stderr | 人が読む行すべて（進捗、警告、ログ、ヘルプ、`error: …`）。`--json` でも同じ |
+
+- `--json` はどこにでも書ける（`unity-toolkit --json render …` と
+  `unity-toolkit render … --json` は同じ）。成功時は stdout に 1 つの
+  JSON ドキュメント（キーは昇順、同じ入力なら同じバイト列）。
+  終わらないコマンドでは 1 行 1 オブジェクト（NDJSON）。
+- `--json` と stdout へファイル中身を出す指定（`--out -`、`--png -` 等）は
+  同時に使えない（使い方の誤り）。
+- 失敗時、`--json` なら stdout は `{"error":"please read stderr"}` だけ、
+  stderr に `{"error":{"message":…,"kind":…,"command":…}}` の 1 オブジェクト
+  （`hint` は言うことがあるときだけ）。`--json` なしでは stdout は空のまま、
+  stderr に `error: …`。
+- `asset` の入力パスは `-` で標準入力、`/dev/fd/3` のようなディスクリプタ、
+  名前付きパイプ（FIFO）も読める。`--out <path>` は FIFO やディスクリプタ
+  にも書ける。
+
+| code | 意味 |
+|---|---|
+| 0 | 成功 |
+| 1 | その操作自体が失敗した |
+| 2 | 使い方の誤り（足りない引数、両立しないオプション） |
+| 3 | 入力が読めない・解釈できない |
+| 4 | ファイルの読み書きができなかった |
+| 5 | 内部の誤り |
+
+stdout is data only; read stderr for everything a human reads; on failure
+stdout is `{"error":"please read stderr"}`.
+
 ## ログとフォールバック
 
 - ログ・警告は stderr へ出す。stdout は通常出力用に保つ。

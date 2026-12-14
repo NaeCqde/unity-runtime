@@ -102,7 +102,7 @@ impl RefMap {
     }
 
     /// The script table of this repository (`data/script-map.json`): script types measured in
-    /// Unity. VRChat's own types are not here; `vrchat-restore` layers them on top.
+    /// Unity. VRChat's own types are not here; `vrc-restore` layers them on top.
     pub fn bundled_scripts() -> Result<RefMap> {
         RefMap::from_json(
             include_str!(concat!(

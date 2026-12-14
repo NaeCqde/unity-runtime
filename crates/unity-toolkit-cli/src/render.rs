@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::bail;
 use clap::Args;
-use unity_render_core::{camera, load, CameraPreset, LodSettings};
+use unity_render_core::{CameraPreset, LodSettings, camera, load};
 #[cfg(feature = "vr")]
 use unity_render_gpu::FoveationConfig;
 use unity_render_gpu::{QualityTier, Renderer, ShaderMode, SkinningMode};
@@ -25,6 +25,12 @@ use unity_toolkit_cli::backend::{Backend, BackendConfig, BackendFeature};
 #[derive(Args)]
 #[command(about = "Render any Unity input like Unity's play mode")]
 pub struct RenderArgs {
+    /// Print exactly one JSON document on stdout when done (data only; humans
+    /// read stderr). Global in effect: `unity-toolkit --json render ...` and
+    /// `unity-toolkit render ... --json` are the same command.
+    #[arg(long, global = true)]
+    pub json: bool,
+
     /// What to render: one or more .vrca, .bundle, .assets, .unitypackage, .unity scenes or project
     /// directories. Everything after the first is placed beside the rest, so a world and several
     /// avatars can be shown in one view.
@@ -35,11 +41,11 @@ pub struct RenderArgs {
     /// window. Use `{}` in the path to control where the frame number is placed (e.g. `frame_{}.png`);
     /// otherwise `_0000`, `_0001`, ... is inserted before the extension.
     #[arg(long)]
-    png: Option<PathBuf>,
+    pub png: Option<PathBuf>,
 
     /// Write a looping animated GIF instead of opening a window (defaults to 24 frames at 15 fps).
     #[arg(long)]
-    gif: Option<PathBuf>,
+    pub gif: Option<PathBuf>,
 
     /// Number of frames to render for `--png` (default 1) or `--gif` (default 24).
     #[arg(long)]
@@ -171,6 +177,58 @@ pub struct RenderArgs {
     precision: Option<String>,
 }
 
+/// The input could not be read or parsed (exit code 3, kind `input`).
+#[derive(Debug)]
+pub struct InputError(pub anyhow::Error);
+
+impl std::fmt::Display for InputError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:#}", self.0)
+    }
+}
+
+impl std::error::Error for InputError {}
+
+impl RenderArgs {
+    /// The `--json` success document's fields, as (key, JSON value text) pairs
+    /// in sorted key order. Built by hand so a render-only build needs no
+    /// JSON dependency.
+    pub fn summary_json(&self) -> String {
+        fn esc(s: &str) -> String {
+            let mut out = String::with_capacity(s.len() + 2);
+            out.push('"');
+            for c in s.chars() {
+                match c {
+                    '"' => out.push_str("\\\""),
+                    '\\' => out.push_str("\\\\"),
+                    '\n' => out.push_str("\\n"),
+                    '\r' => out.push_str("\\r"),
+                    '\t' => out.push_str("\\t"),
+                    c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+                    c => out.push(c),
+                }
+            }
+            out.push('"');
+            out
+        }
+        let inputs: Vec<String> = self
+            .inputs
+            .iter()
+            .map(|p| esc(&p.to_string_lossy()))
+            .collect();
+        let opt = |p: &Option<PathBuf>| match p {
+            Some(p) => esc(&p.to_string_lossy()),
+            None => "null".to_string(),
+        };
+        format!(
+            "{{\"command\":\"render\",\"gif\":{},\"inputs\":[{}],\"png\":{}}}",
+            opt(&self.gif),
+            inputs.join(","),
+            opt(&self.png)
+        )
+    }
+}
+
 pub fn run(cli: RenderArgs) -> anyhow::Result<()> {
     // Only the render subcommand initialises logging (as the former
     // unity-render binary did); `asset` keeps stderr for its own contract.
@@ -266,9 +324,10 @@ pub fn run(cli: RenderArgs) -> anyhow::Result<()> {
         lod.lod_enabled = false;
     }
 
-    let mut scene = load::load_any(&cli.inputs[0])?;
+    let mut scene =
+        load::load_any(&cli.inputs[0]).map_err(|e| anyhow::Error::new(InputError(e)))?;
     for path in &cli.inputs[1..] {
-        let other = load::load_any(path)?;
+        let other = load::load_any(path).map_err(|e| anyhow::Error::new(InputError(e)))?;
         scene.append_beside(other);
     }
     // World-space canvases are baked by the evaluation layer, not by the loader.

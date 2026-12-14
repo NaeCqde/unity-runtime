@@ -1,7 +1,7 @@
 # unity-render
 
 A general-purpose renderer for Unity inputs, built as a rebuild of the broken
-[vrchat-toolkit](https://github.com/NaeCqde/vrchat-toolkit) `view` reference,
+[vrc-toolkit](https://github.com/NaeCqde/vrc-toolkit) `view` reference,
 [Swamp Viewer](https://viewer.avatarrecovery.com). It loads any Unity input and draws it the way
 Unity's play mode does: textured, skinned, animated and lit meshes in a window you can orbit.
 
@@ -131,5 +131,5 @@ is absent, the provider declines and the fallback is warned about on stderr.
 - [unity-asset](https://github.com/NaeCqde/unity-asset) is the general-purpose Unity reader and
   writer this renderer is built on. It reads bundles, scenes and projects and writes `.vrca` and
   `.unitypackage`. This repo only draws what it reads.
-- [vrchat-toolkit](https://github.com/NaeCqde/vrchat-toolkit) is the VRChat-specific toolkit whose
+- [vrc-toolkit](https://github.com/NaeCqde/vrc-toolkit) is the VRChat-specific toolkit whose
   `view` command this rebuilds. Its `view` will call into this crate once it is done.

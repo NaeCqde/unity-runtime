@@ -12,7 +12,7 @@
 
 - `unity-asset-model` に `LODGroup`(205)/`LineRenderer`(120)/`TrailRenderer`(96)/`SpriteRenderer`(212) の型付きクラスと、共有の `AnimationCurve`/`Gradient`(`classes::curves`、評価付き)と line/trail 共通の `m_Parameters`(`classes::ribbon`)を足した。欠けた任意フィールドは既定値で読み、未モデル化フィールドは residual に残る
 
-- VRChat 専用だった `crates/unity-asset-vrc` を `vrchat-toolkit` の `crates/vrchat-toolkit-vrc` に移した(`unity-asset` に VRChat 専用コードを入れない方針)。ワークスペースの `members` から外し、README のクレート一覧からも消した。中身は変えていない
+- VRChat 専用だった `crates/unity-asset-vrc` を `vrc-toolkit` の `crates/vrc-toolkit-vrc` に移した(`unity-asset` に VRChat 専用コードを入れない方針)。ワークスペースの `members` から外し、README のクレート一覧からも消した。中身は変えていない
 
 - `unity-asset retarget --to 6000.0` と `unity-asset retarget check --at 6000.0` を足した。選べる変換先は `2019.4`、`2022.3`、`6000.0` だけで、6000.0 は 2022.3 からの 1 段だけ(2019.4 からは拒否)。判定は変換元と変換先の組(`Step::Up` / `Down` / `Up6` / `Down6`)で持つようにした
 - 実物の Unity 6 バンドル(200.2 MiB の `.vrca`、UnityFS v8、ヘッダ `6000.0.67f1-DWR`、42 クラス、5143 オブジェクト)から型ツリーを 20 クラス取り出し、`crates/unity-asset-retarget/data/trees/6000/*.bin` に置いた。取り出しは `examples/gen_trees6.rs`。そのバンドルの SerializedFile は `2022.3.22f1` の編集機が書いたものだったので、値の変化は測れず、6000.0 への変換では `unityVersion` とコンテナのヘッダ、型ツリーだけを書き換え、値をそのまま持ち越す
@@ -45,15 +45,15 @@
 - `unity-asset map` を追加した。フォルダ(エディタで開いている `Assets`)、`.unitypackage`、`.zip` から `shader-map.json` と `script-map.json` を作る。`--out data` で同梱の表を作り直せる(表の書式は今の `data/` と同じ 1 行 1 件)
 - 実行ファイル名をリポジトリ名に合わせ、`unity` から `unity-asset` にした。CI とリリースのアセット名も `unity-asset-<platform>` になった
 - 対応表を `crates/unity-asset-restore/data/` からリポジトリ直下の `data/` へ移した(`shader-map.json` 316→299 件、`script-map.json` 72→35 件)
-- VRChat 固有の行(`VRChat/*` のシェーダ 17 件、VRChat SDK のスクリプト 37 件)は `vrchat-toolkit` の `data/` へ移し、`unity-asset-restore` からは外した。`vrchat-toolkit` の CLI は `vrchat-toolkit-restore` が重ねて読む
+- VRChat 固有の行(`VRChat/*` のシェーダ 17 件、VRChat SDK のスクリプト 37 件)は `vrc-toolkit` の `data/` へ移し、`unity-asset-restore` からは外した。`vrc-toolkit` の CLI は `vrc-toolkit-restore` が重ねて読む
 - リポジトリ名の変更(`unity-rs` → `unity-asset`)を文書と CI に反映した。CI の成果物の名前をリリースのアセット名に揃えた
 
 
 最新リリースの変更点です。リリースのたびにこのファイルを書き直すので、過去の履歴は積みません。
 
 ## 追加
-- `unity-asset-restore`(旧 `unity-export`)を `vrchat-toolkit` から移しました。バンドルを `.unitypackage` に戻すクレートで、API は feature `export` の後ろ(既定は無効)にあります。
-- `unity-asset-rig` を `vrchat-toolkit` から移しました。
+- `unity-asset-restore`(旧 `unity-export`)を `vrc-toolkit` から移しました。バンドルを `.unitypackage` に戻すクレートで、API は feature `export` の後ろ(既定は無効)にあります。
+- `unity-asset-rig` を `vrc-toolkit` から移しました。
 - `unity-asset package` を追加しました。`unity-asset-restore` を `features = ["export"]` で読み、`--assets-dir` を付けるとプロジェクトツリー(`Assets/...` と `.meta`)も書きます。
 - テキストアセット(`.unity` `.prefab` `.asset` `.mat` `.anim` ほか)を第一級の入力として扱う `unity-asset` を追加しました。
 - `unity-asset get` / `unity-asset paths` / `unity-asset set` を追加し、1 つの文書の 1 つのフィールドを読み書きできるようにしました。

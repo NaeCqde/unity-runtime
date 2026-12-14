@@ -8,7 +8,7 @@ Decisions taken with the user:
 
 * The core workspace keeps generic Unity handling: project text assets, `.unitypackage`, and bundle reading.
 * `unity-export` (bundle → `.unitypackage`) and the avatar rig resolution (`unity-asset-model/src/rig.rs`,
-  the `unity avatar` CLI command) move to a **separate repository** `/Volumes/D/work/vrchat-toolkit`.
+  the `unity avatar` CLI command) move to a **separate repository** `/Volumes/D/work/vrc-toolkit`.
 * `unity-asset-model/src/classes/avatar.rs` is Unity's own `Avatar` class and stays in core.
 * `unity-asset-package` stays in core: it is a generic archive format with no VRChat knowledge.
 
@@ -91,10 +91,10 @@ Every existing command keeps its flags and output format. Done for `info`, `ls`,
 
 ## Part 2 — split the avatar/VRChat pipeline out
 
-Move to `/Volumes/D/work/vrchat-toolkit` (own git repo, depends on `unity-asset` by path or by version):
+Move to `/Volumes/D/work/vrc-toolkit` (own git repo, depends on `unity-asset` by path or by version):
 
-* `crates/unity-export` → `vrchat-toolkit/crates/unity-export`
-* `unity-asset-model/src/rig.rs` (humanoid + skeleton resolution) → `vrchat-toolkit/crates/unity-asset-rig`
+* `crates/unity-export` → `vrc-toolkit/crates/unity-export`
+* `unity-asset-model/src/rig.rs` (humanoid + skeleton resolution) → `vrc-toolkit/crates/unity-asset-rig`
 * `unity-asset-cli/src/cmd/avatar.rs` → the vrchat CLI
 
 Core keeps `unity-asset-model::classes::avatar::Avatar`, `unity-asset-package`, `unity-asset-io`, `unity-asset-yaml*`,
@@ -104,18 +104,18 @@ Core keeps `unity-asset-model::classes::avatar::Avatar`, `unity-asset-package`, 
 vrchat CLI.
 
 **Reconsidered 2026-12-05.** The export of a bundle into a `.unitypackage` is Unity's own format,
-not VRChat's, so it came back: `vrchat-toolkit/crates/unity-export` (renamed `unity-extract`, then
+not VRChat's, so it came back: `vrc-toolkit/crates/unity-export` (renamed `unity-extract`, then
 `unity-asset-restore`) now lives here as `crates/unity-asset-restore`, and `unity-asset-rig` followed it. Its API sits
 behind the feature `export`, which `unity-asset-cli` and the `vrchat` CLI enable; `unity-asset-cli` gained
-`unity-asset package`. `vrchat-toolkit` keeps `vrchat-toolkit-api` and the `vrchat-toolkit` CLI, and depends on this
+`unity-asset package`. `vrc-toolkit` keeps `vrc-toolkit-api` and the `vrc-toolkit` CLI, and depends on this
 repository by git (`branch = "main"`, pinned in its `Cargo.lock`).
 
 ## Order of work
 
 1. ~~Wait for the `unity-asset-retarget` implementation to land~~ (done).
 2. ~~`unity-asset` + extension detection + scene-from-text (core)~~ (done, see Part 1).
-3. ~~Cut `unity-export`, `rig`, `avatar` CLI into `/Volumes/D/work/vrchat-toolkit`; keep core green.~~
-   (done: `vrchat-toolkit` has `crates/vrchat-toolkit-cli` with the `vrchat-toolkit` binary, on top of
+3. ~~Cut `unity-export`, `rig`, `avatar` CLI into `/Volumes/D/work/vrc-toolkit`; keep core green.~~
+   (done: `vrc-toolkit` has `crates/vrc-toolkit-cli` with the `vrc-toolkit` binary, on top of
    this repository's `unity-asset-rig` and `unity-asset-restore`: `avatar`, `package`, `package-read`, `package-unpack`. Core no longer
    references `unity-export`; `unity-asset-model::rig` is gone, `classes::avatar::Avatar` stays.)
 4. ~~Remove the product-specific modules from `unity-asset-codec`~~ (done: only `dxbc/` and
