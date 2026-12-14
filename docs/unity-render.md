@@ -4,7 +4,7 @@ A general-purpose renderer for Unity inputs. It loads any Unity input and draws 
 Unity's play mode does: textured, skinned, animated and lit meshes in a window you can orbit.
 
 It is **not** limited to `.vrca`. Every Unity input the
-`unity-asset` library (in `../unity-asset/`) reads loads into the same render scene:
+`unity-asset` library (in `crates/unity-asset/`) reads loads into the same render scene:
 
 | Input | What it is |
 |---|---|
@@ -16,13 +16,13 @@ It is **not** limited to `.vrca`. Every Unity input the
 
 ## The shape of it
 
-Four crates here, split so that nothing but drawing needs a GPU and nothing but loading needs the Unity
+The rendering crates, split so that nothing but drawing needs a GPU and nothing but loading needs the Unity
 reader:
 
 - **`unity-render-core`** — the render-scene data model and everything that *fills* it: the loaders
   for each input format, the uGUI canvas data model, frustum culling and LOD settings, procedural
   primitives and the orbit camera. It contains no Unity-format parsing of its own — every field read
-  out of a bundle or scene goes through typed-class accessors on `unity-asset` (`../unity-asset/`), which owns the formats. No GPU, no window; it runs and is tested anywhere.
+  out of a bundle or scene goes through typed-class accessors on `unity-asset` (`crates/unity-asset/`), which owns the formats. No GPU, no window; it runs and is tested anywhere.
 - **`unity-scene`** — the per-frame *evaluation* layer between a loaded scene and the renderer:
   scene framing, animation-clip sampling into bone poses, bone skinning on the CPU, and the whole
   uGUI runtime (layout solving, mesh tessellation from canvas batches, hit-testing, glyph atlases).
@@ -31,10 +31,9 @@ reader:
   bone skinning, animation and lighting, to a window surface or to an offscreen PNG. It prefers a
   hardware adapter and falls back to a CPU software adapter (Mesa's lavapipe, or SwiftShader), so it
   also runs with the integrated graphics disabled or on a headless machine.
-- The CLI lives at the repository root: `crates/unity-toolkit-cli` provides the
-  `unity-toolkit` binary, whose `render` subcommand loads an input, opens a window,
-  or writes one frame to a PNG with `--png`, next to the `asset` subcommand.
-  (the former `unity-asset` CLI).
+- **`unity-toolkit`** (`crates/unity-toolkit/`) — the CLI: its `render` subcommand
+  loads an input, opens a window, or writes one frame to a PNG with `--png`,
+  next to the `asset` subcommand.
 - **`unity-render-game`** — the `orb-runner` binary: a third-person arena game on top of the
   renderer. A procedural arena of static decor plus uniquely-identified dynamic meshes (orbs,
   chasers, player) that the match moves every frame through `GpuScene::set_static_instance_model`
@@ -88,10 +87,10 @@ Distortion correction on that path is the host's later stage
 
 ```sh
 # Open a window and orbit the avatar.
-cargo run --release -p unity-toolkit-cli -- render path/to/avatar.vrca
+cargo run --release -p unity-toolkit -- render path/to/avatar.vrca
 
 # Draw one frame to a PNG, headless, no GPU needed.
-cargo run --release -p unity-toolkit-cli -- render --png out.png --size 1920x1080 path/to/avatar.vrca
+cargo run --release -p unity-toolkit -- render --png out.png --size 1920x1080 path/to/avatar.vrca
 
 # Play the arena game; same seed builds the same arena.
 cargo run --release -p unity-render-game -- --seed 7
@@ -124,6 +123,6 @@ is absent, the provider declines and the fallback is warned about on stderr.
 
 ## Relationship to the rest of the workspace
 
-- `../unity-asset/` is the general-purpose Unity reader and writer this renderer
-  is built on. It reads bundles, scenes and projects and writes `.vrca` and
-  `.unitypackage`. This directory only draws what it reads.
+- `crates/unity-asset/` is the general-purpose Unity reader and writer this
+  renderer is built on. It reads bundles, scenes and projects and writes
+  `.vrca` and `.unitypackage`. The rendering crates only draw what it reads.

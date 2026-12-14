@@ -45,7 +45,10 @@ fn human(out: &Output) -> String {
 }
 
 fn temp_dir(tag: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("unity-asset-cli-test-{}-{tag}", std::process::id()));
+    let d = std::env::temp_dir().join(format!(
+        "unity-toolkit-asset-test-{}-{tag}",
+        std::process::id()
+    ));
     let _ = std::fs::remove_dir_all(&d);
     d
 }
@@ -324,7 +327,7 @@ fn yaml_writes_and_checks_every_object() {
 /// A fixture written by Unity itself, shared with `unity-asset`'s tests.
 fn fixture(name: &str) -> String {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../unity-asset/crates/unity-asset/tests/data")
+        .join("../unity-asset/tests/data")
         .join(name);
     path.to_str().expect("utf-8 path").to_owned()
 }
@@ -1733,7 +1736,7 @@ fn the_old_hyphenated_subcommands_are_gone() {
         &[
             "bundle-write",
             SAMPLE_B,
-            "/tmp/unity-asset-cli-never.bundle",
+            "/tmp/unity-toolkit-asset-never.bundle",
         ],
         &["bundle-roundtrip", SAMPLE_B],
         &["retarget-check", SAMPLE_B, "--at", "2019.4"],
@@ -1793,7 +1796,7 @@ fn the_error_envelope_names_the_nested_command() {
         "bundle",
         "write",
         &fixture("2022/fixture_prefab.prefab"),
-        "/tmp/unity-asset-cli-never.bundle",
+        "/tmp/unity-toolkit-asset-never.bundle",
         "--json",
     ]);
     assert_eq!(out.status.code(), Some(3));
@@ -1880,7 +1883,7 @@ fn a_named_pipe_is_accepted_as_input() {
 #[test]
 fn package_keep_rejected_flag_exports_otherwise_rejected_objects() {
     let bundle = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../unity-asset/crates/unity-asset-retarget/tests/data/lz4/2022.bundle");
+        .join("../unity-asset-retarget/tests/data/lz4/2022.bundle");
     if !bundle.is_file() {
         eprintln!("skipping: {} is missing", bundle.display());
         return;

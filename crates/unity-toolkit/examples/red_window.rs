@@ -3,7 +3,7 @@
 //! the screen on this machine. If red shows up, surface+present compositing works and the black
 //! viewer window is a rendering difference; if it stays black, nothing composites here at all.
 //!
-//! `cargo run --release -p unity-toolkit-cli --example red_window`
+//! `cargo run --release -p unity-toolkit --example red_window`
 
 use std::sync::Arc;
 

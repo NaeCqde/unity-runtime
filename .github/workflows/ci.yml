@@ -113,7 +113,7 @@ jobs:
           env_name="CARGO_TARGET_$(echo '${{ matrix.target }}' | tr 'a-z-' 'A-Z_')_LINKER"
           export "$env_name=$linker"
           export RUSTFLAGS="-C target-feature=+crt-static -L /tmp/musl-stubs"
-          cargo build --profile release -p unity-toolkit-cli --target ${{ matrix.target }}
+          cargo build --profile release -p unity-toolkit --target ${{ matrix.target }}
       - name: Verify single-file (no interpreter, no dynamic deps)
         run: |
           bin=target/${{ matrix.target }}/release/unity-toolkit

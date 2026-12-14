@@ -5650,6 +5650,11 @@ impl Renderer {
                 pass.set_bind_group(0, &self.globals_group, &[]);
             }
             for blend in [false, true] {
+                // Foliage/ribbon/particle draws in the previous phase replace
+                // bind group 0 with their own uniform group; restore the mesh
+                // layout's globals (and shadow group) before mesh draws.
+                pass.set_bind_group(0, &self.globals_group, &[]);
+                pass.set_bind_group(3, &scene.shadow_group, &[]);
                 // 1) Static instanced batches
                 let static_pipe = if blend {
                     &pipelines.static_blend

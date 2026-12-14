@@ -4,9 +4,10 @@
 
 Unity 形式のアセット解析、シーン評価、描画を行う Rust ワークスペースです。
 
-- `unity-asset/` — Unity 形式の解析
-- `unity-render/` — シーン評価・描画
-- `crates/unity-toolkit-cli/` — CLI。バイナリ名は `unity-toolkit`
+- `crates/unity-asset*` — Unity 形式の解析（詳細は [`docs/unity-asset.md`](docs/unity-asset.md)）
+- `crates/unity-render-*`、`crates/unity-scene` — シーン評価・描画（詳細は [`docs/unity-render.md`](docs/unity-render.md)）
+- `crates/unity-toolkit/` — CLI。バイナリ名は `unity-toolkit`
+- `data/` — `unity-asset-restore` が読み込む対応表
 
 ## コマンド体系
 
@@ -19,7 +20,7 @@ unity-toolkit asset <SUBCOMMAND> ...   # info / ls / extract / package / bundle 
 - `asset` はアセット解析まわりの全サブコマンド・引数（`--json` / `--as` の
   グローバルフラグ含む）を持ちます。feature `asset`（既定オン）の後ろにあり、
   render だけの小さいビルドでは外せます。
-- 埋め込み用ライブラリ（window ループ）は `unity_toolkit_cli` として
+- 埋め込み用ライブラリ（window ループ）は `unity_toolkit` として
   同じクレートにあります。
 
 ## Output contract（出力の契約）

@@ -1,22 +1,22 @@
 [workspace]
 resolver = "2"
 members = [
-    "unity-asset/crates/unity-asset-io",
-    "unity-asset/crates/unity-asset-model",
-    "unity-asset/crates/unity-asset-yaml",
-    "unity-asset/crates/unity-asset-yaml-bridge",
-    "unity-asset/crates/unity-asset",
-    "unity-asset/crates/unity-asset-package",
-    "unity-asset/crates/unity-asset-codec",
-    "unity-asset/crates/unity-asset-textures",
-    "unity-asset/crates/unity-asset-retarget",
-    "unity-asset/crates/unity-asset-rig",
-    "unity-asset/crates/unity-asset-restore",
-    "unity-render/crates/unity-render-core",
-    "unity-render/crates/unity-render-gpu",
-    "crates/unity-toolkit-cli",
-    "unity-render/crates/unity-render-game",
-    "unity-render/crates/unity-scene",
+    "crates/unity-asset-io",
+    "crates/unity-asset-model",
+    "crates/unity-asset-yaml",
+    "crates/unity-asset-yaml-bridge",
+    "crates/unity-asset",
+    "crates/unity-asset-package",
+    "crates/unity-asset-codec",
+    "crates/unity-asset-textures",
+    "crates/unity-asset-retarget",
+    "crates/unity-asset-rig",
+    "crates/unity-asset-restore",
+    "crates/unity-render-core",
+    "crates/unity-render-gpu",
+    "crates/unity-toolkit",
+    "crates/unity-render-game",
+    "crates/unity-scene",
 ]
 
 [workspace.package]
@@ -36,9 +36,9 @@ gif = "0.13.3"
 serde_json = "1.0.154"
 tokio = { version = "1.54.1", default-features = false, features = ["fs", "io-util", "rt"] }
 # Unity reader/writer: same workspace now, path dependencies.
-unity-asset-io = { path = "unity-asset/crates/unity-asset-io", default-features = false }
-unity-asset-model = { path = "unity-asset/crates/unity-asset-model" }
-unity-asset-textures = { path = "unity-asset/crates/unity-asset-textures" }
+unity-asset-io = { path = "crates/unity-asset-io", default-features = false }
+unity-asset-model = { path = "crates/unity-asset-model" }
+unity-asset-textures = { path = "crates/unity-asset-textures" }
 wgpu = "31.0.1"
 naga = { version = "31.0.1", default-features = false, features = ["spv-in", "wgsl-out"] }
 bytemuck = { version = "1.25.2", features = ["derive"] }

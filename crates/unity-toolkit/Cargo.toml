@@ -1,8 +1,6 @@
 [package]
-name = "unity-toolkit-cli"
-description = "The unity-toolkit binary: `render` (the former unity-render CLI) and `asset` (the former unity-asset CLI) subcommands over the unity-asset / unity-render crates"
-# Carried over from unity-asset-cli (0.3.0), the higher of the two merged CLIs;
-# unity-render-cli was on the workspace 0.1.0 and had no --version flag.
+name = "unity-toolkit"
+description = "The unity-toolkit binary: `render` and `asset` subcommands over the unity-asset / unity-render crates"
 version = "0.3.0"
 edition.workspace = true
 license.workspace = true
@@ -13,10 +11,9 @@ name = "unity-toolkit"
 path = "src/main.rs"
 
 [lib]
-# The embeddable window loop (formerly unity_render_cli), so another program can
-# embed it (with `Options::controls` off). Nothing else in the workspace linked
-# the old library; only its own binary and example did.
-name = "unity_toolkit_cli"
+# The embeddable window loop, so another program can embed it
+# (with `Options::controls` off).
+name = "unity_toolkit"
 path = "src/lib.rs"
 
 [[example]]
@@ -24,8 +21,8 @@ name = "red_window"
 path = "examples/red_window.rs"
 required-features = ["window"]
 
-# The asset subcommand's end-to-end tests (formerly unity-asset-cli's); they
-# drive the unity-toolkit binary with the `asset` subcommand prepended.
+# The asset subcommand's end-to-end tests; they drive the unity-toolkit
+# binary with the `asset` subcommand prepended.
 [[test]]
 name = "asset_cli"
 path = "tests/asset_cli.rs"
@@ -41,21 +38,21 @@ anyhow.workspace = true
 clap.workspace = true
 env_logger.workspace = true
 pollster.workspace = true
-unity-render-core = { path = "../../unity-render/crates/unity-render-core", default-features = false, features = ["bundle", "fs"] }
-unity-render-gpu = { path = "../../unity-render/crates/unity-render-gpu", default-features = false, features = ["png", "gif"] }
-unity-scene = { path = "../../unity-render/crates/unity-scene" }
+unity-render-core = { path = "../unity-render-core", default-features = false, features = ["bundle", "fs"] }
+unity-render-gpu = { path = "../unity-render-gpu", default-features = false, features = ["png", "gif"] }
+unity-scene = { path = "../unity-scene" }
 winit = { workspace = true, optional = true }
 # `asset` subcommand only (see the `asset` feature).
 serde_json = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"], optional = true }
-unity-asset-io = { path = "../../unity-asset/crates/unity-asset-io", optional = true }
-unity-asset = { path = "../../unity-asset/crates/unity-asset", optional = true }
-unity-asset-model = { path = "../../unity-asset/crates/unity-asset-model", optional = true }
-unity-asset-yaml = { path = "../../unity-asset/crates/unity-asset-yaml", optional = true }
-unity-asset-yaml-bridge = { path = "../../unity-asset/crates/unity-asset-yaml-bridge", optional = true }
-unity-asset-retarget = { path = "../../unity-asset/crates/unity-asset-retarget", optional = true }
-unity-asset-package = { path = "../../unity-asset/crates/unity-asset-package", optional = true }
-unity-asset-restore = { path = "../../unity-asset/crates/unity-asset-restore", features = ["export", "zip"], optional = true }
+unity-asset-io = { path = "../unity-asset-io", optional = true }
+unity-asset = { path = "../unity-asset", optional = true }
+unity-asset-model = { path = "../unity-asset-model", optional = true }
+unity-asset-yaml = { path = "../unity-asset-yaml", optional = true }
+unity-asset-yaml-bridge = { path = "../unity-asset-yaml-bridge", optional = true }
+unity-asset-retarget = { path = "../unity-asset-retarget", optional = true }
+unity-asset-package = { path = "../unity-asset-package", optional = true }
+unity-asset-restore = { path = "../unity-asset-restore", features = ["export", "zip"], optional = true }
 
 [dev-dependencies]
 serde_json.workspace = true
@@ -65,11 +62,11 @@ serde_json.workspace = true
 # and the `asset` subcommand.
 default = ["window", "textures", "animation", "world", "vr", "reproduction", "precision-exact", "precision-balanced", "precision-fast", "backend-cpu", "backend-gpu", "matmul-gpu", "npu", "tensor", "radeon", "directml", "asset"]
 
-# The `asset` subcommand (the former unity-asset CLI: inspect, dump, extract and
-# restore Unity asset bundles). On by default. A render-only small build turns
+# The `asset` subcommand (inspect, dump, extract and restore Unity asset
+# bundles). On by default. A render-only small build turns
 # default features off and leaves this out, keeping tokio and the asset writer
 # crates out of the binary; the `render` subcommand is not feature-gated, so the
-# former unity-render-cli feature combinations keep working unchanged.
+# render feature combinations keep working unchanged.
 asset = ["dep:serde_json", "dep:tokio", "dep:unity-asset-io", "dep:unity-asset", "dep:unity-asset-model", "dep:unity-asset-yaml", "dep:unity-asset-yaml-bridge", "dep:unity-asset-retarget", "dep:unity-asset-package", "dep:unity-asset-restore"]
 
 # The winit window and its frame loop. Without it the binary only renders stills (`--png`), which
@@ -136,7 +133,7 @@ external-sources = ["unity-render-gpu/external-sources"]
 # Forwarded to unity-render-core: which --precision presets are compiled
 # into the binary. All on by default; a small build turns default features
 # off and enables only the preset it ships, e.g.:
-#   cargo build --profile release-size -p unity-toolkit-cli --no-default-features \
+#   cargo build --profile release-size -p unity-toolkit --no-default-features \
 #     --features window,textures,animation,world,vr,reproduction,precision-fast
 # --precision with an excluded preset is a clear error listing the presets
 # this binary carries; omitting --precision uses the first compiled preset.

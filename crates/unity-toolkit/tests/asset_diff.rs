@@ -29,7 +29,7 @@ fn stderr(out: &Output) -> String {
 /// A fixture written by Unity itself, shared with the `unity-asset` tests.
 fn fixture(name: &str) -> String {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../unity-asset/crates/unity-asset/tests/data")
+        .join("../unity-asset/tests/data")
         .join(name);
     path.to_str().expect("utf-8 path").to_owned()
 }
@@ -37,7 +37,7 @@ fn fixture(name: &str) -> String {
 /// A bundle fixture, shared with the `unity-asset-retarget` tests.
 fn bundle(name: &str) -> String {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../unity-asset/crates/unity-asset-retarget/tests/data/uncompressed")
+        .join("../unity-asset-retarget/tests/data/uncompressed")
         .join(name);
     path.to_str().expect("utf-8 path").to_owned()
 }

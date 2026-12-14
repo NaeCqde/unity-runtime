@@ -15,11 +15,11 @@ use std::path::{Path, PathBuf};
 
 use anyhow::bail;
 use clap::Args;
-use unity_render_core::{CameraPreset, LodSettings, camera, load};
+use unity_render_core::{camera, load, CameraPreset, LodSettings};
 #[cfg(feature = "vr")]
 use unity_render_gpu::FoveationConfig;
 use unity_render_gpu::{QualityTier, Renderer, ShaderMode, SkinningMode};
-use unity_toolkit_cli::backend::{Backend, BackendConfig, BackendFeature};
+use unity_toolkit::backend::{Backend, BackendConfig, BackendFeature};
 
 /// Load a Unity input and render it, in a window, to PNG(s) or to an animated GIF.
 #[derive(Args)]
@@ -425,12 +425,12 @@ pub fn run(cli: RenderArgs) -> anyhow::Result<()> {
     #[cfg(feature = "window")]
     {
         let mode = match cli.fullscreen.as_str() {
-            "windowed" => unity_toolkit_cli::ScreenMode::Windowed,
-            "borderless" => unity_toolkit_cli::ScreenMode::Borderless,
-            "exclusive" => unity_toolkit_cli::ScreenMode::Exclusive,
+            "windowed" => unity_toolkit::ScreenMode::Windowed,
+            "borderless" => unity_toolkit::ScreenMode::Borderless,
+            "exclusive" => unity_toolkit::ScreenMode::Exclusive,
             other => bail!("unknown --fullscreen {other:?}: use windowed, borderless or exclusive"),
         };
-        let options = unity_toolkit_cli::Options {
+        let options = unity_toolkit::Options {
             mode,
             size: (width, height),
             speed: cli.speed,
@@ -447,7 +447,7 @@ pub fn run(cli: RenderArgs) -> anyhow::Result<()> {
             backends,
             precision,
         };
-        unity_toolkit_cli::run(&scene, camera, options)?;
+        unity_toolkit::run(&scene, camera, options)?;
         Ok(())
     }
     #[cfg(not(feature = "window"))]

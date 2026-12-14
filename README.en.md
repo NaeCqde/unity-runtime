@@ -5,9 +5,10 @@
 A Rust workspace for parsing Unity-format assets, evaluating scenes, and
 rendering them.
 
-- `unity-asset/` — Unity-format parsing
-- `unity-render/` — scene evaluation and rendering
-- `crates/unity-toolkit-cli/` — the CLI; the binary is `unity-toolkit`
+- `crates/unity-asset*` — Unity-format parsing (see [`docs/unity-asset.en.md`](docs/unity-asset.en.md))
+- `crates/unity-render-*`, `crates/unity-scene` — scene evaluation and rendering (see [`docs/unity-render.md`](docs/unity-render.md))
+- `crates/unity-toolkit/` — the CLI; the binary is `unity-toolkit`
+- `data/` — lookup tables read by `unity-asset-restore`
 
 ## Commands
 
@@ -21,7 +22,7 @@ unity-toolkit asset <SUBCOMMAND> ...   # info / ls / extract / package / bundle 
   `--json` / `--as` global flags). It sits behind the `asset` feature
   (on by default) and can be dropped for a smaller render-only build.
 - The embeddable library (window loop) lives in the same crate as
-  `unity_toolkit_cli`.
+  `unity_toolkit`.
 
 ## Output contract
 

@@ -198,10 +198,7 @@ fn only_the_output_writers_open_a_file_for_writing() {
         .expect("crates")
         .to_path_buf();
     let mut offenders: Vec<String> = Vec::new();
-    for entry in [
-        "unity-asset-retarget/src",
-        "../../crates/unity-toolkit-cli/src/asset/cmd",
-    ] {
+    for entry in ["unity-asset-retarget/src", "unity-toolkit/src/asset/cmd"] {
         let dir = root.join(entry);
         let mut files: Vec<PathBuf> = fs::read_dir(&dir)
             .expect("the source directory is readable")
@@ -233,7 +230,7 @@ fn only_the_output_writers_open_a_file_for_writing() {
                     && (name == "retarget.rs"
                         || name == "report.rs"
                         || (name == "retarget_async.rs" && cfg!(feature = "async"))))
-                    || (entry == "../../crates/unity-toolkit-cli/src/asset/cmd"
+                    || (entry == "unity-toolkit/src/asset/cmd"
                         && (name == "retarget.rs" || name == "retarget_check.rs"));
                 if !allowed {
                     offenders.push(format!(
