@@ -1,7 +1,7 @@
 [package]
 name = "unity-asset"
 description = "Unity project text assets (.unity, .prefab, .asset, .mat, ...) as typed objects"
-version.workspace = true
+version = "0.3.0"
 edition.workspace = true
 license.workspace = true
 publish.workspace = true

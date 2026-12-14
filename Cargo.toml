@@ -1,0 +1,59 @@
+[workspace]
+resolver = "2"
+members = [
+    "unity-asset/crates/unity-asset-io",
+    "unity-asset/crates/unity-asset-model",
+    "unity-asset/crates/unity-asset-yaml",
+    "unity-asset/crates/unity-asset-yaml-bridge",
+    "unity-asset/crates/unity-asset",
+    "unity-asset/crates/unity-asset-package",
+    "unity-asset/crates/unity-asset-codec",
+    "unity-asset/crates/unity-asset-textures",
+    "unity-asset/crates/unity-asset-retarget",
+    "unity-asset/crates/unity-asset-rig",
+    "unity-asset/crates/unity-asset-restore",
+    "unity-asset/crates/unity-asset-cli",
+    "unity-render/crates/unity-render-core",
+    "unity-render/crates/unity-render-gpu",
+    "unity-render/crates/unity-render-cli",
+    "unity-render/crates/unity-render-game",
+    "unity-render/crates/unity-scene",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+anyhow = "1.0.105"
+flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
+clap = { version = "4.6.10", features = ["derive"] }
+lz4_flex = "0.14.2"
+lzma-rust2 = "0.13"
+png = "0.18.1"
+gif = "0.13.3"
+serde_json = "1.0.154"
+tokio = { version = "1.54.1", default-features = false, features = ["fs", "io-util", "rt"] }
+# Unity reader/writer: same workspace now, path dependencies.
+unity-asset-io = { path = "unity-asset/crates/unity-asset-io", default-features = false }
+unity-asset-model = { path = "unity-asset/crates/unity-asset-model" }
+unity-asset-textures = { path = "unity-asset/crates/unity-asset-textures" }
+wgpu = "31.0.1"
+naga = { version = "31.0.1", default-features = false, features = ["spv-in", "wgsl-out"] }
+bytemuck = { version = "1.25.2", features = ["derive"] }
+pollster = "1.0.3"
+winit = "0.30.13"
+env_logger = "0.11.13"
+fontdue = "0.9.5"
+
+[profile.release]
+lto = true
+codegen-units = 1
+
+[profile.release-size]
+inherits = "release"
+opt-level = "z"
+strip = "symbols"
+panic = "abort"
