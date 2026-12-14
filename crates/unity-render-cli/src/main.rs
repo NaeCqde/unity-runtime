@@ -12,10 +12,11 @@ use std::path::{Path, PathBuf};
 
 use anyhow::bail;
 use clap::Parser;
+use unity_render_cli::backend::{Backend, BackendConfig, BackendFeature};
 use unity_render_core::{camera, load, CameraPreset, LodSettings};
 #[cfg(feature = "vr")]
 use unity_render_gpu::FoveationConfig;
-use unity_render_gpu::{QualityTier, Renderer, ShaderMode};
+use unity_render_gpu::{QualityTier, Renderer, ShaderMode, SkinningMode};
 
 /// Load a Unity input and render it, in a window, to PNG(s) or to an animated GIF.
 #[derive(Parser)]
@@ -140,6 +141,16 @@ struct Cli {
     /// window in a program that does its own input, and for a kiosk-style display.
     #[arg(long)]
     no_controls: bool,
+
+    /// Choose which chip runs a feature: `--backend <feature>=<chip>`, repeatable.
+    /// Features: `hidden-mesh` (hidden-mesh closing), `texture-sr` (texture
+    /// super-resolution) and `skinning` (skinned-vertex evaluation). Chips:
+    /// `auto` (default), `cpu`, `gpu` or `npu`. Examples:
+    /// `--backend hidden-mesh=gpu --backend skinning=cpu`,
+    /// `--backend texture-sr=npu`. A chip this build or machine cannot run
+    /// for that feature falls back with a warning instead of failing.
+    #[arg(long = "backend", value_name = "FEATURE=CHIP")]
+    backends: Vec<String>,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -179,6 +190,11 @@ fn main() -> anyhow::Result<()> {
             )
         })?
     };
+    let backends =
+        BackendConfig::parse_assignments(&cli.backends).map_err(|e| anyhow::anyhow!(e))?;
+    for warning in backends.warnings() {
+        eprintln!("unity-render: warning: {warning}");
+    }
     let mut lod = LodSettings::default();
     if cli.no_culling {
         lod.frustum_culling = false;
@@ -223,6 +239,10 @@ fn main() -> anyhow::Result<()> {
             renderer.set_foveation(foveation);
         }
         renderer.set_ugui_enabled(!cli.no_ugui);
+        renderer.set_skinning_mode(match backends.resolve(BackendFeature::Skinning).used {
+            Backend::Cpu => SkinningMode::Cpu,
+            _ => SkinningMode::Gpu,
+        });
         let gpu = renderer.upload(&scene)?;
 
         if let Some(ref path) = cli.png {
@@ -301,6 +321,7 @@ fn main() -> anyhow::Result<()> {
             #[cfg(feature = "vr")]
             foveation,
             ugui: !cli.no_ugui,
+            backends,
         };
         unity_render_cli::run(&scene, camera, options)?;
         Ok(())
@@ -318,6 +339,7 @@ fn main() -> anyhow::Result<()> {
             lod,
             cli.no_ugui,
             cli.no_real_shaders,
+            backends,
         );
         bail!(
             "this build has no window support (enable the `window` feature, or pass --png / --gif)"

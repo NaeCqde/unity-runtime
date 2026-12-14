@@ -59,3 +59,8 @@ reproduction = ["unity-render-gpu/reproduction"]
 # Forwarded to unity-render-gpu: the real-shader path (SPIR-V -> WGSL via naga). Off by
 # default; the reproduction path needs no naga and stays the fallback when enabled.
 real-shaders = ["unity-render-gpu/real-shaders"]
+
+# Forwarded to unity-render-gpu: hidden-mesh closing with CPU/GPU/Auto/Npu
+# backend selection (`--backend hidden-mesh=<chip>`). Off by default, like
+# the core lightweighting pass; without it the flag falls back to CPU.
+hidden-mesh-close = ["unity-render-gpu/hidden-mesh-close-gpu"]

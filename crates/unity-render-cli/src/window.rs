@@ -40,7 +40,9 @@ use unity_render_core::ui::UiDrawList;
 use unity_render_gpu::renderer::GpuScene;
 #[cfg(feature = "vr")]
 use unity_render_gpu::FoveationConfig;
-use unity_render_gpu::{wgpu, FrameStats, QualityTier, Renderer, ShaderMode};
+use unity_render_gpu::{wgpu, FrameStats, QualityTier, Renderer, ShaderMode, SkinningMode};
+
+use crate::backend::{Backend, BackendConfig, BackendFeature};
 use unity_scene::ugui::{UguiEvent, UguiInteractionState};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
@@ -101,6 +103,11 @@ pub struct Options {
     /// Whether the real-shader path may draw converted Unity programs (needs the
     /// `real-shaders` feature, a tier above Low, and no shader override).
     pub real_shaders: bool,
+    /// Per-feature compute-backend choices (`--backend <feature>=<chip>`):
+    /// which chip runs hidden-mesh closing, texture super-resolution and
+    /// skinning. Defaults to `auto` for every feature; unavailable
+    /// requests fall back with a warning instead of failing.
+    pub backends: BackendConfig,
 }
 
 impl Default for Options {
@@ -119,6 +126,7 @@ impl Default for Options {
             foveation: FoveationConfig::disabled(),
             ugui: true,
             real_shaders: true,
+            backends: BackendConfig::default(),
         }
     }
 }
@@ -376,6 +384,15 @@ impl<H: CustomUiHandler> App<'_, H> {
             renderer.set_foveation(self.foveation);
         }
         renderer.set_ugui_enabled(self.ugui_enabled);
+        for warning in self.options.backends.warnings() {
+            eprintln!("unity-render: warning: {warning}");
+        }
+        renderer.set_skinning_mode(
+            match self.options.backends.resolve(BackendFeature::Skinning).used {
+                Backend::Cpu => SkinningMode::Cpu,
+                _ => SkinningMode::Gpu,
+            },
+        );
         let size = window.inner_size();
         renderer.configure_surface(&surface, &mut config, size.width, size.height);
         let gpu = renderer.upload(self.scene)?;
