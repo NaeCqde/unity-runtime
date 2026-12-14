@@ -38,6 +38,8 @@ pub mod renderer;
 pub mod shaders;
 #[cfg(feature = "tensor")]
 pub mod tensor;
+#[cfg(feature = "upscale")]
+pub mod upscale;
 #[cfg(feature = "vr")]
 pub mod vr_display;
 
@@ -72,6 +74,11 @@ pub use renderer::{FrameStats, Renderer, SkinningMode};
 pub use shaders::{QualityTier, ShaderMode, REPRODUCTION_ENABLED};
 #[cfg(feature = "tensor")]
 pub use tensor::TensorMatmulProvider;
+#[cfg(feature = "upscale")]
+pub use upscale::{
+    apply_upscale, PassthroughReason, UpscaleConfig, UpscaleInputs, UpscaleOutcome, UpscaleQuality,
+    Upscaler,
+};
 #[cfg(feature = "vr")]
 pub use vr_display::{
     select_vr_display_mode, side_by_side_viewports, DistortionCorrection, ExternalDisplayVrConfig,

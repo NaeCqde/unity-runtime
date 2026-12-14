@@ -62,6 +62,10 @@ radeon = ["unity-scene/tensor"]
 # The `windows` crate supplies COM vtable bindings only, as a
 # Windows-target-only optional dependency.
 directml = ["unity-scene/tensor", "dep:windows"]
+# Upscaling interface only (see upscale): config, the host/model Upscaler
+# trait and fallback dispatch. No model, no interpolation; off by default
+# and native-resolution passthrough when enabled without a provider.
+upscale = []
 
 [[example]]
 name = "hidden_mesh_backend"

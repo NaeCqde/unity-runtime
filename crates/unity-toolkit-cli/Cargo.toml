@@ -122,6 +122,10 @@ tensor = ["unity-render-gpu/tensor"]
 # where the hardware/runtime is absent.
 radeon = ["unity-render-gpu/radeon"]
 directml = ["unity-render-gpu/directml"]
+# Forwarded to unity-render-gpu: the upscaling interface (config + host
+# Upscaler trait + fallback). No model ships; off by default, and native
+# passthrough without a provider.
+upscale = ["unity-render-gpu/upscale"]
 
 # Forwarded to unity-render-core: which --precision presets are compiled
 # into the binary. All on by default; a small build turns default features
