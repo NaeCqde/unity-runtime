@@ -52,6 +52,16 @@ npu = ["unity-scene/npu"]
 # game-driver library (nvcuda.dll / libcuda.so.1) and JITs an
 # embedded PTX mma kernel. No CUDA Toolkit or cuBLAS required.
 tensor = ["unity-scene/tensor"]
+# Real Radeon matrix-unit matmul provider: dynamically loads rocBLAS
+# (WMMA/MFMA) + the HIP runtime where installed (ROCm/HIP SDK);
+# declines where absent. No link-time dependency.
+radeon = ["unity-scene/tensor"]
+# Windows DirectML GEMM matmul provider: d3d12.dll / DirectML.dll are
+# loaded dynamically (only device creation is resolved), so the
+# executable still starts without DirectML and the provider declines.
+# The `windows` crate supplies COM vtable bindings only, as a
+# Windows-target-only optional dependency.
+directml = ["unity-scene/tensor", "dep:windows"]
 
 [[example]]
 name = "hidden_mesh_backend"
@@ -72,3 +82,6 @@ naga = { workspace = true, optional = true }
 
 [dev-dependencies]
 unity-render-core = { path = "../unity-render-core" }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", optional = true, default-features = false, features = ["Win32_AI_MachineLearning_DirectML", "Win32_Foundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D12", "Win32_Graphics_Dxgi_Common", "Win32_System_Threading"] }

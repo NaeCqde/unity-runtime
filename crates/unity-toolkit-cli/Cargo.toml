@@ -63,7 +63,7 @@ serde_json.workspace = true
 [features]
 # What a full desktop build wants: the interactive window plus decoded textures and animation,
 # and the `asset` subcommand.
-default = ["window", "textures", "animation", "world", "vr", "reproduction", "precision-exact", "precision-balanced", "precision-fast", "backend-cpu", "backend-gpu", "matmul-gpu", "npu", "tensor", "asset"]
+default = ["window", "textures", "animation", "world", "vr", "reproduction", "precision-exact", "precision-balanced", "precision-fast", "backend-cpu", "backend-gpu", "matmul-gpu", "npu", "tensor", "radeon", "directml", "asset"]
 
 # The `asset` subcommand (the former unity-asset CLI: inspect, dump, extract and
 # restore Unity asset bundles). On by default. A render-only small build turns
@@ -115,6 +115,13 @@ matmul-gpu = ["unity-render-gpu/matmul-gpu"]
 # or driver is absent, and a build without them stays lighter.
 npu = ["unity-render-gpu/npu"]
 tensor = ["unity-render-gpu/tensor"]
+# Forwarded to unity-render-gpu: Radeon rocBLAS (WMMA/MFMA) and
+# Windows DirectML GEMM matmul providers, the fallback chain behind
+# the NVIDIA tensor path (NVIDIA -> Radeon -> DirectML -> CPU, with
+# stderr warnings on fallback). Default-on; both decline gracefully
+# where the hardware/runtime is absent.
+radeon = ["unity-render-gpu/radeon"]
+directml = ["unity-render-gpu/directml"]
 
 # Forwarded to unity-render-core: which --precision presets are compiled
 # into the binary. All on by default; a small build turns default features

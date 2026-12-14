@@ -19,13 +19,19 @@
 //! - `real_draw` — the renderer wiring of that path: pipelines, bind groups and
 //!   uniform filling for converted programs, inside [`Renderer`].
 
+#[cfg(feature = "directml")]
+pub mod directml;
 pub mod gpu_devices;
 #[cfg(feature = "hidden-mesh-close-gpu")]
 pub mod hidden_mesh;
 #[cfg(feature = "matmul-gpu")]
 pub mod matmul;
+#[cfg(any(feature = "tensor", feature = "radeon", feature = "directml"))]
+pub mod matrix_engine;
 #[cfg(feature = "npu")]
 pub mod npu;
+#[cfg(feature = "radeon")]
+pub mod radeon;
 pub(crate) mod real_draw;
 pub mod real_shaders;
 pub mod renderer;
@@ -35,6 +41,8 @@ pub mod tensor;
 #[cfg(feature = "vr")]
 pub mod vr_display;
 
+#[cfg(feature = "directml")]
+pub use directml::DirectMLMatmulProvider;
 pub use gpu_devices::{
     dual_adapter_indices, dual_preset_weight, list_gpu_adapters, resolve_adapter_index,
     select_adapter_index, split_ranges, GpuAdapterInfo, GpuDeviceKind, GpuDeviceSelector,
@@ -48,8 +56,12 @@ pub use hidden_mesh::{
 };
 #[cfg(feature = "matmul-gpu")]
 pub use matmul::GpuMatmulProvider;
+#[cfg(any(feature = "tensor", feature = "radeon", feature = "directml"))]
+pub use matrix_engine::{MatrixBackend, MatrixEngineProvider};
 #[cfg(feature = "npu")]
 pub use npu::NpuMatmulProvider;
+#[cfg(feature = "radeon")]
+pub use radeon::RadeonMatmulProvider;
 pub use real_shaders::{
     classify_skinning, convert_spirv_to_wgsl, decide_route, merge_stage_conversions, BonePalette,
     ConvertedShader, RealShaderError, RouteDecision, ShaderRoute, SkinningCompat,
