@@ -26,7 +26,7 @@ export = [
 anyhow.workspace = true
 serde_json.workspace = true
 unity-asset-package = { path = "../unity-asset-package" }
-zip = { version = "2", default-features = false, features = ["deflate"], optional = true }
+zip = { version = "9", default-features = false, features = ["deflate"], optional = true }
 tokio = { workspace = true, features = ["fs"], optional = true }
 unity-asset-io = { path = "../unity-asset-io", optional = true }
 unity-asset-model = { path = "../unity-asset-model", optional = true }
