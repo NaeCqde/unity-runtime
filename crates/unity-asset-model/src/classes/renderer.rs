@@ -2,7 +2,8 @@
 
 use super::ids;
 use crate::fields::{
-    get_bool, get_model, get_models, i, models_val, opt_i32, opt_model, Model, Residual,
+    f32s_val, get_bool, get_f32s, get_model, get_models, i, models_val, opt_i32, opt_model, Model,
+    Residual,
 };
 use crate::math::Vec4;
 use crate::object::Class;
@@ -28,6 +29,11 @@ pub struct Renderer {
     pub bones: Vec<PPtr>,
     /// `m_RootBone`.
     pub root_bone: Option<PPtr>,
+    /// `m_BlendShapeWeights`: one weight per blend-shape channel of the mesh
+    /// (0 = no influence, 100 = the channel frame's full weight), in channel
+    /// order. Empty for plain mesh renderers and when the serialized form
+    /// does not carry it.
+    pub blend_shape_weights: Vec<f32>,
     /// `m_AABB`.
     pub aabb: Option<Aabb>,
     /// `m_LightmapIndex`: index into `LightmapSettings`' `m_Lightmaps` array, or `None` when the
@@ -63,6 +69,7 @@ const MODELLED: &[&str] = &[
     "m_Mesh",
     "m_Bones",
     "m_RootBone",
+    "m_BlendShapeWeights",
     "m_AABB",
     "m_LightmapIndex",
     "m_LightmapScaleOffset",
@@ -105,6 +112,11 @@ impl Renderer {
                 Vec::new()
             },
             root_bone: opt_pptr(v, "m_RootBone")?,
+            blend_shape_weights: if v.get("m_BlendShapeWeights").is_some() {
+                get_f32s(v, "m_BlendShapeWeights")?
+            } else {
+                Vec::new()
+            },
             aabb: match v.get("m_AABB") {
                 Some(a) => Some(Aabb::from_val(a)?),
                 None => None,
@@ -143,6 +155,9 @@ impl Model for Renderer {
         }
         if let Some(r) = &self.root_bone {
             f.push(("m_RootBone", r.to_val()));
+        }
+        if self.is_skinned() {
+            f.push(("m_BlendShapeWeights", f32s_val(&self.blend_shape_weights)));
         }
         if let Some(a) = &self.aabb {
             f.push(("m_AABB", a.to_val()));
@@ -244,6 +259,26 @@ mod tests {
         assert_eq!(r.realtime_lightmap_index(), Some(0));
         let back = Renderer::from_val(&r.to_val()).expect("re-parse");
         assert_eq!(back, r);
+    }
+
+    #[test]
+    fn reads_blend_shape_weights() {
+        let v = renderer_val(vec![
+            ("m_Bones", Val::Arr(Vec::new())),
+            (
+                "m_BlendShapeWeights",
+                Val::Arr(vec![Val::F32(0.0), Val::F32(55.5), Val::F32(100.0)]),
+            ),
+        ]);
+        let r = Renderer::from_val(&v).expect("parse");
+        assert!(r.is_skinned());
+        assert_eq!(r.blend_shape_weights, vec![0.0, 55.5, 100.0]);
+        let back = Renderer::from_val(&r.to_val()).expect("re-parse");
+        assert_eq!(back, r);
+        // Absent on a plain renderer: empty, and nothing is invented on write.
+        let plain = Renderer::from_val(&renderer_val(Vec::new())).expect("parse");
+        assert!(plain.blend_shape_weights.is_empty());
+        assert!(plain.to_val().get("m_BlendShapeWeights").is_none());
     }
 
     #[test]
