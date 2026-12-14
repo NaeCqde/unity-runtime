@@ -6417,7 +6417,12 @@ impl Renderer {
         (texture, view)
     }
 
-    fn read_back(&self, color: &wgpu::Texture, width: u32, height: u32) -> Result<Vec<u8>> {
+    pub(crate) fn read_back(
+        &self,
+        color: &wgpu::Texture,
+        width: u32,
+        height: u32,
+    ) -> Result<Vec<u8>> {
         let row = width * 4;
         let padded = row.div_ceil(256) * 256;
         let readback = self.device.create_buffer(&wgpu::BufferDescriptor {

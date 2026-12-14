@@ -83,6 +83,11 @@ window = ["dep:winit"]
 # the viewer into VR mode on its own.
 vr = ["unity-render-gpu/vr"]
 
+# Forwarded to unity-render-gpu: generic multi-view output (several
+# viewpoints/destinations, per-view resolution/quality, frame-sink outlet).
+# Off by default.
+multi-view = ["unity-render-gpu/multi-view"]
+
 # Forwarded to unity-render-core: decode the materials' textures to RGBA8.
 textures = ["unity-render-core/textures"]
 

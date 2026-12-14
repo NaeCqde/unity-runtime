@@ -70,6 +70,11 @@ upscale = []
 # entry points. Host supplies frames; no decoder or WebView inside.
 # Off by default, no behaviour change unless a source is registered.
 external-sources = []
+# Generic multi-view output (see multi_view): any number of viewpoints to
+# any number of destinations (desktop + HMD, a fixed camera feeding a frame
+# sink, ...). Off by default; extra outputs are explicit opt-in at runtime
+# too, so the default single-output behaviour never changes silently.
+multi-view = []
 
 [[example]]
 name = "hidden_mesh_backend"

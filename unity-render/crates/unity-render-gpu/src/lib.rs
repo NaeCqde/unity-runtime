@@ -30,6 +30,8 @@ pub mod hidden_mesh;
 pub mod matmul;
 #[cfg(any(feature = "tensor", feature = "radeon", feature = "directml"))]
 pub mod matrix_engine;
+#[cfg(feature = "multi-view")]
+pub mod multi_view;
 #[cfg(feature = "npu")]
 pub mod npu;
 #[cfg(feature = "radeon")]
@@ -67,6 +69,10 @@ pub use hidden_mesh::{
 pub use matmul::GpuMatmulProvider;
 #[cfg(any(feature = "tensor", feature = "radeon", feature = "directml"))]
 pub use matrix_engine::{MatrixBackend, MatrixEngineProvider};
+#[cfg(feature = "multi-view")]
+pub use multi_view::{
+    CapturedFrame, FrameSink, MultiViewConfig, MultiViewOutcome, MultiViewSkip, ViewOutput,
+};
 #[cfg(feature = "npu")]
 pub use npu::NpuMatmulProvider;
 #[cfg(feature = "radeon")]
