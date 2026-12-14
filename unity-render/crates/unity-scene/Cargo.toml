@@ -1,0 +1,27 @@
+[package]
+name = "unity-scene"
+description = "The per-frame evaluation layer of unity-render: animation sampling, bone skinning and the uGUI layout / tessellation / interaction engine that turn a loaded unity-render-core scene into draw commands and skinned vertices"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+unity-render-core = { path = "../unity-render-core", default-features = false }
+unity-asset-model = { workspace = true }
+fontdue = { workspace = true, optional = true }
+
+[features]
+# TrueType/OpenType glyph rasterization for uGUI `Text` via `fontdue`. Without it, [`GlyphAtlas`]
+# falls back to the built-in 8x8 ASCII bitmap font with zero extra dependencies.
+default = ["fonts"]
+fonts = ["dep:fontdue"]
+# Probe evaluation (reflection-probe selection, light-probe SH interpolation) over the
+# world data model. Off by default: an avatar-only build never compiles it, and the
+# renderer turns it on together with its own `world` feature.
+world = ["unity-render-core/world"]
+# A host may link a real NPU matmul provider (unity_scene::matmul::MatmulProvider).
+# Without it, npu shares execute on the tiled kernel and report the fallback.
+npu = []
+# Same for a discrete-GPU tensor-core provider.
+tensor = []

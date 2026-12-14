@@ -1,0 +1,80 @@
+[package]
+name = "unity-render-core"
+description = "GPU-free core of unity-render: the render-scene data model, the loaders for every Unity input (bundles, .unitypackage, scenes, projects) and the camera math; per-frame evaluation lives in unity-scene"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+# The typed Unity classes are always linked: the render-scene model and the uGUI canvas data model
+# re-export their enums, and those stay compiled even when no reader format is selected.
+unity-asset-model.workspace = true
+unity-asset-io = { workspace = true, optional = true }
+unity-asset-textures = { workspace = true, optional = true }
+
+[features]
+# Everything a desktop build wants. A consumer that only reads one input format, or that cannot
+# afford the texture decoders, turns this off and picks what it needs:
+#
+#   unity-render-core = { version = "...", default-features = false, features = ["bundle"] }
+#
+# Every feature only adds parsing code (and its dependencies); the render-scene model, the
+# camera and the uGUI canvas data model are always compiled. The per-frame evaluation over them
+# (animation sampling, skinning, uGUI layout/tessellation/interaction) is a separate crate,
+# `unity-scene`.
+default = ["bundle", "textures", "animation", "fs", "world", "precision-exact", "precision-balanced", "precision-fast", "backend-cpu", "backend-gpu"]
+
+# UnityFS bundles: `.bundle`, `.assets` and `.vrca`. Pulls in the Unity reader (unity-asset).
+bundle = ["dep:unity-asset-io"]
+
+# The scene-wide lighting and atmosphere (lights, fog, ambient, skybox material index) extracted
+# from a bundle's Light components and its RenderSettings object. It sits in `default` above; a
+# consumer that draws only avatars turns it off to drop the extraction code.
+world = ["bundle"]
+
+# Decoding the textures the materials point at (BC/ETC/ASTC/... to RGBA8). Without it a material
+# keeps its tint colour and the renderer draws untextured surfaces, and the texture decoders are
+# not linked at all.
+textures = ["bundle", "dep:unity-asset-textures"]
+
+# Evaluating animation clips into bone transforms. Without it a scene carries no clips, so the
+# viewer shows the bind pose and no time is spent walking the clip curve data.
+animation = ["bundle"]
+
+# Reading from the filesystem: `load::load_any(path)`. Turn it off for a build that only ever
+# hands in bytes (`load::load_bytes`), such as a WebAssembly module.
+fs = []
+
+# Retain each material's own compiled shader program (the SPIR-V keyword variant its
+# valid keywords select) and its full saved property sheet, for the renderer's
+# real-shader path. Off by default: without it the loader extracts neither, a loaded
+# scene carries no shader bytecode, and every material takes the reproduction path.
+# The renderer crate's `real-shaders` feature turns this on.
+real-shaders = ["bundle"]
+
+# Automatic hidden-mesh closing (lightweighting): remove triangles no outside
+# viewpoint can see and cap the boundary. Off by default: skinning and blend
+# shapes can reveal bind-pose-hidden parts, so enabling is a deliberate choice.
+hidden-mesh-close = []
+
+# Which precision presets are compiled in. All three are in `default`; a
+# size-sensitive build enables only the preset(s) it ships (e.g. only
+# `precision-fast`) and the other variants, their settings tables and their
+# name parsing are excluded at compile time. Enabling none of the three
+# keeps all presets, so `default-features = false` consumers that never
+# mention precision still get the full set.
+precision-exact = []
+precision-balanced = []
+precision-fast = []
+
+# Compile-time backend selection for dual CPU/GPU processing (hidden-mesh
+# visibility determination). Both are in `default`. Enabling only
+# `backend-cpu` excludes the GPU compute path; only `backend-gpu`
+# excludes the CPU ray loop (margin/capping/compaction stay: they are
+# shared post-processing, not the determination). Enabling neither keeps
+# both, so consumers that never mention backends are unaffected.
+# Rendering itself always uses wgpu; this selects compute backends.
+backend-cpu = []
+backend-gpu = []

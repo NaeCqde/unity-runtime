@@ -1,0 +1,54 @@
+//! The wgpu renderer of `unity-render`.
+//!
+//! This crate draws a [`unity_render_core::model::RenderScene`] with textures, bone skinning,
+//! animation and lighting, either to a window surface or to an offscreen PNG. It is the only crate
+//! that touches a GPU; everything the scene means is decided in `unity-render-core`.
+//!
+//! # Adapters
+//!
+//! [`Renderer::new`] enumerates adapters across all backends and prefers a hardware one, falling
+//! back to a CPU software adapter (Mesa's lavapipe, or SwiftShader) when no GPU is available, so the
+//! renderer also works with the integrated graphics disabled or on a headless machine.
+//!
+//! # Modules
+//!
+//! - [`renderer`] — the wgpu device, the pipeline, the per-frame draw and the offscreen PNG path.
+//! - [`shaders`] — the WGSL vertex and fragment shaders, embedded at compile time.
+//! - [`real_shaders`] — the real-shader path: a Unity program's SPIR-V transpiled to WGSL
+//!   (the `real-shaders` feature), the per-material route decision and its fallback.
+//! - `real_draw` — the renderer wiring of that path: pipelines, bind groups and
+//!   uniform filling for converted programs, inside [`Renderer`].
+
+pub mod gpu_devices;
+#[cfg(feature = "hidden-mesh-close-gpu")]
+pub mod hidden_mesh;
+#[cfg(feature = "matmul-gpu")]
+pub mod matmul;
+pub(crate) mod real_draw;
+pub mod real_shaders;
+pub mod renderer;
+pub mod shaders;
+
+pub use gpu_devices::{
+    dual_adapter_indices, list_gpu_adapters, resolve_adapter_index, select_adapter_index,
+    split_ranges, GpuAdapterInfo, GpuDeviceKind, GpuDeviceSelector,
+};
+#[cfg(feature = "hidden-mesh-close-gpu")]
+pub use hidden_mesh::{
+    close_hidden_mesh_with_backend, close_hidden_mesh_with_devices, HiddenMeshBackend,
+    HiddenMeshBackendOutcome, CPU_BACKEND_COMPILED, GPU_BACKEND_COMPILED,
+};
+#[cfg(feature = "matmul-gpu")]
+pub use matmul::GpuMatmulProvider;
+pub use real_shaders::{
+    classify_skinning, convert_spirv_to_wgsl, decide_route, merge_stage_conversions, BonePalette,
+    ConvertedShader, RealShaderError, RouteDecision, ShaderRoute, SkinningCompat,
+};
+#[cfg(feature = "vr")]
+pub use renderer::FoveationConfig;
+pub use renderer::{FrameStats, Renderer, SkinningMode};
+pub use shaders::{QualityTier, ShaderMode, REPRODUCTION_ENABLED};
+/// The wgpu version this renderer was built against, re-exported so an application can name the
+/// surface types ([`wgpu::Surface`], [`wgpu::SurfaceConfiguration`]) and the frame format without
+/// depending on a possibly different wgpu of its own.
+pub use wgpu;

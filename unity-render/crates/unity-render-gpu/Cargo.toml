@@ -1,0 +1,66 @@
+[package]
+name = "unity-render-gpu"
+description = "The wgpu renderer of unity-render: a GPU pipeline that draws a unity-render-core render scene with textures, bone skinning, animation and lighting, to a window surface or an offscreen image"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+# VR view: foveated rendering (fixed or gaze-centred) and the stereo/multi-view draw
+# surface. On by default so existing consumers keep it; a desktop-only build turns it
+# off and the foveation composite pass, its shader and its targets leave the binary.
+default = ["vr", "reproduction", "backend-cpu", "backend-gpu"]
+vr = []
+# The reproduction shader path: the hand-written PBR/lite WGSL (sample.wgsl,
+# sample_lite.wgsl and the terrain pair) approximating Unity shading. On by
+# default. Off: those sources leave the binary and a minimal magenta stub with
+# the same entry points stands in, so materials draw through the real-shader
+# path (real-shaders) or visibly as stub magenta when no real program applies.
+reproduction = []
+# PNG and GIF output from `Renderer::render_to_png` / `render_to_gif`. The CLI turns them on;
+# anything that only draws to a window (or to its own image buffer) does not need the encoders.
+# Scene lighting and fog from the input (lights, fog, ambient, skybox material index). Turns on the
+# matching extraction in unity-render-core so `Renderer::upload` can capture it.
+world = ["unity-render-core/world", "unity-scene/world"]
+png = ["dep:png"]
+gif = ["dep:gif"]
+# The real-shader path: transpile a Unity shader's own SPIR-V program to WGSL with naga
+# (see `real_shaders`). Off by default: a build without it links no naga of its own and
+# every material takes the reproduction path; a build with it still falls back per
+# material when a program has no SPIR-V or conversion fails.
+real-shaders = ["dep:naga", "unity-render-core/real-shaders"]
+# GPU backend for hidden-mesh closing (lightweighting): wgpu compute ray casting
+# with CPU/GPU/Auto/Npu backend selection. Off by default, like the core pass.
+hidden-mesh-close-gpu = ["unity-render-core/hidden-mesh-close"]
+# Compile-time backend selection for dual CPU/GPU processing (hidden-mesh
+# determination; see unity-render-core). Both on by default. Only
+# `backend-cpu`: the wgpu compute shader and dispatch code leave the
+# binary. Only `backend-gpu`: the CPU ray loop leaves it. Neither keeps
+# both. A runtime request for an excluded backend falls back to the
+# compiled one with a warning, never a crash.
+backend-cpu = ["unity-render-core/backend-cpu"]
+backend-gpu = ["unity-render-core/backend-gpu"]
+# wgpu compute tiled matmul: the Gpu chip path for matrix work, and the
+# discrete-GPU execution for tensor shares without a tensor provider.
+matmul-gpu = []
+
+[[example]]
+name = "hidden_mesh_backend"
+required-features = ["hidden-mesh-close-gpu"]
+
+[dependencies]
+anyhow.workspace = true
+bytemuck.workspace = true
+pollster.workspace = true
+# The renderer only consumes a RenderScene: it needs the model, never the loaders, so it pulls in
+# no Unity parsing code and none of the texture decoders.
+unity-render-core = { path = "../unity-render-core", default-features = false }
+unity-scene = { path = "../unity-scene" }
+png = { workspace = true, optional = true }
+gif = { workspace = true, optional = true }
+wgpu.workspace = true
+naga = { workspace = true, optional = true }
+
+[dev-dependencies]
+unity-render-core = { path = "../unity-render-core" }

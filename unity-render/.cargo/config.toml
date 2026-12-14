@@ -1,0 +1,11 @@
+# A link-time setting, so it cannot live in the release profile: on Windows, link the MSVC runtime
+# statically. The result is a single .exe that needs no Visual C++ redistributable installed —
+# which is what "one file you can hand someone" means for a Windows build.
+#
+# The requirements are only a Rust toolchain with the MSVC target and the Windows SDK that
+# comes with Visual Studio Build Tools; nothing else is shipped alongside the binary.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

@@ -1,0 +1,55 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/unity-render-core",
+    "crates/unity-render-gpu",
+    "crates/unity-render-cli",
+    "crates/unity-render-game",
+    "crates/unity-scene",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+anyhow = "1.0.105"
+png = "0.18.1"
+gif = "0.13.3"
+clap = { version = "4.6.10", features = ["derive"] }
+
+# The Unity reader/writer this renderer is built on (the general-purpose library).
+unity-asset-io = { git = "https://github.com/NaeCqde/unity-asset", branch = "main", default-features = false }
+unity-asset-model = { git = "https://github.com/NaeCqde/unity-asset", branch = "main" }
+unity-asset-textures = { git = "https://github.com/NaeCqde/unity-asset", branch = "main" }
+
+# The GPU renderer.
+wgpu = "31.0.1"
+# SPIR-V -> WGSL transpilation for the real-shader path (unity-render-gpu's
+# `real-shaders` feature only; a default build does not link it). Pure Rust, and the
+# same naga version wgpu 31 already carries internally.
+naga = { version = "31.0.1", default-features = false, features = ["spv-in", "wgsl-out"] }
+bytemuck = { version = "1.25.2", features = ["derive"] }
+pollster = "1.0.3"
+winit = "0.30.13"
+env_logger = "0.11.13"
+
+# CPU TrueType/OpenType glyph rasterizer for uGUI Text.
+fontdue = "0.9.5"
+
+[profile.release]
+lto = true
+codegen-units = 1
+
+# Smallest-binary profile: opt-level z + stripped symbols + panic=abort on top of
+# release (which already has fat LTO and one codegen unit). Default release is
+# unchanged. Trade-offs: slower compile, possibly slower hot loops than opt 3,
+# panics abort the process instead of unwinding, and no symbol names in
+# backtraces. Build with: cargo build --profile release-size -p unity-render-cli
+[profile.release-size]
+inherits = "release"
+opt-level = "z"
+strip = "symbols"
+panic = "abort"

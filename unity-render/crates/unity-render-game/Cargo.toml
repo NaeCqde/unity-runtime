@@ -1,0 +1,34 @@
+[package]
+name = "unity-render-game"
+description = "A playable third-person arena game built on unity-render: a procedural world moved every frame through GpuScene setters, with a bitmap-font HUD and an offscreen render mode"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "orb-runner"
+path = "src/main.rs"
+
+[lib]
+name = "orb_runner"
+path = "src/lib.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+env_logger.workspace = true
+pollster.workspace = true
+unity-render-core = { path = "../unity-render-core", features = ["bundle", "fs", "textures", "animation"] }
+unity-render-gpu = { path = "../unity-render-gpu", features = ["png"] }
+unity-scene = { path = "../unity-scene" }
+winit.workspace = true
+
+[features]
+default = ["window", "reproduction"]
+
+# The interactive winit window loop. Without it the binary only renders stills (`--render-png`).
+window = []
+
+# Forwarded to unity-render-gpu: the reproduction shader path (hand-written PBR/lite WGSL).
+reproduction = ["unity-render-gpu/reproduction"]
