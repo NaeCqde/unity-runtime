@@ -156,7 +156,8 @@ pub struct RenderArgs {
     /// `dgpu`, `igpu`, an enumeration index, or `name:<substring>`.
     /// Background compute can go to the other GPU per feature, e.g.
     /// `--backend hidden-mesh=gpu:igpu`, or split across both with
-    /// `--backend hidden-mesh=gpu:dual`.
+    /// `--backend hidden-mesh=gpu:dual` (the ratio preset
+    /// `gpu:dgpu@74+gpu:igpu@26`).
     #[arg(long = "gpu-device", value_name = "DEVICE", default_value = "auto")]
     gpu_device: String,
 

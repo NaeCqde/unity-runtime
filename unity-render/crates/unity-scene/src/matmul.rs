@@ -37,6 +37,16 @@
 
 use std::ops::Range;
 
+/// The `gpu:dual` ratio preset: discrete GPU share. `gpu:dual` is
+/// shorthand for the explicit share assignment
+/// `gpu:dgpu@74+gpu:igpu@26` — a preset, not a separate mechanism.
+/// The weights match the historical estimated-throughput split
+/// (discrete 1.0 vs integrated 0.35, i.e. roughly 74/26).
+pub const DUAL_PRESET_DGPU_WEIGHT: f32 = 74.0;
+/// The `gpu:dual` ratio preset: integrated GPU share.
+/// See [`DUAL_PRESET_DGPU_WEIGHT`].
+pub const DUAL_PRESET_IGPU_WEIGHT: f32 = 26.0;
+
 /// A chip matrix work can be assigned to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Chip {
@@ -112,7 +122,11 @@ impl Assignment {
 
     /// Parse `gpu@70+npu@30` (weights optional, default equal). A
     /// device suffix on gpu (`gpu:igpu@70`) is stripped here; device
-    /// selection stays with the GPU-device vocabulary.
+    /// selection stays with the GPU-device vocabulary. The one
+    /// exception is the `gpu:dual` ratio preset, which expands to
+    /// `gpu:dgpu@74+gpu:igpu@26` (scaled by any `@weight` on the
+    /// preset itself, so `gpu:dual@50+cpu@50` is
+    /// `gpu:dgpu@37+gpu:igpu@13+cpu@50`).
     pub fn parse(value: &str) -> Result<Self, String> {
         let mut shares = Vec::new();
         for part in value.split('+') {
@@ -128,7 +142,10 @@ impl Assignment {
                 ),
                 None => (part, 1.0),
             };
-            let chip_name = chip_part.split(':').next().unwrap_or(chip_part);
+            let (chip_name, device) = match chip_part.split_once(':') {
+                Some((chip, device)) => (chip, Some(device)),
+                None => (chip_part, None),
+            };
             let chip = Chip::from_name(chip_name).ok_or_else(|| {
                 format!("unknown chip {chip_name:?}: use cpu, gpu, npu or tensor")
             })?;
@@ -137,7 +154,26 @@ impl Assignment {
                     "bad assignment {value:?}: weights must be positive"
                 ));
             }
-            shares.push(Share { chip, weight });
+            // `gpu:dual` is a ratio preset, expanded here so every
+            // consumer sees plain shares.
+            if chip == Chip::Gpu
+                && matches!(
+                    device.map(|d| d.trim().to_ascii_lowercase()).as_deref(),
+                    Some("dual" | "both" | "all")
+                )
+            {
+                let total = DUAL_PRESET_DGPU_WEIGHT + DUAL_PRESET_IGPU_WEIGHT;
+                shares.push(Share {
+                    chip,
+                    weight: weight * DUAL_PRESET_DGPU_WEIGHT / total,
+                });
+                shares.push(Share {
+                    chip,
+                    weight: weight * DUAL_PRESET_IGPU_WEIGHT / total,
+                });
+            } else {
+                shares.push(Share { chip, weight });
+            }
         }
         if shares.is_empty() {
             return Err(format!("bad assignment {value:?}"));
@@ -518,6 +554,16 @@ mod tests {
         assert!(Assignment::parse("tpu@1").is_err());
         assert!(Assignment::parse("gpu@0").is_err());
         assert!(Assignment::parse("gpu:igpu@60+cpu@40").is_ok());
+        // `gpu:dual` is the dgpu@74+igpu@26 ratio preset.
+        let a = Assignment::parse("gpu:dual").unwrap();
+        let ranges = a.split_ranges(100);
+        assert_eq!(ranges[0], (Chip::Gpu, 0..74));
+        assert_eq!(ranges[1], (Chip::Gpu, 74..100));
+        let a = Assignment::parse("gpu:dual@50+cpu@50").unwrap();
+        let ranges = a.split_ranges(100);
+        assert_eq!(ranges[0].1, 0..37);
+        assert_eq!(ranges[1].1, 37..50);
+        assert_eq!(ranges[2], (Chip::Cpu, 50..100));
     }
 
     #[test]

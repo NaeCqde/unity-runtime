@@ -5,8 +5,11 @@
 //! belongs on the discrete GPU while independent background compute can
 //! be split across both. This module is the shared vocabulary for that:
 //! [`GpuDeviceSelector`] names a device (`auto`, `igpu`, `dgpu`, an
-//! enumeration index, a name substring, or `dual` for "split across
-//! both"), [`list_gpu_adapters`] enumerates what the machine has, and
+//! enumeration index, a name substring, or `dual`), [`list_gpu_adapters`]
+//! enumerates what the machine has, and
+//! `dual` is not a separate mechanism: it is the ratio preset
+//! `gpu:dgpu@74+gpu:igpu@26` (see [`DUAL_PRESET_DGPU_WEIGHT`]),
+//! expanded into plain weighted shares wherever work is assigned.
 //! [`split_ranges`] divides independent work items between devices in
 //! proportion to their estimated throughput.
 //!
@@ -15,6 +18,16 @@
 //! one-GPU machine (an Apple-silicon Mac, say) is just that GPU.
 
 use std::ops::Range;
+
+/// The `dual` ratio preset: discrete-GPU share weight. `gpu:dual`
+/// means exactly `gpu:dgpu@74+gpu:igpu@26`; the numbers are the
+/// historical estimated-throughput split (discrete 1.0 vs integrated
+/// 0.35) rounded to percents. Kept in sync with
+/// `unity_scene::matmul::DUAL_PRESET_DGPU_WEIGHT`.
+pub const DUAL_PRESET_DGPU_WEIGHT: f64 = 74.0;
+/// The `dual` ratio preset: integrated-GPU share weight.
+/// See [`DUAL_PRESET_DGPU_WEIGHT`].
+pub const DUAL_PRESET_IGPU_WEIGHT: f64 = 26.0;
 
 /// Which GPU a piece of work should run on.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -26,7 +39,11 @@ pub enum GpuDeviceSelector {
     Integrated,
     /// Discrete GPU (own VRAM): rendering and heavy compute.
     Discrete,
-    /// Split independent work across discrete + integrated concurrently.
+    /// Ratio preset shorthand for `gpu:dgpu@74+gpu:igpu@26`: split
+    /// independent work across discrete + integrated concurrently in
+    /// that proportion. Expanded into weighted shares at assignment
+    /// time (see [`GpuDeviceSelector::dual_preset_shares`]); there is
+    /// no separate dual execution path.
     Dual,
     /// Enumeration index from [`list_gpu_adapters`].
     Index(usize),
@@ -49,6 +66,28 @@ impl GpuDeviceSelector {
                 Ok(index) => Self::Index(index),
                 Err(_) => Self::Name(v.to_string()),
             },
+        }
+    }
+
+    /// The weighted shares the `dual` preset expands to:
+    /// discrete GPU 74, integrated GPU 26.
+    pub fn dual_preset_shares() -> [(Self, f64); 2] {
+        [
+            (Self::Discrete, DUAL_PRESET_DGPU_WEIGHT),
+            (Self::Integrated, DUAL_PRESET_IGPU_WEIGHT),
+        ]
+    }
+
+    /// Expand this selector into weighted device shares: `Dual`
+    /// becomes its ratio preset, every other selector is a single
+    /// full-weight share.
+    pub fn expand_dual(&self) -> Vec<(Self, f64)> {
+        match self {
+            Self::Dual => Self::dual_preset_shares().into_iter().collect(),
+            other => vec![(
+                other.clone(),
+                DUAL_PRESET_DGPU_WEIGHT + DUAL_PRESET_IGPU_WEIGHT,
+            )],
         }
     }
 
@@ -242,6 +281,17 @@ pub fn resolve_adapter_index(
     (fallback, warning)
 }
 
+/// The preset weight for one adapter kind under `dual`: discrete 74,
+/// integrated 26, anything else its estimated throughput scaled onto
+/// the same percent scale.
+pub fn dual_preset_weight(kind: GpuDeviceKind) -> f64 {
+    match kind {
+        GpuDeviceKind::Discrete => DUAL_PRESET_DGPU_WEIGHT,
+        GpuDeviceKind::Integrated => DUAL_PRESET_IGPU_WEIGHT,
+        other => other.estimated_weight() * DUAL_PRESET_DGPU_WEIGHT,
+    }
+}
+
 /// The two adapters `dual` splits work across: discrete + integrated
 /// when both exist, else the two best distinct hardware adapters,
 /// else the single available one. CPU/software adapters are only used
@@ -388,6 +438,30 @@ mod tests {
         assert_eq!(index, Some(0));
         assert!(warning.is_none());
         assert_eq!(resolve_adapter_index(&[], &GpuDeviceSelector::Auto).0, None);
+    }
+
+    #[test]
+    fn dual_is_a_ratio_preset() {
+        assert_eq!(
+            GpuDeviceSelector::dual_preset_shares(),
+            [
+                (GpuDeviceSelector::Discrete, 74.0),
+                (GpuDeviceSelector::Integrated, 26.0)
+            ]
+        );
+        assert_eq!(
+            GpuDeviceSelector::Dual.expand_dual(),
+            vec![
+                (GpuDeviceSelector::Discrete, 74.0),
+                (GpuDeviceSelector::Integrated, 26.0)
+            ]
+        );
+        assert_eq!(
+            split_ranges(1000, &[DUAL_PRESET_DGPU_WEIGHT, DUAL_PRESET_IGPU_WEIGHT]),
+            vec![0..740, 740..1000]
+        );
+        assert_eq!(dual_preset_weight(GpuDeviceKind::Discrete), 74.0);
+        assert_eq!(dual_preset_weight(GpuDeviceKind::Integrated), 26.0);
     }
 
     #[test]

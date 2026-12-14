@@ -46,7 +46,8 @@ use wgpu::util::DeviceExt;
 use crate::gpu_devices::GpuDeviceSelector;
 #[cfg(any(feature = "backend-gpu", not(feature = "backend-cpu")))]
 use crate::gpu_devices::{
-    adapter_info, dual_adapter_indices, enumerate_adapters, resolve_adapter_index, split_ranges,
+    adapter_info, dual_adapter_indices, dual_preset_weight, enumerate_adapters,
+    resolve_adapter_index, split_ranges, DUAL_PRESET_DGPU_WEIGHT,
 };
 
 /// Whether the CPU ray loop is compiled in (`backend-cpu`, or neither
@@ -109,21 +110,66 @@ pub fn close_hidden_mesh_with_backend(
 }
 
 /// Like [`close_hidden_mesh_with_backend`], with explicit GPU device
-/// assignment. An empty `devices` (or `[Dual]`) splits the ray casting
-/// across discrete + integrated GPUs concurrently when both exist, in
-/// proportion to estimated throughput; one selector pins the work to
-/// that device (background compute on the iGPU while the dGPU renders,
-/// say); several selectors split across exactly those. A selector
-/// matching nothing falls back with a warning; one GPU total is the
-/// plain single-device path.
-#[allow(unused_variables)] // devices/want_gpu unused in a CPU-only build
-#[allow(clippy::needless_return)] // cfg branches: the CPU return is load-bearing in GPU-only builds
+/// assignment. An empty `devices` (or `[Dual]`) is the `dual` ratio
+/// preset — `gpu:dgpu@74+gpu:igpu@26` — splitting the ray casting
+/// across discrete + integrated GPUs concurrently when both exist;
+/// one selector pins the work to that device (background compute on
+/// the iGPU while the dGPU renders, say); several selectors split
+/// across exactly those, in proportion to estimated throughput. A
+/// selector matching nothing falls back with a warning; one GPU
+/// total is the plain single-device path. For explicit proportions
+/// use [`close_hidden_mesh_with_weighted_devices`].
 pub fn close_hidden_mesh_with_devices(
     mesh: &mut RenderMesh,
     occluders: &[&RenderMesh],
     options: HiddenMeshCloseOptions,
     backend: HiddenMeshBackend,
     devices: &[GpuDeviceSelector],
+) -> HiddenMeshBackendOutcome {
+    // Empty means the dual preset; the preset expands into its
+    // weighted shares during adapter resolution below, where the
+    // actual discrete/integrated pair is known.
+    let weighted: Vec<(GpuDeviceSelector, Option<f64>)> = if devices.is_empty() {
+        vec![(GpuDeviceSelector::Dual, None)]
+    } else {
+        devices
+            .iter()
+            .map(|selector| (selector.clone(), None))
+            .collect()
+    };
+    close_hidden_mesh_weighted(mesh, occluders, options, backend, &weighted)
+}
+
+/// Like [`close_hidden_mesh_with_devices`], with explicit share
+/// weights per device — the general form the `dual` preset expands
+/// to (`[(Discrete, 74.0), (Integrated, 26.0)]`). An empty list is
+/// that preset. Weights are relative; rows divide in proportion.
+pub fn close_hidden_mesh_with_weighted_devices(
+    mesh: &mut RenderMesh,
+    occluders: &[&RenderMesh],
+    options: HiddenMeshCloseOptions,
+    backend: HiddenMeshBackend,
+    devices: &[(GpuDeviceSelector, f64)],
+) -> HiddenMeshBackendOutcome {
+    let weighted: Vec<(GpuDeviceSelector, Option<f64>)> = if devices.is_empty() {
+        vec![(GpuDeviceSelector::Dual, None)]
+    } else {
+        devices
+            .iter()
+            .map(|(selector, weight)| (selector.clone(), Some(*weight)))
+            .collect()
+    };
+    close_hidden_mesh_weighted(mesh, occluders, options, backend, &weighted)
+}
+
+#[allow(unused_variables)] // devices/want_gpu unused in a CPU-only build
+#[allow(clippy::needless_return)] // cfg branches: the CPU return is load-bearing in GPU-only builds
+fn close_hidden_mesh_weighted(
+    mesh: &mut RenderMesh,
+    occluders: &[&RenderMesh],
+    options: HiddenMeshCloseOptions,
+    backend: HiddenMeshBackend,
+    devices: &[(GpuDeviceSelector, Option<f64>)],
 ) -> HiddenMeshBackendOutcome {
     let problem = hidden_mesh_visibility_problem(mesh, occluders, options);
     let work = problem.target_triangles.len() as u64 * problem.occluder_triangles.len() as u64;
@@ -302,13 +348,15 @@ fn compute_visibility_gpu(problem: &HiddenMeshVisibilityProblem) -> Result<Vec<b
 }
 
 /// Split the target triangles across the selected adapters and run the
-/// chunks concurrently, one thread per device. Empty `devices` means
-/// dual (discrete + integrated) when both exist. Returns the merged
-/// visibility, the devices that ran, and any fallback warning.
+/// chunks concurrently, one thread per device. `devices` are weighted
+/// shares (the `dual` preset arrives already expanded to
+/// dgpu@74+igpu@26); a `None` weight means estimated throughput.
+/// Empty means the dual preset. Returns the merged visibility, the
+/// devices that ran, and any fallback warning.
 #[cfg(any(feature = "backend-gpu", not(feature = "backend-cpu")))]
 fn compute_visibility_gpu_distributed(
     problem: &HiddenMeshVisibilityProblem,
-    devices: &[GpuDeviceSelector],
+    devices: &[(GpuDeviceSelector, Option<f64>)],
 ) -> Result<(Vec<bool>, Vec<String>, Option<String>)> {
     let tri_count = problem.target_triangles.len();
     if tri_count == 0 {
@@ -326,34 +374,49 @@ fn compute_visibility_gpu_distributed(
         .map(|(index, adapter)| adapter_info(index, adapter))
         .collect();
     let mut warnings: Vec<String> = Vec::new();
-    let indices: Vec<usize> = if devices.is_empty() || devices == [GpuDeviceSelector::Dual] {
-        dual_adapter_indices(&infos)
+    // Resolve weighted shares to adapters. A `Dual` share expands to
+    // its ratio preset over whichever adapters dual picks (discrete +
+    // integrated when both exist); duplicate adapters merge weights.
+    let shares: Vec<(GpuDeviceSelector, Option<f64>)> = if devices.is_empty() {
+        vec![(GpuDeviceSelector::Dual, None)]
     } else {
-        let mut picked: Vec<usize> = Vec::new();
-        for selector in devices {
-            if *selector == GpuDeviceSelector::Dual {
-                for index in dual_adapter_indices(&infos) {
-                    if !picked.contains(&index) {
-                        picked.push(index);
-                    }
-                }
-                continue;
-            }
-            let (index, warning) = resolve_adapter_index(&infos, selector);
-            if let Some(warning) = warning {
-                warnings.push(warning);
-            }
-            if let Some(index) = index {
-                if !picked.contains(&index) {
-                    picked.push(index);
-                }
-            }
-        }
-        picked
+        devices.to_vec()
     };
-    if indices.is_empty() {
+    let mut picked: Vec<(usize, f64)> = Vec::new();
+    let add_share = |picked: &mut Vec<(usize, f64)>, index: usize, weight: f64| {
+        if let Some(existing) = picked.iter_mut().find(|(i, _)| *i == index) {
+            existing.1 += weight;
+        } else {
+            picked.push((index, weight));
+        }
+    };
+    for (selector, weight) in &shares {
+        if *selector == GpuDeviceSelector::Dual {
+            // Preset over the dual adapter pair, scaled by the
+            // share's own weight when one was given.
+            let scale = weight.map(|w| w / 100.0).unwrap_or(1.0);
+            for index in dual_adapter_indices(&infos) {
+                let w = dual_preset_weight(infos[index].kind) * scale;
+                add_share(&mut picked, index, w);
+            }
+            continue;
+        }
+        let (index, warning) = resolve_adapter_index(&infos, selector);
+        if let Some(warning) = warning {
+            warnings.push(warning);
+        }
+        if let Some(index) = index {
+            // Unweighted shares use estimated throughput, scaled onto
+            // the preset's percent scale so mixed lists stay sane.
+            let w = weight
+                .unwrap_or_else(|| infos[index].kind.estimated_weight() * DUAL_PRESET_DGPU_WEIGHT);
+            add_share(&mut picked, index, w);
+        }
+    }
+    if picked.is_empty() {
         anyhow::bail!("no usable GPU adapter");
     }
+    let indices: Vec<usize> = picked.iter().map(|(index, _)| *index).collect();
     // One device, or too little work to split: plain single-device run.
     if indices.len() == 1 || tri_count < 512 {
         let index = indices[0];
@@ -364,10 +427,7 @@ fn compute_visibility_gpu_distributed(
             (!warnings.is_empty()).then(|| warnings.join("; ")),
         ));
     }
-    let weights: Vec<f64> = indices
-        .iter()
-        .map(|&index| infos[index].kind.estimated_weight())
-        .collect();
+    let weights: Vec<f64> = picked.iter().map(|(_, weight)| *weight).collect();
     let ranges = split_ranges(tri_count, &weights);
     let chunks: Vec<(usize, std::ops::Range<usize>)> = indices
         .iter()

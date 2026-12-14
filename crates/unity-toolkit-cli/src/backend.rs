@@ -19,9 +19,13 @@
 //! A `gpu` chip may name a device after a colon: `gpu:igpu` runs the
 //! feature on integrated graphics (background compute while the
 //! discrete GPU renders), `gpu:dgpu` pins it to the discrete GPU,
-//! `gpu:dual` splits independent work across both, and `gpu:<index>`
-//! or `gpu:name:<substring>` pick one enumerated adapter. The primary
-//! rendering device is chosen separately with `--gpu-device`.
+//! and `gpu:<index>` or `gpu:name:<substring>` pick one enumerated
+//! adapter. `gpu:dual` is a ratio preset, not a separate mechanism:
+//! it is shorthand for `gpu:dgpu@74+gpu:igpu@26` and expands into
+//! those plain shares at parse time (scaled by any weight on the
+//! preset, so `gpu:dual@50+cpu@50` means
+//! `gpu:dgpu@37+gpu:igpu@13+cpu@50`). The primary rendering device
+//! is chosen separately with `--gpu-device`.
 //!
 //! Every feature defaults to [`Backend::Auto`]. A requested backend that
 //! this build or machine cannot run never crashes the program: it falls
@@ -145,10 +149,20 @@ pub struct BackendConfig {
     /// Primary rendering device (`--gpu-device`); `auto` is the
     /// discrete GPU when present.
     pub gpu_device: unity_render_gpu::GpuDeviceSelector,
-    /// Per-feature GPU device from `--backend <feature>=gpu:<device>`.
+    /// Per-feature primary GPU device from
+    /// `--backend <feature>=gpu:<device>` (the largest gpu share's
+    /// device; `gpu:dual` therefore reports the discrete GPU).
     pub hidden_mesh_device: Option<unity_render_gpu::GpuDeviceSelector>,
     pub texture_sr_device: Option<unity_render_gpu::GpuDeviceSelector>,
     pub skinning_device: Option<unity_render_gpu::GpuDeviceSelector>,
+    /// Per-feature weighted GPU device shares, in flag order. The
+    /// `gpu:dual` preset lands here already expanded:
+    /// `[(Discrete, 0.74), (Integrated, 0.26)]` for a lone
+    /// `gpu:dual`, exactly as if `gpu:dgpu@74+gpu:igpu@26` (scaled)
+    /// had been written. Empty when no gpu share named a device.
+    pub hidden_mesh_device_shares: Vec<(unity_render_gpu::GpuDeviceSelector, f32)>,
+    pub texture_sr_device_shares: Vec<(unity_render_gpu::GpuDeviceSelector, f32)>,
+    pub skinning_device_shares: Vec<(unity_render_gpu::GpuDeviceSelector, f32)>,
     /// Per-feature chip shares (`gpu@70+npu@30`); `None` = the single
     /// chip in the fields above carries all the work.
     pub hidden_mesh_assignment: Option<unity_scene::matmul::Assignment>,
@@ -201,6 +215,31 @@ impl BackendConfig {
             BackendFeature::HiddenMesh => self.hidden_mesh_device = device,
             BackendFeature::TextureSr => self.texture_sr_device = device,
             BackendFeature::Skinning => self.skinning_device = device,
+        }
+    }
+
+    /// Weighted GPU device shares for a feature (dual preset already
+    /// expanded; see the `*_device_shares` fields).
+    pub fn device_shares(
+        &self,
+        feature: BackendFeature,
+    ) -> &[(unity_render_gpu::GpuDeviceSelector, f32)] {
+        match feature {
+            BackendFeature::HiddenMesh => &self.hidden_mesh_device_shares,
+            BackendFeature::TextureSr => &self.texture_sr_device_shares,
+            BackendFeature::Skinning => &self.skinning_device_shares,
+        }
+    }
+
+    fn set_device_shares(
+        &mut self,
+        feature: BackendFeature,
+        shares: Vec<(unity_render_gpu::GpuDeviceSelector, f32)>,
+    ) {
+        match feature {
+            BackendFeature::HiddenMesh => self.hidden_mesh_device_shares = shares,
+            BackendFeature::TextureSr => self.texture_sr_device_shares = shares,
+            BackendFeature::Skinning => self.skinning_device_shares = shares,
         }
     }
 
@@ -259,8 +298,14 @@ impl BackendConfig {
                 )
             })?;
             // Shares: `gpu@70+npu@30`, each optionally `gpu:<device>@70`.
+            // `gpu:dual` is the dgpu@74+igpu@26 ratio preset and is
+            // expanded into those plain shares here, so everything
+            // downstream (primary chip, device shares, assignment)
+            // only ever sees explicit proportions.
             let mut primary: Option<(Backend, Option<String>, f32)> = None;
-            let mut device_name: Option<String> = None;
+            let mut device_shares: Vec<(unity_render_gpu::GpuDeviceSelector, f32)> = Vec::new();
+            let mut expanded_shares: Vec<String> = Vec::new();
+            let mut expanded_dual = false;
             for share in backend_name.split('+') {
                 let (chip_device, weight) = match share.split_once('@') {
                     Some((cd, w)) => (
@@ -280,7 +325,8 @@ impl BackendConfig {
                 let backend = Backend::from_name(chip_name).ok_or_else(|| {
                     format!(
                         "unknown --backend chip {backend_name:?} for {}: use auto, cpu, gpu, npu or tensor, \
-                         optionally gpu:igpu, gpu:dgpu or gpu:dual, with shares like gpu@70+npu@30",
+                         optionally gpu:igpu, gpu:dgpu or gpu:dual (the dgpu@74+igpu@26 \
+                         ratio preset), with shares like gpu@70+npu@30",
                         feature.as_str()
                     )
                 })?;
@@ -291,33 +337,75 @@ impl BackendConfig {
                         feature.as_str()
                     ));
                 }
-                if backend == Backend::Gpu && device_name.is_none() {
-                    device_name = device.clone();
-                }
-                if primary
-                    .as_ref()
-                    .map(|(_, _, w)| weight > *w)
-                    .unwrap_or(true)
-                {
-                    primary = Some((backend, device, weight));
+                // Expand the dual ratio preset into plain shares.
+                let sub_shares: Vec<(Option<String>, f32)> = if backend == Backend::Gpu
+                    && matches!(
+                        device
+                            .as_deref()
+                            .map(|d| d.trim().to_ascii_lowercase())
+                            .as_deref(),
+                        Some("dual" | "both" | "all")
+                    ) {
+                    expanded_dual = true;
+                    let total = unity_scene::matmul::DUAL_PRESET_DGPU_WEIGHT
+                        + unity_scene::matmul::DUAL_PRESET_IGPU_WEIGHT;
+                    vec![
+                        (
+                            Some("dgpu".to_string()),
+                            weight * unity_scene::matmul::DUAL_PRESET_DGPU_WEIGHT / total,
+                        ),
+                        (
+                            Some("igpu".to_string()),
+                            weight * unity_scene::matmul::DUAL_PRESET_IGPU_WEIGHT / total,
+                        ),
+                    ]
+                } else {
+                    vec![(device, weight)]
+                };
+                for (device, weight) in sub_shares {
+                    expanded_shares.push(match &device {
+                        Some(d) => format!("{chip_name}:{d}@{weight}"),
+                        None => format!("{chip_name}@{weight}"),
+                    });
+                    if backend == Backend::Gpu {
+                        if let Some(d) = &device {
+                            device_shares
+                                .push((unity_render_gpu::GpuDeviceSelector::parse(d), weight));
+                        }
+                    }
+                    if primary
+                        .as_ref()
+                        .map(|(_, _, w)| weight > *w)
+                        .unwrap_or(true)
+                    {
+                        primary = Some((backend, device, weight));
+                    }
                 }
             }
             let (backend, _, _) = primary.expect("at least one share");
             config.set(feature, backend);
+            // Primary device: the largest gpu device share's device
+            // (the discrete GPU for the dual preset).
             config.set_device(
                 feature,
-                device_name.map(|d| unity_render_gpu::GpuDeviceSelector::parse(&d)),
+                device_shares
+                    .iter()
+                    .max_by(|a, b| a.1.total_cmp(&b.1))
+                    .map(|(selector, _)| selector.clone()),
             );
+            config.set_device_shares(feature, device_shares);
             // Keep explicit shares only when they say more than the
             // single primary chip (a lone `gpu@100` is just `gpu`).
-            let assignment = if backend_name.contains('+') || backend_name.contains('@') {
-                Some(
-                    unity_scene::matmul::Assignment::parse(backend_name)
-                        .map_err(|e| format!("bad --backend {value:?}: {e}"))?,
-                )
-            } else {
-                None
-            };
+            // An expanded dual preset always counts: it is two shares.
+            let assignment =
+                if backend_name.contains('+') || backend_name.contains('@') || expanded_dual {
+                    Some(
+                        unity_scene::matmul::Assignment::parse(&expanded_shares.join("+"))
+                            .map_err(|e| format!("bad --backend {value:?}: {e}"))?,
+                    )
+                } else {
+                    None
+                };
             config.set_assignment(feature, assignment);
         }
         Ok(config)
@@ -434,12 +522,47 @@ impl unity_scene::matmul::AssignedWork for HiddenMeshWork<'_> {
     }
 }
 
-/// GPU devices hidden-mesh work is assigned to: empty means dual
-/// (split across discrete + integrated when both exist).
+/// GPU devices hidden-mesh work is assigned to: empty means the
+/// dual ratio preset (`gpu:dgpu@74+gpu:igpu@26`). A `gpu:dual` flag
+/// lands here already expanded to `[Discrete, Integrated]`.
 #[cfg(feature = "hidden-mesh-close")]
 pub fn hidden_mesh_devices(config: &BackendConfig) -> Vec<unity_render_gpu::GpuDeviceSelector> {
+    if !config.hidden_mesh_device_shares.is_empty() {
+        return config
+            .hidden_mesh_device_shares
+            .iter()
+            .map(|(selector, _)| selector.clone())
+            .collect();
+    }
     match &config.hidden_mesh_device {
         Some(device) => vec![device.clone()],
+        None => Vec::new(),
+    }
+}
+
+/// Weighted GPU device shares for hidden-mesh work, for
+/// `close_hidden_mesh_with_weighted_devices`. Empty means the dual
+/// ratio preset; a `gpu:dual` flag is already expanded to
+/// `[(Discrete, 0.74), (Integrated, 0.26)]`.
+#[cfg(feature = "hidden-mesh-close")]
+pub fn hidden_mesh_device_shares(
+    config: &BackendConfig,
+) -> Vec<(unity_render_gpu::GpuDeviceSelector, f64)> {
+    if !config.hidden_mesh_device_shares.is_empty() {
+        return config
+            .hidden_mesh_device_shares
+            .iter()
+            .map(|(selector, weight)| (selector.clone(), *weight as f64))
+            .collect();
+    }
+    match &config.hidden_mesh_device {
+        // A manually-set Dual selector is the same preset.
+        Some(unity_render_gpu::GpuDeviceSelector::Dual) => {
+            unity_render_gpu::GpuDeviceSelector::dual_preset_shares()
+                .into_iter()
+                .collect()
+        }
+        Some(device) => vec![(device.clone(), 100.0)],
         None => Vec::new(),
     }
 }
@@ -553,7 +676,48 @@ mod tests {
             config.hidden_mesh_device,
             Some(GpuDeviceSelector::Integrated)
         );
-        assert_eq!(config.skinning_device, Some(GpuDeviceSelector::Dual));
+        // `gpu:dual` is the dgpu@74+igpu@26 ratio preset: it expands
+        // at parse time, so the primary device is the discrete GPU
+        // and the shares carry the preset proportions.
+        assert_eq!(config.skinning_device, Some(GpuDeviceSelector::Discrete));
+        assert_eq!(
+            config.skinning_device_shares,
+            vec![
+                (GpuDeviceSelector::Discrete, 0.74),
+                (GpuDeviceSelector::Integrated, 0.26)
+            ]
+        );
+        let a = config.assignment(BackendFeature::Skinning);
+        assert_eq!(a.split_ranges(100)[0].1, 0..74);
+        assert_eq!(a.split_ranges(100)[1].1, 74..100);
+        // The preset scales with its own weight and composes with
+        // other chips exactly like the explicit form.
+        let preset = parse(&["skinning=gpu:dual@50+cpu@50"]).unwrap();
+        assert_eq!(
+            preset.skinning_device_shares,
+            vec![
+                (GpuDeviceSelector::Discrete, 37.0),
+                (GpuDeviceSelector::Integrated, 13.0)
+            ]
+        );
+        let explicit = parse(&["skinning=gpu:dgpu@37+gpu:igpu@13+cpu@50"]).unwrap();
+        assert_eq!(
+            preset.assignment(BackendFeature::Skinning),
+            explicit.assignment(BackendFeature::Skinning)
+        );
+        assert_eq!(
+            preset.skinning_device_shares,
+            explicit.skinning_device_shares
+        );
+        // Preset constants agree across crates.
+        assert_eq!(
+            unity_scene::matmul::DUAL_PRESET_DGPU_WEIGHT as f64,
+            unity_render_gpu::DUAL_PRESET_DGPU_WEIGHT
+        );
+        assert_eq!(
+            unity_scene::matmul::DUAL_PRESET_IGPU_WEIGHT as f64,
+            unity_render_gpu::DUAL_PRESET_IGPU_WEIGHT
+        );
         assert_eq!(
             config.texture_sr_device,
             Some(GpuDeviceSelector::Name("5080".to_string()))
