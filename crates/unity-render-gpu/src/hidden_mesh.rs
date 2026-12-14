@@ -1,0 +1,459 @@
+//! GPU backend for hidden-mesh closing, plus backend selection.
+//!
+//! The visibility determination (escape rays per triangle against every
+//! occluder triangle) is embarrassingly parallel: each triangle's verdict
+//! is independent, with early exit on the first escaping ray. For large
+//! avatars (tens of thousands of triangles against a similar occluder
+//! count) a wgpu compute pass is much faster than the CPU loop; for small
+//! meshes the CPU wins because device creation, upload and readback
+//! dominate. [`HiddenMeshBackend::Auto`] picks by problem size.
+//!
+//! # Why not the NPU?
+//!
+//! NPUs (Apple Neural Engine, Intel/AMD AI engines, Qualcomm Hexagon) are
+//! built for dense tensor math: fixed-shape matrix multiply-accumulate for
+//! ML inference, reached through CoreML / DirectML / ONNX Runtime. Ray
+//! casting is the opposite shape of work — irregular branching, data-
+//! dependent early exit, pointer-chasing over triangle lists — and none of
+//! those runtimes expose a general compute kernel an NPU would run this
+//! on. Reformulating visibility as a dense tensor problem would waste
+//! more time padding and transferring than it saves. So
+//! [`HiddenMeshBackend::Npu`] exists as an explicit option for API
+//! completeness, but it honestly falls back to the CPU with a warning in
+//! the outcome; it never pretends to run on an NPU. If a future runtime
+//! exposes suitable kernels, this is the seam to implement it behind.
+
+use anyhow::{Context, Result};
+use unity_render_core::lightweight::{
+    close_hidden_mesh, close_hidden_mesh_with_visibility, compute_hidden_mesh_visibility_cpu,
+    hidden_mesh_visibility_problem, HiddenMeshCloseOptions, HiddenMeshCloseStats,
+    HiddenMeshVisibilityProblem,
+};
+use unity_render_core::model::RenderMesh;
+use wgpu::util::DeviceExt;
+
+/// Which engine runs the visibility determination.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HiddenMeshBackend {
+    /// The CPU loop in `unity-render-core`.
+    Cpu,
+    /// A wgpu compute pass; falls back to the CPU (with a warning in the
+    /// outcome) when no usable adapter exists.
+    Gpu,
+    /// GPU for large problems, CPU for small ones (see module docs).
+    #[default]
+    Auto,
+    /// Requested NPU execution. Not viable for ray casting (see module
+    /// docs): falls back to the CPU with a warning, never faked.
+    Npu,
+}
+
+/// What a backend run did, including any fallback that happened.
+#[derive(Debug, Clone)]
+pub struct HiddenMeshBackendOutcome {
+    pub stats: HiddenMeshCloseStats,
+    /// The backend that actually ran (`Cpu` or `Gpu`).
+    pub backend_used: HiddenMeshBackend,
+    /// Set when the requested backend fell back, saying why.
+    pub warning: Option<String>,
+}
+
+/// Problem size (target triangles × occluder triangles) above which
+/// [`HiddenMeshBackend::Auto`] chooses the GPU. Below it, upload/readback
+/// and device setup cost more than the CPU loop saves.
+const AUTO_GPU_MIN_WORK: u64 = 4_000_000;
+
+/// Close hidden triangles of `mesh` (see
+/// `unity_render_core::lightweight::close_hidden_mesh`) with the chosen
+/// backend for the visibility determination. Margin dilation, boundary
+/// capping and vertex compaction always run on the CPU; only the ray
+/// casting moves.
+pub fn close_hidden_mesh_with_backend(
+    mesh: &mut RenderMesh,
+    occluders: &[&RenderMesh],
+    options: HiddenMeshCloseOptions,
+    backend: HiddenMeshBackend,
+) -> HiddenMeshBackendOutcome {
+    let problem = hidden_mesh_visibility_problem(mesh, occluders, options);
+    let work = problem.target_triangles.len() as u64 * problem.occluder_triangles.len() as u64;
+    let want_gpu = match backend {
+        HiddenMeshBackend::Cpu => false,
+        HiddenMeshBackend::Gpu => true,
+        HiddenMeshBackend::Auto => work >= AUTO_GPU_MIN_WORK,
+        HiddenMeshBackend::Npu => false,
+    };
+    if backend == HiddenMeshBackend::Npu {
+        let stats = close_hidden_mesh(mesh, occluders, options);
+        return HiddenMeshBackendOutcome {
+            stats,
+            backend_used: HiddenMeshBackend::Cpu,
+            warning: Some(
+                "NPU backend is not viable for irregular ray casting (NPUs run dense \
+                 tensor inference via CoreML/DirectML/ONNX, with no general compute \
+                 kernel for this); ran on CPU instead"
+                    .to_string(),
+            ),
+        };
+    }
+    if want_gpu {
+        match compute_visibility_gpu(&problem) {
+            Ok(visible) => {
+                let stats = close_hidden_mesh_with_visibility(mesh, occluders, options, &visible);
+                return HiddenMeshBackendOutcome {
+                    stats,
+                    backend_used: HiddenMeshBackend::Gpu,
+                    warning: None,
+                };
+            }
+            Err(e) => {
+                let visible = compute_hidden_mesh_visibility_cpu(&problem);
+                let stats = close_hidden_mesh_with_visibility(mesh, occluders, options, &visible);
+                return HiddenMeshBackendOutcome {
+                    stats,
+                    backend_used: HiddenMeshBackend::Cpu,
+                    warning: Some(format!("GPU backend unavailable ({e:#}); ran on CPU")),
+                };
+            }
+        }
+    }
+    let stats = close_hidden_mesh(mesh, occluders, options);
+    HiddenMeshBackendOutcome {
+        stats,
+        backend_used: HiddenMeshBackend::Cpu,
+        warning: None,
+    }
+}
+
+const SHADER: &str = r#"
+struct Params {
+    tri_count: u32,
+    occ_count: u32,
+    dir_count: u32,
+    self_occluder: i32,
+    epsilon: f32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
+}
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> target_pos: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> target_tris: array<vec4<u32>>;
+@group(0) @binding(3) var<storage, read> occ_pos: array<vec4<f32>>;
+@group(0) @binding(4) var<storage, read> occ_tags: array<vec2<u32>>;
+@group(0) @binding(5) var<storage, read> dirs: array<vec4<f32>>;
+@group(0) @binding(6) var<storage, read_write> visible_out: array<u32>;
+
+fn ray_hits(origin: vec3<f32>, dir: vec3<f32>, a: vec3<f32>, b: vec3<f32>, c: vec3<f32>) -> bool {
+    let e1 = b - a;
+    let e2 = c - a;
+    let p = cross(dir, e2);
+    let det = dot(e1, p);
+    if (abs(det) < 1e-12) { return false; }
+    let inv = 1.0 / det;
+    let t = origin - a;
+    let u = dot(t, p) * inv;
+    if (u < 0.0 || u > 1.0) { return false; }
+    let q = cross(t, e1);
+    let v = dot(dir, q) * inv;
+    if (v < 0.0 || u + v > 1.0) { return false; }
+    return dot(e2, q) * inv > 0.0;
+}
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let ti = gid.x;
+    if (ti >= params.tri_count) { return; }
+    let tri = target_tris[ti];
+    let a = target_pos[tri.x].xyz;
+    let b = target_pos[tri.y].xyz;
+    let c = target_pos[tri.z].xyz;
+    let centroid = (a + b + c) / 3.0;
+    var samples: array<vec3<f32>, 4>;
+    samples[0] = centroid;
+    samples[1] = (a * 2.0 + centroid) / 3.0;
+    samples[2] = (b * 2.0 + centroid) / 3.0;
+    samples[3] = (c * 2.0 + centroid) / 3.0;
+    var visible = 0u;
+    for (var s = 0u; s < 4u && visible == 0u; s++) {
+        for (var d = 0u; d < params.dir_count && visible == 0u; d++) {
+            let dir = dirs[d].xyz;
+            let origin = samples[s] + dir * params.epsilon;
+            var blocked = false;
+            for (var o = 0u; o < params.occ_count; o++) {
+                let tag = occ_tags[o];
+                if (params.self_occluder >= 0 && i32(tag.x) == params.self_occluder && tag.y == ti) {
+                    continue;
+                }
+                if (ray_hits(origin, dir,
+                        occ_pos[o * 3u].xyz, occ_pos[o * 3u + 1u].xyz, occ_pos[o * 3u + 2u].xyz)) {
+                    blocked = true;
+                    break;
+                }
+            }
+            if (!blocked) { visible = 1u; }
+        }
+    }
+    visible_out[ti] = visible;
+}
+"#;
+
+/// Run the visibility determination on the GPU. Brute force over occluder
+/// triangles with early exit, mirroring the CPU semantics exactly (same
+/// sample points, directions, epsilon and self-occlusion exemption).
+fn compute_visibility_gpu(problem: &HiddenMeshVisibilityProblem) -> Result<Vec<bool>> {
+    let tri_count = problem.target_triangles.len();
+    if tri_count == 0 {
+        return Ok(Vec::new());
+    }
+    let instance =
+        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        compatible_surface: None,
+        force_fallback_adapter: false,
+        ..Default::default()
+    }))
+    .map_err(|e| anyhow::anyhow!("no usable GPU adapter: {e}"))?;
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: Some("hidden-mesh-close"),
+        required_features: wgpu::Features::empty(),
+        required_limits: adapter.limits(),
+        ..Default::default()
+    }))
+    .context("request GPU device")?;
+
+    let vec4s = |pts: &[[f32; 3]]| -> Vec<[f32; 4]> {
+        pts.iter().map(|p| [p[0], p[1], p[2], 0.0]).collect()
+    };
+    let target_pos = vec4s(&problem.target_positions);
+    let target_tris: Vec<[u32; 4]> = problem
+        .target_triangles
+        .iter()
+        .map(|t| [t[0], t[1], t[2], 0])
+        .collect();
+    let occ_flat: Vec<[f32; 3]> = problem
+        .occluder_triangles
+        .iter()
+        .flat_map(|t| t.iter().copied())
+        .collect();
+    let occ_pos = vec4s(&occ_flat);
+    let occ_tags: Vec<[u32; 2]> = problem
+        .occluder_tags
+        .iter()
+        .map(|&(oi, ti)| [oi as u32, ti as u32])
+        .collect();
+    let dirs = vec4s(&problem.directions);
+    // Storage buffers must be non-empty; pad with one dummy element.
+    let occ_pos = if occ_pos.is_empty() {
+        vec![[0.0; 4]]
+    } else {
+        occ_pos
+    };
+    let occ_tags = if occ_tags.is_empty() {
+        vec![[0; 2]]
+    } else {
+        occ_tags
+    };
+    let params: [u32; 8] = [
+        tri_count as u32,
+        problem.occluder_triangles.len() as u32,
+        problem.directions.len() as u32,
+        problem.self_occluder.map(|i| i as u32).unwrap_or(u32::MAX),
+        problem.epsilon.to_bits(),
+        0,
+        0,
+        0,
+    ];
+
+    let storage = |label: &str, bytes: &[u8]| {
+        device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some(label),
+            contents: bytes,
+            usage: wgpu::BufferUsages::STORAGE,
+        })
+    };
+    let params_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("hidden-mesh-params"),
+        contents: bytemuck::cast_slice(&params),
+        usage: wgpu::BufferUsages::UNIFORM,
+    });
+    let target_pos_buf = storage("hidden-mesh-target-pos", bytemuck::cast_slice(&target_pos));
+    let target_tris_buf = storage(
+        "hidden-mesh-target-tris",
+        bytemuck::cast_slice(&target_tris),
+    );
+    let occ_pos_buf = storage("hidden-mesh-occ-pos", bytemuck::cast_slice(&occ_pos));
+    let occ_tags_buf = storage("hidden-mesh-occ-tags", bytemuck::cast_slice(&occ_tags));
+    let dirs_buf = storage("hidden-mesh-dirs", bytemuck::cast_slice(&dirs));
+    let out_size = (tri_count * 4) as u64;
+    let out_buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("hidden-mesh-visible"),
+        size: out_size,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    });
+    let staging = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("hidden-mesh-readback"),
+        size: out_size,
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("hidden-mesh-close"),
+        source: wgpu::ShaderSource::Wgsl(SHADER.into()),
+    });
+    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some("hidden-mesh-close"),
+        layout: None,
+        module: &module,
+        entry_point: Some("main"),
+        compilation_options: Default::default(),
+        cache: None,
+    });
+    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("hidden-mesh-close"),
+        layout: &pipeline.get_bind_group_layout(0),
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: params_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: target_pos_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: target_tris_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: occ_pos_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: occ_tags_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: dirs_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 6,
+                resource: out_buf.as_entire_binding(),
+            },
+        ],
+    });
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("hidden-mesh-close"),
+    });
+    {
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("hidden-mesh-close"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &bind_group, &[]);
+        pass.dispatch_workgroups((tri_count as u32).div_ceil(64), 1, 1);
+    }
+    encoder.copy_buffer_to_buffer(&out_buf, 0, &staging, 0, out_size);
+    queue.submit([encoder.finish()]);
+    let slice = staging.slice(..);
+    let (tx, rx) = std::sync::mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |r| {
+        let _ = tx.send(r);
+    });
+    device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .map_err(|e| anyhow::anyhow!("GPU poll failed: {e:?}"))?;
+    rx.recv()
+        .context("GPU readback channel closed")?
+        .map_err(|e| anyhow::anyhow!("GPU readback map failed: {e:?}"))?;
+    let data = slice
+        .get_mapped_range()
+        .map_err(|e| anyhow::anyhow!("GPU mapped range failed: {e:?}"))?;
+    let flags: &[u32] = bytemuck::cast_slice(&data);
+    Ok(flags.iter().map(|&f| f != 0).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use unity_render_core::model::SubMesh;
+
+    fn box_mesh(half: f32) -> RenderMesh {
+        let p: [[f32; 3]; 8] = [
+            [-half, -half, -half],
+            [half, -half, -half],
+            [half, half, -half],
+            [-half, half, -half],
+            [-half, -half, half],
+            [half, -half, half],
+            [half, half, half],
+            [-half, half, half],
+        ];
+        let idx: [u32; 36] = [
+            0, 1, 2, 0, 2, 3, 4, 6, 5, 4, 7, 6, 0, 4, 5, 0, 5, 1, 2, 6, 7, 2, 7, 3, 0, 3, 7, 0, 7,
+            4, 1, 5, 6, 1, 6, 2,
+        ];
+        let mut vertex_data = Vec::new();
+        for v in p {
+            vertex_data
+                .extend_from_slice(&[v[0], v[1], v[2], 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0]);
+        }
+        RenderMesh {
+            vertex_count: 8,
+            vertex_data,
+            indices: idx.to_vec(),
+            submeshes: vec![SubMesh {
+                index_start: 0,
+                index_count: 36,
+                material: 0,
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn gpu_visibility_matches_cpu_when_adapter_exists() {
+        let outer = box_mesh(2.0);
+        let inner = box_mesh(0.5);
+        let options = HiddenMeshCloseOptions::default();
+        let problem = hidden_mesh_visibility_problem(&inner, &[&outer], options);
+        let cpu = compute_hidden_mesh_visibility_cpu(&problem);
+        match compute_visibility_gpu(&problem) {
+            Ok(gpu) => assert_eq!(gpu, cpu, "GPU/CPU visibility parity"),
+            Err(e) => eprintln!("skipping GPU parity test, no adapter: {e:#}"),
+        }
+    }
+
+    #[test]
+    fn npu_backend_falls_back_to_cpu_with_warning() {
+        let outer = box_mesh(2.0);
+        let mut inner = box_mesh(0.5);
+        let outcome = close_hidden_mesh_with_backend(
+            &mut inner,
+            &[&outer],
+            HiddenMeshCloseOptions::default(),
+            HiddenMeshBackend::Npu,
+        );
+        assert_eq!(outcome.backend_used, HiddenMeshBackend::Cpu);
+        assert!(outcome.warning.is_some());
+        assert_eq!(outcome.stats.triangles_after, 0);
+    }
+
+    #[test]
+    fn auto_backend_small_problem_uses_cpu() {
+        let outer = box_mesh(2.0);
+        let mut inner = box_mesh(0.5);
+        let outcome = close_hidden_mesh_with_backend(
+            &mut inner,
+            &[&outer],
+            HiddenMeshCloseOptions::default(),
+            HiddenMeshBackend::Auto,
+        );
+        assert_eq!(outcome.backend_used, HiddenMeshBackend::Cpu);
+        assert_eq!(outcome.stats.triangles_removed, 12);
+    }
+}

@@ -60,6 +60,148 @@ pub struct HiddenMeshCloseStats {
 
 type Tri = [u32; 3];
 
+/// Everything a visibility determination needs, in world space. Split out
+/// from [`close_hidden_mesh`] so another engine (the GPU compute backend
+/// in `unity-render-gpu`) can run the ray casting with identical
+/// semantics and hand the verdicts back to
+/// [`close_hidden_mesh_with_visibility`]; margin dilation, capping and
+/// compaction stay here.
+#[derive(Debug, Clone)]
+pub struct HiddenMeshVisibilityProblem {
+    /// Target mesh vertex positions, world space.
+    pub target_positions: Vec<[f32; 3]>,
+    /// Target triangles (indices into `target_positions`).
+    pub target_triangles: Vec<Tri>,
+    /// Occluder triangles, world space.
+    pub occluder_triangles: Vec<[[f32; 3]; 3]>,
+    /// `(occluder index, triangle index)` per occluder triangle, so a
+    /// triangle never counts as occluding itself.
+    pub occluder_tags: Vec<(usize, usize)>,
+    /// Index into the occluders that is the target mesh itself, if the
+    /// caller included it.
+    pub self_occluder: Option<usize>,
+    /// Escape-ray directions (Fibonacci sphere).
+    pub directions: Vec<[f32; 3]>,
+    /// Ray origin offset along the escape direction.
+    pub epsilon: f32,
+}
+
+/// Build the [`HiddenMeshVisibilityProblem`] for `mesh` occluded by
+/// `occluders` (which may include `mesh` itself).
+pub fn hidden_mesh_visibility_problem(
+    mesh: &RenderMesh,
+    occluders: &[&RenderMesh],
+    options: HiddenMeshCloseOptions,
+) -> HiddenMeshVisibilityProblem {
+    let self_index = occluders.iter().position(|m| std::ptr::eq(*m, mesh));
+    visibility_problem_inner(mesh, occluders, options, self_index)
+}
+
+fn visibility_problem_inner(
+    mesh: &RenderMesh,
+    occluders: &[&RenderMesh],
+    options: HiddenMeshCloseOptions,
+    self_index: Option<usize>,
+) -> HiddenMeshVisibilityProblem {
+    let pos = positions(mesh);
+    let mut occluder_triangles = Vec::new();
+    let mut occluder_tags = Vec::new();
+    for (oi, occ_mesh) in occluders.iter().enumerate() {
+        let opos = positions(occ_mesh);
+        for (ti, t) in triangles(occ_mesh).iter().enumerate() {
+            occluder_triangles.push([
+                opos[t[0] as usize],
+                opos[t[1] as usize],
+                opos[t[2] as usize],
+            ]);
+            occluder_tags.push((oi, ti));
+        }
+    }
+    let (centre, radius) = if pos.is_empty() {
+        ([0.0; 3], 0.01)
+    } else {
+        let sum = pos.iter().fold([0.0f32; 3], |a, p| add(a, *p));
+        let centre = [
+            sum[0] / pos.len() as f32,
+            sum[1] / pos.len() as f32,
+            sum[2] / pos.len() as f32,
+        ];
+        let radius = pos
+            .iter()
+            .map(|p| length(sub(*p, centre)))
+            .fold(0.01f32, f32::max);
+        (centre, radius)
+    };
+    let _ = centre;
+    HiddenMeshVisibilityProblem {
+        target_positions: pos,
+        target_triangles: triangles(mesh),
+        occluder_triangles,
+        occluder_tags,
+        self_occluder: self_index,
+        directions: fibonacci_directions(options.directions),
+        epsilon: radius * options.epsilon_scale.max(0.0),
+    }
+}
+
+/// CPU visibility determination: any sample point with any escaping ray
+/// keeps the triangle. This is the reference semantics every backend
+/// must match.
+pub fn compute_hidden_mesh_visibility_cpu(problem: &HiddenMeshVisibilityProblem) -> Vec<bool> {
+    let pos = &problem.target_positions;
+    problem
+        .target_triangles
+        .iter()
+        .enumerate()
+        .map(|(ti, t)| {
+            let [a, b, c] = [pos[t[0] as usize], pos[t[1] as usize], pos[t[2] as usize]];
+            let centroid = [
+                (a[0] + b[0] + c[0]) / 3.0,
+                (a[1] + b[1] + c[1]) / 3.0,
+                (a[2] + b[2] + c[2]) / 3.0,
+            ];
+            let samples = [
+                centroid,
+                [
+                    (a[0] * 2.0 + centroid[0]) / 3.0,
+                    (a[1] * 2.0 + centroid[1]) / 3.0,
+                    (a[2] * 2.0 + centroid[2]) / 3.0,
+                ],
+                [
+                    (b[0] * 2.0 + centroid[0]) / 3.0,
+                    (b[1] * 2.0 + centroid[1]) / 3.0,
+                    (b[2] * 2.0 + centroid[2]) / 3.0,
+                ],
+                [
+                    (c[0] * 2.0 + centroid[0]) / 3.0,
+                    (c[1] * 2.0 + centroid[1]) / 3.0,
+                    (c[2] * 2.0 + centroid[2]) / 3.0,
+                ],
+            ];
+            samples.iter().any(|sample| {
+                problem.directions.iter().any(|dir| {
+                    let origin = add(
+                        *sample,
+                        [
+                            dir[0] * problem.epsilon,
+                            dir[1] * problem.epsilon,
+                            dir[2] * problem.epsilon,
+                        ],
+                    );
+                    !problem
+                        .occluder_triangles
+                        .iter()
+                        .zip(&problem.occluder_tags)
+                        .any(|(otri, &(oi, oti))| {
+                            !(Some(oi) == problem.self_occluder && oti == ti)
+                                && ray_hits(origin, *dir, *otri)
+                        })
+                })
+            })
+        })
+        .collect()
+}
+
 fn positions(mesh: &RenderMesh) -> Vec<[f32; 3]> {
     mesh.vertex_data
         .as_chunks::<11>()
@@ -124,7 +266,21 @@ pub fn close_hidden_mesh(
     options: HiddenMeshCloseOptions,
 ) -> HiddenMeshCloseStats {
     let self_index = occluders.iter().position(|m| std::ptr::eq(*m, mesh));
-    close_hidden_mesh_inner(mesh, occluders, options, self_index)
+    close_hidden_mesh_inner(mesh, occluders, options, self_index, None)
+}
+
+/// [`close_hidden_mesh`] with visibility verdicts computed elsewhere
+/// (e.g. the GPU backend), one per target triangle in
+/// [`HiddenMeshVisibilityProblem::target_triangles`] order. A length
+/// mismatch falls back to the CPU determination.
+pub fn close_hidden_mesh_with_visibility(
+    mesh: &mut RenderMesh,
+    occluders: &[&RenderMesh],
+    options: HiddenMeshCloseOptions,
+    visible: &[bool],
+) -> HiddenMeshCloseStats {
+    let self_index = occluders.iter().position(|m| std::ptr::eq(*m, mesh));
+    close_hidden_mesh_inner(mesh, occluders, options, self_index, Some(visible))
 }
 
 fn close_hidden_mesh_inner(
@@ -132,6 +288,7 @@ fn close_hidden_mesh_inner(
     occluders: &[&RenderMesh],
     options: HiddenMeshCloseOptions,
     self_index: Option<usize>,
+    visible_override: Option<&[bool]>,
 ) -> HiddenMeshCloseStats {
     let tris = triangles(mesh);
     let pos = positions(mesh);
@@ -146,76 +303,11 @@ fn close_hidden_mesh_inner(
         return stats;
     }
 
-    // Occluder triangles in world space, each tagged with its source so a
-    // triangle never counts as occluding itself.
-    let mut occ: Vec<([[f32; 3]; 3], usize, usize)> = Vec::new();
-    for (oi, occ_mesh) in occluders.iter().enumerate() {
-        let opos = positions(occ_mesh);
-        for (ti, t) in triangles(occ_mesh).iter().enumerate() {
-            occ.push((
-                [
-                    opos[t[0] as usize],
-                    opos[t[1] as usize],
-                    opos[t[2] as usize],
-                ],
-                oi,
-                ti,
-            ));
-        }
-    }
-    let centre = pos.iter().fold([0.0f32; 3], |a, p| add(a, *p));
-    let centre = [
-        centre[0] / pos.len() as f32,
-        centre[1] / pos.len() as f32,
-        centre[2] / pos.len() as f32,
-    ];
-    let radius = pos
-        .iter()
-        .map(|p| length(sub(*p, centre)))
-        .fold(0.01f32, f32::max);
-    let eps = radius * options.epsilon_scale.max(0.0);
-    let dirs = fibonacci_directions(options.directions);
-
-    // Visibility: any sample point with any escaping ray keeps the triangle.
-    let mut visible = vec![false; tris.len()];
-    for (ti, t) in tris.iter().enumerate() {
-        let [a, b, c] = [pos[t[0] as usize], pos[t[1] as usize], pos[t[2] as usize]];
-        let centroid = [
-            (a[0] + b[0] + c[0]) / 3.0,
-            (a[1] + b[1] + c[1]) / 3.0,
-            (a[2] + b[2] + c[2]) / 3.0,
-        ];
-        let samples = [
-            centroid,
-            [
-                (a[0] * 2.0 + centroid[0]) / 3.0,
-                (a[1] * 2.0 + centroid[1]) / 3.0,
-                (a[2] * 2.0 + centroid[2]) / 3.0,
-            ],
-            [
-                (b[0] * 2.0 + centroid[0]) / 3.0,
-                (b[1] * 2.0 + centroid[1]) / 3.0,
-                (b[2] * 2.0 + centroid[2]) / 3.0,
-            ],
-            [
-                (c[0] * 2.0 + centroid[0]) / 3.0,
-                (c[1] * 2.0 + centroid[1]) / 3.0,
-                (c[2] * 2.0 + centroid[2]) / 3.0,
-            ],
-        ];
-        'outer: for sample in samples {
-            for dir in &dirs {
-                let origin = add(sample, [dir[0] * eps, dir[1] * eps, dir[2] * eps]);
-                let blocked = occ.iter().any(|(otri, oi, oti)| {
-                    !(Some(*oi) == self_index && *oti == ti) && ray_hits(origin, *dir, *otri)
-                });
-                if !blocked {
-                    visible[ti] = true;
-                    break 'outer;
-                }
-            }
-        }
-    }
+    let problem = visibility_problem_inner(mesh, occluders, options, self_index);
+    let visible = match visible_override {
+        Some(v) if v.len() == tris.len() => v.to_vec(),
+        _ => compute_hidden_mesh_visibility_cpu(&problem),
+    };
 
     // Margin: dilate the visible set across shared edges.
     let mut edge_tris: HashMap<(u32, u32), Vec<usize>> = HashMap::new();
@@ -669,7 +761,7 @@ impl HiddenMeshCache {
             // occluders, point that entry at the clone so the
             // self-triangle exemption still applies.
             let self_index = occluders.iter().position(|m| std::ptr::eq(*m, mesh));
-            let stats = close_hidden_mesh_inner(&mut closed, occluders, options, self_index);
+            let stats = close_hidden_mesh_inner(&mut closed, occluders, options, self_index, None);
             self.entries.insert(
                 state.clone(),
                 HiddenMeshPlan {

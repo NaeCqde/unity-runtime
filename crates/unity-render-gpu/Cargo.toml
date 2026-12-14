@@ -30,6 +30,9 @@ gif = ["dep:gif"]
 # every material takes the reproduction path; a build with it still falls back per
 # material when a program has no SPIR-V or conversion fails.
 real-shaders = ["dep:naga", "unity-render-core/real-shaders"]
+# GPU backend for hidden-mesh closing (lightweighting): wgpu compute ray casting
+# with CPU/GPU/Auto/Npu backend selection. Off by default, like the core pass.
+hidden-mesh-close-gpu = ["unity-render-core/hidden-mesh-close"]
 
 [dependencies]
 anyhow.workspace = true

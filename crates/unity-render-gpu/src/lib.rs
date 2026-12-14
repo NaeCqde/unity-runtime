@@ -19,11 +19,17 @@
 //! - `real_draw` — the renderer wiring of that path: pipelines, bind groups and
 //!   uniform filling for converted programs, inside [`Renderer`].
 
+#[cfg(feature = "hidden-mesh-close-gpu")]
+pub mod hidden_mesh;
 pub(crate) mod real_draw;
 pub mod real_shaders;
 pub mod renderer;
 pub mod shaders;
 
+#[cfg(feature = "hidden-mesh-close-gpu")]
+pub use hidden_mesh::{
+    close_hidden_mesh_with_backend, HiddenMeshBackend, HiddenMeshBackendOutcome,
+};
 pub use real_shaders::{
     classify_skinning, convert_spirv_to_wgsl, decide_route, merge_stage_conversions, BonePalette,
     ConvertedShader, RealShaderError, RouteDecision, ShaderRoute, SkinningCompat,
