@@ -10,8 +10,14 @@ publish.workspace = true
 # VR view: foveated rendering (fixed or gaze-centred) and the stereo/multi-view draw
 # surface. On by default so existing consumers keep it; a desktop-only build turns it
 # off and the foveation composite pass, its shader and its targets leave the binary.
-default = ["vr"]
+default = ["vr", "reproduction"]
 vr = []
+# The reproduction shader path: the hand-written PBR/lite WGSL (sample.wgsl,
+# sample_lite.wgsl and the terrain pair) approximating Unity shading. On by
+# default. Off: those sources leave the binary and a minimal magenta stub with
+# the same entry points stands in, so materials draw through the real-shader
+# path (real-shaders) or visibly as stub magenta when no real program applies.
+reproduction = []
 # PNG and GIF output from `Renderer::render_to_png` / `render_to_gif`. The CLI turns them on;
 # anything that only draws to a window (or to its own image buffer) does not need the encoders.
 # Scene lighting and fog from the input (lights, fog, ambient, skybox material index). Turns on the

@@ -27,7 +27,7 @@ winit = { workspace = true, optional = true }
 
 [features]
 # What a full desktop build wants: the interactive window plus decoded textures and animation.
-default = ["window", "textures", "animation", "world", "vr"]
+default = ["window", "textures", "animation", "world", "vr", "reproduction"]
 
 # The winit window and its frame loop. Without it the binary only renders stills (`--png`), which
 # is what a headless machine or a CI runner needs.
@@ -51,6 +51,11 @@ world = ["unity-render-core/world", "unity-render-gpu/world"]
 # dependencies), so enabling this only decides whether clip data is parsed at all.
 animation = ["unity-render-core/animation"]
 
+# Forwarded to unity-render-gpu: the reproduction shader path (hand-written PBR/lite
+# WGSL). On by default; off leaves a magenta stub so only the real-shader path draws
+# real shading.
+reproduction = ["unity-render-gpu/reproduction"]
+
 # Forwarded to unity-render-gpu: the real-shader path (SPIR-V -> WGSL via naga). Off by
-# default; the reproduction path needs no naga and stays the fallback either way.
+# default; the reproduction path needs no naga and stays the fallback when enabled.
 real-shaders = ["unity-render-gpu/real-shaders"]

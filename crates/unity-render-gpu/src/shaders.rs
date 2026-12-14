@@ -57,11 +57,78 @@ impl ShaderMode {
     }
 }
 
-/// The PBR shader source (`sample.wgsl`).
-pub const PBR: &str = include_str!("sample.wgsl");
+/// Whether the reproduction shader path is compiled in (the `reproduction`
+/// feature, on by default). When off, [`PBR`], [`LITE`], [`TERRAIN`] and
+/// [`TERRAIN_LITE`] are a minimal magenta stub with the same entry points, so
+/// only the real-shader path draws real shading and anything falling back is
+/// visibly unshaded instead of silently approximated.
+pub const REPRODUCTION_ENABLED: bool = cfg!(feature = "reproduction");
 
-/// The lightweight Blinn-Phong shader source (`sample_lite.wgsl`).
+/// Minimal stand-in for the reproduction mesh shaders when the `reproduction`
+/// feature is off: same entry points and instance inputs, flat magenta out.
+/// Only the first field of the globals uniform (`view_proj`) is declared; the
+/// bound buffer is larger, which wgpu accepts.
+#[cfg(not(feature = "reproduction"))]
+const REPRODUCTION_STUB: &str = "
+struct Globals { view_proj: mat4x4<f32> };
+@group(0) @binding(0) var<uniform> globals: Globals;
+struct InstanceIn {
+    @location(6) model_0: vec4<f32>,
+    @location(7) model_1: vec4<f32>,
+    @location(8) model_2: vec4<f32>,
+    @location(9) model_3: vec4<f32>,
+};
+struct VsOut { @builtin(position) clip: vec4<f32> };
+fn stub_clip(position: vec3<f32>, inst: InstanceIn) -> VsOut {
+    let model = mat4x4<f32>(inst.model_0, inst.model_1, inst.model_2, inst.model_3);
+    var out: VsOut;
+    out.clip = globals.view_proj * model * vec4<f32>(position, 1.0);
+    return out;
+}
+@vertex fn vs_static(@location(0) position: vec3<f32>, inst: InstanceIn) -> VsOut {
+    return stub_clip(position, inst);
+}
+@vertex fn vs_skinned(@location(0) position: vec3<f32>, inst: InstanceIn) -> VsOut {
+    return stub_clip(position, inst);
+}
+@fragment fn fs() -> @location(0) vec4<f32> { return vec4<f32>(1.0, 0.0, 1.0, 1.0); }
+";
+
+/// Minimal stand-in for the reproduction terrain shaders when the
+/// `reproduction` feature is off (see [`REPRODUCTION_STUB`]).
+#[cfg(all(feature = "world", not(feature = "reproduction")))]
+const TERRAIN_STUB: &str = "
+struct Globals { view_proj: mat4x4<f32> };
+@group(0) @binding(0) var<uniform> globals: Globals;
+struct InstanceIn {
+    @location(6) model_0: vec4<f32>,
+    @location(7) model_1: vec4<f32>,
+    @location(8) model_2: vec4<f32>,
+    @location(9) model_3: vec4<f32>,
+};
+struct VsOut { @builtin(position) clip: vec4<f32> };
+@vertex fn vs_terrain(@location(0) position: vec3<f32>, inst: InstanceIn) -> VsOut {
+    let model = mat4x4<f32>(inst.model_0, inst.model_1, inst.model_2, inst.model_3);
+    var out: VsOut;
+    out.clip = globals.view_proj * model * vec4<f32>(position, 1.0);
+    return out;
+}
+@fragment fn fs_terrain() -> @location(0) vec4<f32> { return vec4<f32>(1.0, 0.0, 1.0, 1.0); }
+";
+
+/// The PBR shader source (`sample.wgsl`), or the magenta stub without the
+/// `reproduction` feature.
+#[cfg(feature = "reproduction")]
+pub const PBR: &str = include_str!("sample.wgsl");
+#[cfg(not(feature = "reproduction"))]
+pub const PBR: &str = REPRODUCTION_STUB;
+
+/// The lightweight Blinn-Phong shader source (`sample_lite.wgsl`), or the
+/// magenta stub without the `reproduction` feature.
+#[cfg(feature = "reproduction")]
 pub const LITE: &str = include_str!("sample_lite.wgsl");
+#[cfg(not(feature = "reproduction"))]
+pub const LITE: &str = REPRODUCTION_STUB;
 
 /// The foveated world composite shader (`foveate_composite.wgsl`).
 #[cfg(feature = "vr")]
@@ -79,12 +146,16 @@ pub const RIBBON: &str = include_str!("ribbon.wgsl");
 /// The terrain splat-blend PBR shader (`terrain.wgsl`): heightfield chunks
 /// shaded from up to four layers per pass. Only compiled with the `world`
 /// feature.
-#[cfg(feature = "world")]
+#[cfg(all(feature = "world", feature = "reproduction"))]
 pub const TERRAIN: &str = include_str!("terrain.wgsl");
+#[cfg(all(feature = "world", not(feature = "reproduction")))]
+pub const TERRAIN: &str = TERRAIN_STUB;
 
 /// The terrain splat-blend lite shader (`terrain_lite.wgsl`).
-#[cfg(feature = "world")]
+#[cfg(all(feature = "world", feature = "reproduction"))]
 pub const TERRAIN_LITE: &str = include_str!("terrain_lite.wgsl");
+#[cfg(all(feature = "world", not(feature = "reproduction")))]
+pub const TERRAIN_LITE: &str = TERRAIN_STUB;
 
 /// The post-processing shader (`post_process.wgsl`): bloom prefilter /
 /// downsample / upsample plus the final composite (bloom add, exposure,

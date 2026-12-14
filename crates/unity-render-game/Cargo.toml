@@ -25,7 +25,10 @@ unity-scene = { path = "../unity-scene" }
 winit.workspace = true
 
 [features]
-default = ["window"]
+default = ["window", "reproduction"]
 
 # The interactive winit window loop. Without it the binary only renders stills (`--render-png`).
 window = []
+
+# Forwarded to unity-render-gpu: the reproduction shader path (hand-written PBR/lite WGSL).
+reproduction = ["unity-render-gpu/reproduction"]

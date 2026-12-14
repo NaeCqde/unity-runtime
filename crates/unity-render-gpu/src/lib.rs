@@ -31,7 +31,7 @@ pub use real_shaders::{
 #[cfg(feature = "vr")]
 pub use renderer::FoveationConfig;
 pub use renderer::{FrameStats, Renderer, SkinningMode};
-pub use shaders::{QualityTier, ShaderMode};
+pub use shaders::{QualityTier, ShaderMode, REPRODUCTION_ENABLED};
 /// The wgpu version this renderer was built against, re-exported so an application can name the
 /// surface types ([`wgpu::Surface`], [`wgpu::SurfaceConfiguration`]) and the frame format without
 /// depending on a possibly different wgpu of its own.
