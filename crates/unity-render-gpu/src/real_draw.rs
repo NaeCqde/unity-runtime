@@ -1763,8 +1763,8 @@ mod tests {
     use crate::renderer::SkinningMode;
     use unity_render_core::camera::Camera;
     use unity_render_core::model::{
-        Bone, CullMode as CoreCullMode, MaterialProperty, RealShaderPass, RenderScene,
-        ShaderFamily, SkinWeights, Texture,
+        BlendShape, BlendShapeDelta, BlendShapeFrame, Bone, CullMode as CoreCullMode,
+        MaterialProperty, RealShaderPass, RenderScene, ShaderFamily, SkinWeights, Texture,
     };
     use unity_render_core::primitives::{self, Primitive};
 
@@ -2377,6 +2377,93 @@ mod tests {
         let pixels = renderer.render(&gpu, &camera(), 0.0, 64, 64).unwrap();
         assert_eq!(renderer.last_stats().real_draw_calls, 1);
         assert!(sample(&pixels, 64, 56, 32)[1] > 150);
+    }
+
+    /// The skinned quad with a blend shape that cancels the bone's +1.5x
+    /// pose translation at weight 100: weight 0 draws right-of-centre,
+    /// weight 100 draws centred, in every path.
+    fn blend_shape_quad_scene(material: Material) -> RenderScene {
+        let mut scene = skinned_quad_scene(material, 1);
+        let mesh = &mut scene.meshes[0];
+        let vertices = mesh.vertex_count;
+        mesh.blend_shapes = vec![BlendShape {
+            name: "cancel".to_owned(),
+            frames: vec![BlendShapeFrame {
+                weight: 100.0,
+                deltas: (0..vertices)
+                    .map(|index| BlendShapeDelta {
+                        index,
+                        position: [-1.5, 0.0, 0.0],
+                        normal: [0.0; 3],
+                        tangent: [0.0; 3],
+                    })
+                    .collect(),
+            }],
+        }];
+        mesh.blend_shape_weights = vec![0.0];
+        scene
+    }
+
+    #[test]
+    fn blend_shape_weight_moves_vertices_in_every_path() {
+        let Ok(renderer) = Renderer::new() else {
+            return;
+        };
+        renderer.set_quality(QualityTier::Medium);
+
+        // Pre-skinned real program (green) and reproduction (red), in both
+        // skinning modes, with runtime weight changes at a fixed time.
+        let scene = blend_shape_quad_scene(real_material(vertex_spirv(), fragment_spirv()));
+        let mut gpu = renderer.upload(&scene).unwrap();
+        assert_eq!(gpu.blend_shape_names(0), vec!["cancel"]);
+        assert_eq!(gpu.blend_shape_weight(0, 0), Some(0.0));
+        for mode in [SkinningMode::Gpu, SkinningMode::Cpu] {
+            renderer.set_skinning_mode(mode);
+            // Weight 0: the pose alone, right of centre, in both paths.
+            assert!(gpu.set_blend_shape_weight_by_name(0, "cancel", 0.0));
+            let pixels = renderer.render(&gpu, &camera(), 0.0, 64, 64).unwrap();
+            assert!(
+                centre(&pixels, 64, 64)[1] < 80,
+                "real centre empty ({mode:?})"
+            );
+            assert!(
+                sample(&pixels, 64, 56, 32)[1] > 150,
+                "real right ({mode:?})"
+            );
+            renderer.set_real_shaders_enabled(false);
+            let pixels = renderer.render(&gpu, &camera(), 0.0, 64, 64).unwrap();
+            assert!(
+                centre(&pixels, 64, 64)[0] < 80,
+                "repro centre empty ({mode:?})"
+            );
+            assert!(
+                sample(&pixels, 64, 56, 32)[0] > 80,
+                "repro right ({mode:?})"
+            );
+            // Weight 100: the morph cancels the pose, centred in both paths.
+            assert!(gpu.set_blend_shape_weight(0, 0, 100.0));
+            let pixels = renderer.render(&gpu, &camera(), 0.0, 64, 64).unwrap();
+            assert!(centre(&pixels, 64, 64)[0] > 80, "repro centre ({mode:?})");
+            renderer.set_real_shaders_enabled(true);
+            let pixels = renderer.render(&gpu, &camera(), 0.0, 64, 64).unwrap();
+            assert!(centre(&pixels, 64, 64)[1] > 150, "real centre ({mode:?})");
+        }
+        assert!(!gpu.set_blend_shape_weight(0, 1, 10.0));
+        assert!(!gpu.set_blend_shape_weight_by_name(0, "missing", 10.0));
+
+        // Shader-skinning real program: the morphed bind stream is what
+        // its palette skins.
+        let scene = blend_shape_quad_scene(skinning_material(skinning_vertex_spirv(0)));
+        let mut gpu = renderer.upload(&scene).unwrap();
+        renderer.set_skinning_mode(SkinningMode::Gpu);
+        let pixels = renderer.render(&gpu, &camera(), 0.0, 64, 64).unwrap();
+        assert!(centre(&pixels, 64, 64)[1] < 80, "shader-skins centre empty");
+        assert!(gpu.set_blend_shape_weight(0, 0, 100.0));
+        let pixels = renderer.render(&gpu, &camera(), 0.0, 64, 64).unwrap();
+        assert!(
+            centre(&pixels, 64, 64)[1] > 150,
+            "shader-skins centre morphed"
+        );
     }
 
     #[test]

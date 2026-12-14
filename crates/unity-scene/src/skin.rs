@@ -3,10 +3,16 @@
 //! [`palette`] builds the bone palette — for each bone, `current bone matrix × inverse bind pose` —
 //! that the GPU skinning shader multiplies vertex weights by. [`skin_cpu`] does the same skinning on
 //! the CPU, which is what the headless PNG path and the unit tests use when there is no GPU.
+//!
+//! Blend shapes are evaluated here too: [`apply_blend_shapes_into`] adds the
+//! weighted channel deltas to the bind-pose stream, and every skinning path
+//! (CPU stream, GPU vertex shader fed the morphed stream, the real-shader
+//! pre-skinned stream) skins the morphed vertices, matching Unity's
+//! morph-then-skin order.
 
 use crate::anim::BonePose;
 use unity_render_core::math::Mat4;
-use unity_render_core::model::RenderMesh;
+use unity_render_core::model::{BlendShape, RenderMesh};
 
 /// Build the bone palette for `mesh` from its bind poses and the current bone transforms.
 ///
@@ -88,25 +94,51 @@ pub fn palette_into(
 /// Skin `mesh`'s vertices on the CPU and return the transformed positions.
 ///
 /// This is the fallback path for headless rendering and for the tests; the GPU path does the same
-/// maths in the vertex shader. `palette` is the bone palette from [`palette`]. Each vertex is
-/// transformed by the weighted sum of its four bone matrices. Returns an empty vector for a mesh
-/// without skinning data.
+/// maths in the vertex shader. `palette` is the bone palette from [`palette`]. Blend-shape deltas
+/// are applied first (in bind space), then each vertex is transformed by the weighted sum of its
+/// four bone matrices. A mesh with blend shapes but no skinning returns its morphed positions;
+/// a mesh with neither returns an empty vector.
 pub fn skin_cpu(mesh: &RenderMesh, palette: &[[f32; 16]]) -> Vec<[f32; 3]> {
-    let skin = match &mesh.skin {
-        Some(s) => s,
-        None => return Vec::new(),
+    if mesh.skin.is_none() && mesh.blend_shapes.is_empty() {
+        return Vec::new();
+    }
+    let mut morphed = Vec::new();
+    let vertex_data: &[f32] = if mesh.blend_shapes_active() {
+        apply_blend_shapes_into(
+            &mesh.vertex_data,
+            &mesh.blend_shapes,
+            &mesh.blend_shape_weights,
+            &mut morphed,
+        );
+        &morphed
+    } else {
+        &mesh.vertex_data
     };
     let count = mesh.vertex_count as usize;
     let mut out = vec![[0.0f32; 3]; count];
+    let Some(skin) = &mesh.skin else {
+        for (v, slot) in out.iter_mut().enumerate() {
+            let base = v * 11;
+            if base + 2 >= vertex_data.len() {
+                break;
+            }
+            *slot = [
+                vertex_data[base],
+                vertex_data[base + 1],
+                vertex_data[base + 2],
+            ];
+        }
+        return out;
+    };
     for (v, slot) in out.iter_mut().enumerate() {
         let base = v * 11;
-        if base + 2 >= mesh.vertex_data.len() {
+        if base + 2 >= vertex_data.len() {
             break;
         }
         let p = [
-            mesh.vertex_data[base],
-            mesh.vertex_data[base + 1],
-            mesh.vertex_data[base + 2],
+            vertex_data[base],
+            vertex_data[base + 1],
+            vertex_data[base + 2],
         ];
         let mut pos = [0.0f32; 3];
         for k in 0..4 {
@@ -182,5 +214,259 @@ pub fn skin_cpu_stream_into(
         out[base..base + 3].copy_from_slice(&pos);
         out[base + 3..base + 6].copy_from_slice(&normal);
         out[base + 6..base + 9].copy_from_slice(&tangent);
+    }
+}
+
+/// The frame coefficients one channel weight evaluates to: `(frame index,
+/// coefficient)` pairs whose deltas sum to the channel's contribution.
+///
+/// The channel is a piecewise-linear curve through the origin (weight 0,
+/// no delta) and each frame's `(weight, deltas)` point: between two points
+/// the deltas lerp, and outside the end points the end segment extrapolates
+/// (so a single 100-weight frame at weight 150 contributes 1.5x its deltas,
+/// and a negative weight mirrors it). Frames are taken in ascending weight
+/// order regardless of storage order.
+fn channel_coefficients(shape: &BlendShape, weight: f32) -> Vec<(usize, f32)> {
+    if !weight.is_finite() || weight == 0.0 || shape.frames.is_empty() {
+        return Vec::new();
+    }
+    // Points on the curve: (weight, frame index), with the origin inserted
+    // when no frame sits at weight 0.
+    let mut points: Vec<(f32, Option<usize>)> = shape
+        .frames
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| f.weight.is_finite())
+        .map(|(i, f)| (f.weight, Some(i)))
+        .collect();
+    points.sort_by(|a, b| a.0.total_cmp(&b.0));
+    if !points.iter().any(|(w, _)| *w == 0.0) {
+        let at = points.partition_point(|(w, _)| *w < 0.0);
+        points.insert(at, (0.0, None));
+    }
+    if points.len() < 2 {
+        return Vec::new();
+    }
+    // The segment containing `weight`, clamped to the end segments so
+    // out-of-range weights extrapolate along them.
+    let mut seg = points.len() - 2;
+    for i in 0..points.len() - 1 {
+        if weight <= points[i + 1].0 {
+            seg = i;
+            break;
+        }
+    }
+    // Skip a zero-length segment (duplicate frame weights) when possible.
+    while seg + 1 < points.len() - 1 && points[seg + 1].0 == points[seg].0 {
+        seg += 1;
+    }
+    let (w0, f0) = points[seg];
+    let (w1, f1) = points[seg + 1];
+    if w1 == w0 {
+        return Vec::new();
+    }
+    let t = (weight - w0) / (w1 - w0);
+    let mut out = Vec::with_capacity(2);
+    if let Some(i) = f0 {
+        if 1.0 - t != 0.0 {
+            out.push((i, 1.0 - t));
+        }
+    }
+    if let Some(i) = f1 {
+        if t != 0.0 {
+            out.push((i, t));
+        }
+    }
+    out
+}
+
+/// Apply blend shapes to an interleaved vertex stream (`position, normal,
+/// tangent, uv`, stride 11) into `out`, reusing its allocation: `out` is
+/// `vertex_data` plus, per channel, the delta sum its weight in `weights`
+/// (parallel to `shapes`, Unity's 0..=100 scale) evaluates to. Position,
+/// normal and tangent deltas are added; the tangent w and the uv are left
+/// alone. Deltas naming a vertex outside the stream are skipped. With no
+/// active channel `out` is a plain copy, so callers can feed it onward
+/// unconditionally.
+pub fn apply_blend_shapes_into(
+    vertex_data: &[f32],
+    shapes: &[BlendShape],
+    weights: &[f32],
+    out: &mut Vec<f32>,
+) {
+    out.clear();
+    out.extend_from_slice(vertex_data);
+    let count = vertex_data.len() / 11;
+    for (shape, &weight) in shapes.iter().zip(weights.iter()) {
+        for (frame_idx, coeff) in channel_coefficients(shape, weight) {
+            for delta in &shape.frames[frame_idx].deltas {
+                let v = delta.index as usize;
+                if v >= count {
+                    continue;
+                }
+                let base = v * 11;
+                for k in 0..3 {
+                    out[base + k] += coeff * delta.position[k];
+                    out[base + 3 + k] += coeff * delta.normal[k];
+                    out[base + 6 + k] += coeff * delta.tangent[k];
+                }
+            }
+        }
+    }
+}
+
+/// [`skin_cpu_stream_into`] with blend shapes applied first: morph the
+/// bind-pose stream by `shapes`/`shape_weights`, then skin it. This is the
+/// whole CPU evaluation of a skinned, morphed mesh in one call.
+#[allow(clippy::too_many_arguments)]
+pub fn skin_cpu_stream_with_blend_shapes_into(
+    vertex_data: &[f32],
+    shapes: &[BlendShape],
+    shape_weights: &[f32],
+    indices: &[u32],
+    weights: &[f32],
+    palette: &[[f32; 16]],
+    out: &mut Vec<f32>,
+) {
+    if shapes.is_empty() || !shape_weights.iter().any(|w| *w != 0.0 && w.is_finite()) {
+        skin_cpu_stream_into(vertex_data, indices, weights, palette, out);
+        return;
+    }
+    let mut morphed = Vec::new();
+    apply_blend_shapes_into(vertex_data, shapes, shape_weights, &mut morphed);
+    skin_cpu_stream_into(&morphed, indices, weights, palette, out);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use unity_render_core::model::{BlendShapeDelta, BlendShapeFrame, SkinWeights};
+
+    fn stream(positions: &[[f32; 3]]) -> Vec<f32> {
+        let mut data = Vec::new();
+        for p in positions {
+            data.extend_from_slice(p);
+            data.extend_from_slice(&[0.0, 0.0, 1.0]); // normal
+            data.extend_from_slice(&[1.0, 0.0, 0.0]); // tangent
+            data.extend_from_slice(&[0.25, 0.75]); // uv
+        }
+        data
+    }
+
+    fn delta(index: u32, position: [f32; 3]) -> BlendShapeDelta {
+        BlendShapeDelta {
+            index,
+            position,
+            normal: [0.0, 1.0, 0.0],
+            tangent: [0.0, 0.0, 2.0],
+        }
+    }
+
+    fn shape(name: &str, frames: Vec<(f32, Vec<BlendShapeDelta>)>) -> BlendShape {
+        BlendShape {
+            name: name.to_owned(),
+            frames: frames
+                .into_iter()
+                .map(|(weight, deltas)| BlendShapeFrame { weight, deltas })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn single_frame_scales_with_weight() {
+        let data = stream(&[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]);
+        let shapes = vec![shape(
+            "smile",
+            vec![(100.0, vec![delta(1, [0.0, 2.0, 0.0])])],
+        )];
+        let mut out = Vec::new();
+        // Half weight: half the delta, on position, normal and tangent.
+        apply_blend_shapes_into(&data, &shapes, &[50.0], &mut out);
+        assert_eq!(out[11..14], [1.0, 1.0, 0.0]);
+        assert_eq!(out[14..17], [0.0, 0.5, 1.0]);
+        assert_eq!(out[17..20], [1.0, 0.0, 1.0]);
+        assert_eq!(out[20..22], [0.25, 0.75]);
+        // The untouched vertex stays put; zero weight is a plain copy.
+        assert_eq!(out[0..11], data[0..11]);
+        apply_blend_shapes_into(&data, &shapes, &[0.0], &mut out);
+        assert_eq!(out, data);
+        // Past full weight extrapolates; negative mirrors.
+        apply_blend_shapes_into(&data, &shapes, &[150.0], &mut out);
+        assert_eq!(out[11..14], [1.0, 3.0, 0.0]);
+        apply_blend_shapes_into(&data, &shapes, &[-100.0], &mut out);
+        assert_eq!(out[11..14], [1.0, -2.0, 0.0]);
+    }
+
+    #[test]
+    fn multi_frame_channel_interpolates_between_frames() {
+        let data = stream(&[[0.0, 0.0, 0.0]]);
+        let shapes = vec![shape(
+            "open",
+            vec![
+                (50.0, vec![delta(0, [1.0, 0.0, 0.0])]),
+                (100.0, vec![delta(0, [1.0, 4.0, 0.0])]),
+            ],
+        )];
+        let mut out = Vec::new();
+        // Between origin and the first frame: scaled toward it.
+        apply_blend_shapes_into(&data, &shapes, &[25.0], &mut out);
+        assert_eq!(out[0..3], [0.5, 0.0, 0.0]);
+        // At a frame weight: that frame exactly.
+        apply_blend_shapes_into(&data, &shapes, &[50.0], &mut out);
+        assert_eq!(out[0..3], [1.0, 0.0, 0.0]);
+        // Between frames: the deltas lerp.
+        apply_blend_shapes_into(&data, &shapes, &[75.0], &mut out);
+        assert_eq!(out[0..3], [1.0, 2.0, 0.0]);
+        apply_blend_shapes_into(&data, &shapes, &[100.0], &mut out);
+        assert_eq!(out[0..3], [1.0, 4.0, 0.0]);
+    }
+
+    #[test]
+    fn channels_sum_and_out_of_range_deltas_are_skipped() {
+        let data = stream(&[[0.0, 0.0, 0.0]]);
+        let shapes = vec![
+            shape(
+                "a",
+                vec![(100.0, vec![delta(0, [1.0, 0.0, 0.0]), delta(9, [9.0; 3])])],
+            ),
+            shape("b", vec![(100.0, vec![delta(0, [0.0, 1.0, 0.0])])]),
+        ];
+        let mut out = Vec::new();
+        apply_blend_shapes_into(&data, &shapes, &[100.0, 100.0], &mut out);
+        assert_eq!(out[0..3], [1.0, 1.0, 0.0]);
+        // A missing weight entry reads as zero.
+        apply_blend_shapes_into(&data, &shapes, &[100.0], &mut out);
+        assert_eq!(out[0..3], [1.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn skin_cpu_morphs_before_skinning() {
+        // One vertex at the origin, morphed +X, skinned by a bone that
+        // scales X by 2: morph-then-skin gives x=2, skin-then-morph x=1.
+        let mut mesh = RenderMesh {
+            vertex_data: stream(&[[0.0, 0.0, 0.0]]),
+            vertex_count: 1,
+            skin: Some(SkinWeights {
+                indices: vec![0, 0, 0, 0],
+                weights: vec![1.0, 0.0, 0.0, 0.0],
+            }),
+            blend_shapes: vec![shape("a", vec![(100.0, vec![delta(0, [1.0, 0.0, 0.0])])])],
+            blend_shape_weights: vec![100.0],
+            ..Default::default()
+        };
+        let palette = [[
+            2.0, 0.0, 0.0, 0.0, //
+            0.0, 1.0, 0.0, 0.0, //
+            0.0, 0.0, 1.0, 0.0, //
+            0.0, 0.0, 0.0, 1.0,
+        ]];
+        assert_eq!(skin_cpu(&mesh, &palette), vec![[2.0, 0.0, 0.0]]);
+        // Runtime weight change re-evaluates.
+        assert!(mesh.set_blend_shape_weight_by_name("a", 50.0));
+        assert_eq!(skin_cpu(&mesh, &palette), vec![[1.0, 0.0, 0.0]]);
+        assert!(!mesh.set_blend_shape_weight(3, 10.0));
+        // Morph without skinning still moves the vertex.
+        mesh.skin = None;
+        assert_eq!(skin_cpu(&mesh, &[]), vec![[0.5, 0.0, 0.0]]);
     }
 }

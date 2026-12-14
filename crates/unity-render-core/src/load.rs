@@ -62,8 +62,8 @@ use crate::model::Texture;
 use crate::model::{Animation, BoneTrack};
 #[cfg(feature = "bundle")]
 use crate::model::{
-    Bone, Material as RenderMaterial, RenderLayer, RenderMesh, ShaderFamily, SkinWeights,
-    SubMesh as RenderSubMesh, Surface,
+    BlendShape, BlendShapeDelta, BlendShapeFrame, Bone, Material as RenderMaterial, RenderLayer,
+    RenderMesh, ShaderFamily, SkinWeights, SubMesh as RenderSubMesh, Surface,
 };
 
 /// The UnityFS magic: the first four bytes of every UnityFS bundle are `UnityFS`.
@@ -285,6 +285,59 @@ fn load_bundle(_name: &str, _bytes: &[u8]) -> Result<RenderScene> {
     bail!("this build has no UnityFS bundle support (enable the `bundle` feature)")
 }
 
+/// A mesh's blend-shape channels (`m_Shapes`) in the render model: each
+/// channel's frames with their sparse deltas. A frame's normal/tangent
+/// deltas are zeroed when the frame does not carry them, and a frame weight
+/// the file does not state reads as 100 (Unity's single-frame default).
+/// Malformed ranges (a frame or delta past the stored data) are clamped
+/// away rather than failing the load: the rest of the mesh still draws.
+#[cfg(feature = "bundle")]
+fn blend_shapes_of(mesh: &Mesh) -> Vec<BlendShape> {
+    let data = &mesh.shapes;
+    data.channels
+        .iter()
+        .map(|channel| {
+            let first = channel.frame_index.max(0) as usize;
+            let count = channel.frame_count.max(0) as usize;
+            let frames = (first..first.saturating_add(count))
+                .filter_map(|frame_idx| {
+                    let frame = data.shapes.get(frame_idx)?;
+                    let start = frame.first_vertex as usize;
+                    let end = start.saturating_add(frame.vertex_count as usize);
+                    let deltas = data
+                        .vertices
+                        .get(start..end.min(data.vertices.len()))
+                        .unwrap_or(&[])
+                        .iter()
+                        .map(|d| BlendShapeDelta {
+                            index: d.index,
+                            position: [d.vertex.x, d.vertex.y, d.vertex.z],
+                            normal: if frame.has_normals {
+                                [d.normal.x, d.normal.y, d.normal.z]
+                            } else {
+                                [0.0; 3]
+                            },
+                            tangent: if frame.has_tangents {
+                                [d.tangent.x, d.tangent.y, d.tangent.z]
+                            } else {
+                                [0.0; 3]
+                            },
+                        })
+                        .collect();
+                    Some(BlendShapeFrame {
+                        weight: data.full_weights.get(frame_idx).copied().unwrap_or(100.0),
+                        deltas,
+                    })
+                })
+                .collect();
+            BlendShape {
+                name: channel.name.clone(),
+                frames,
+            }
+        })
+        .collect()
+}
+
 /// Turn one [`Renderer`] into a [`RenderMesh`] and push it (plus its materials and textures) into
 /// the scene.
 #[cfg(feature = "bundle")]
@@ -328,6 +381,8 @@ fn add_renderer(
             }],
             bones: Vec::new(),
             skin: None,
+            blend_shapes: Vec::new(),
+            blend_shape_weights: Vec::new(),
             animations: Vec::new(),
             bind_poses: Vec::new(),
             transform: world_matrix(resolver, renderer.game_object, from_file)?,
@@ -344,7 +399,7 @@ fn add_renderer(
     // Read (and cache for static meshes) the vertex and index streams so repeated props in a world
     // parse once and share a geometry_id for GPU instancing.
     let cache_key = (from_file, mesh_ptr.file_id, mesh_ptr.path_id);
-    let (cached, bind_poses, skin) = if !skinned {
+    let (cached, bind_poses, skin, blend_shapes) = if !skinned {
         let cached = if let Some(hit) = cache.meshes.get(&cache_key) {
             hit.clone()
         } else {
@@ -377,7 +432,7 @@ fn add_renderer(
             cache.meshes.insert(cache_key, entry.clone());
             entry
         };
-        (cached, Vec::new(), None)
+        (cached, Vec::new(), None, Vec::new())
     } else {
         let mesh = resolver
             .typed::<Mesh>(from_file, mesh_ptr)
@@ -394,6 +449,7 @@ fn add_renderer(
         let skin = mesh
             .skin_weights()?
             .map(|(indices, weights)| SkinWeights { indices, weights });
+        let blend_shapes = blend_shapes_of(&mesh);
         let (_, uv2) = lightmap_parts(renderer, &mesh);
         let entry = CachedMesh {
             vertex_data,
@@ -403,7 +459,7 @@ fn add_renderer(
             geometry_id: 0,
             uv2,
         };
-        (entry, bind_poses, skin)
+        (entry, bind_poses, skin, blend_shapes)
     };
 
     let mut submeshes = Vec::new();
@@ -481,6 +537,13 @@ fn add_renderer(
         submeshes,
         bones,
         skin,
+        blend_shapes,
+        // The weights are the renderer's, parallel to the mesh's channels.
+        blend_shape_weights: if skinned {
+            renderer.blend_shape_weights.clone()
+        } else {
+            Vec::new()
+        },
         animations: Vec::new(),
         bind_poses,
         transform: world_matrix(resolver, renderer.game_object, from_file)?,

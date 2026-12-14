@@ -403,6 +403,43 @@ pub struct SkinWeights {
     pub weights: Vec<f32>,
 }
 
+/// One sparse delta vertex of a blend-shape frame: the offset added to the
+/// bind-pose vertex `index` when the frame is at full strength. A frame that
+/// carries no normal/tangent deltas stores zeros there.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct BlendShapeDelta {
+    /// Index of the mesh vertex this delta applies to.
+    pub index: u32,
+    /// Position delta, in mesh local (bind) space.
+    pub position: [f32; 3],
+    /// Normal delta.
+    pub normal: [f32; 3],
+    /// Tangent delta (xyz; the tangent w sign is not morphed).
+    pub tangent: [f32; 3],
+}
+
+/// One frame of a blend shape: the deltas in full at `weight` (Unity's
+/// 0..=100 scale). A channel with several frames interpolates between the
+/// neighbouring frames; see `unity_scene::skin::apply_blend_shapes_into`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct BlendShapeFrame {
+    /// The channel weight at which these deltas apply in full.
+    pub weight: f32,
+    /// The sparse delta vertices of this frame.
+    pub deltas: Vec<BlendShapeDelta>,
+}
+
+/// A named blend-shape channel of a mesh (one `MeshBlendShapeChannel`):
+/// frames in ascending weight order, driven by the matching entry of
+/// [`RenderMesh::blend_shape_weights`].
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct BlendShape {
+    /// Channel name, e.g. a facial expression name.
+    pub name: String,
+    /// The channel's frames, ascending by [`BlendShapeFrame::weight`].
+    pub frames: Vec<BlendShapeFrame>,
+}
+
 /// Which render pass a [`RenderMesh`] belongs to.
 ///
 /// Separating [`RenderLayer::World`] from [`RenderLayer::Ui`] allows foveated rendering (or
@@ -434,6 +471,15 @@ pub struct RenderMesh {
     pub bones: Vec<Bone>,
     /// The per-vertex skinning weights and bone indices, if the mesh is skinned.
     pub skin: Option<SkinWeights>,
+    /// The mesh's blend-shape channels, in the source mesh's channel order.
+    /// Empty for a mesh without blend shapes.
+    pub blend_shapes: Vec<BlendShape>,
+    /// The current weight of each [`Self::blend_shapes`] channel (Unity's
+    /// 0..=100 scale, from the renderer's `m_BlendShapeWeights`), parallel
+    /// to `blend_shapes`; a shorter list reads as zero for the rest. Change
+    /// through [`Self::set_blend_shape_weight`] before upload, or through
+    /// the renderer's runtime API after it.
+    pub blend_shape_weights: Vec<f32>,
     /// The animation clips that drive `bones`, if any.
     pub animations: Vec<Animation>,
     /// The bind-pose bone matrices (the inverse of the bind-pose bone transforms), used by
@@ -538,6 +584,47 @@ impl RenderMesh {
         h
     }
 
+    /// The current weight of blend-shape channel `index` (0 when the
+    /// channel or its weight entry is absent).
+    pub fn blend_shape_weight(&self, index: usize) -> f32 {
+        self.blend_shape_weights.get(index).copied().unwrap_or(0.0)
+    }
+
+    /// Set the weight of blend-shape channel `index` (Unity's 0..=100
+    /// scale; values outside extrapolate). Returns `false` when the mesh
+    /// has no such channel. The next evaluation (CPU skinning, or the
+    /// renderer's per-frame update after upload through its own setter)
+    /// picks the new weight up.
+    pub fn set_blend_shape_weight(&mut self, index: usize, weight: f32) -> bool {
+        if index >= self.blend_shapes.len() {
+            return false;
+        }
+        if self.blend_shape_weights.len() < self.blend_shapes.len() {
+            self.blend_shape_weights
+                .resize(self.blend_shapes.len(), 0.0);
+        }
+        self.blend_shape_weights[index] = weight;
+        true
+    }
+
+    /// Set a blend-shape channel's weight by name; `false` when no channel
+    /// carries that name.
+    pub fn set_blend_shape_weight_by_name(&mut self, name: &str, weight: f32) -> bool {
+        match self.blend_shapes.iter().position(|c| c.name == name) {
+            Some(index) => self.set_blend_shape_weight(index, weight),
+            None => false,
+        }
+    }
+
+    /// Whether any blend-shape channel currently moves a vertex.
+    pub fn blend_shapes_active(&self) -> bool {
+        !self.blend_shapes.is_empty()
+            && self
+                .blend_shape_weights
+                .iter()
+                .any(|w| *w != 0.0 && w.is_finite())
+    }
+
     /// Whether this mesh carries a usable second UV set (one coordinate per vertex).
     pub fn has_uv2(&self) -> bool {
         self.vertex_count > 0 && self.uv2.len() == self.vertex_count as usize
@@ -566,6 +653,8 @@ impl Default for RenderMesh {
             submeshes: Vec::new(),
             bones: Vec::new(),
             skin: None,
+            blend_shapes: Vec::new(),
+            blend_shape_weights: Vec::new(),
             animations: Vec::new(),
             bind_poses: Vec::new(),
             transform: crate::math::Mat4::identity(),

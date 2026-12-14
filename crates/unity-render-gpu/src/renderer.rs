@@ -85,7 +85,9 @@ use unity_render_core::culling::{
     select_lod, simplify_indices, vertical_projection_scale, BoundingSphere, Frustum, LodSettings,
 };
 use unity_render_core::math::{self, Mat4};
-use unity_render_core::model::{Material, RenderLayer, RenderScene, ShaderFamily, Surface};
+use unity_render_core::model::{
+    BlendShape, Bone, Material, RenderLayer, RenderScene, ShaderFamily, SkinWeights, Surface,
+};
 use unity_render_core::ui::{UiDrawList, UiTexture};
 use unity_scene::anim;
 use unity_scene::skin;
@@ -1135,6 +1137,9 @@ pub struct Renderer {
     skinning_applied: Cell<Option<SkinningMode>>,
     /// CPU scratch for the CPU skinning path's transformed vertex stream.
     skin_scratch: RefCell<Vec<f32>>,
+    /// CPU scratch for the blend-shape-morphed bind-pose stream a skinned
+    /// mesh's skinning (CPU or GPU) starts from.
+    morph_scratch: RefCell<Vec<f32>>,
     /// Runtime-switchable shading model (`Pbr` or `Lite`).
     shader_mode: Cell<ShaderMode>,
     /// The reproduction-path quality tier: light cap, shadow gating and the default shader mode.
@@ -2762,6 +2767,7 @@ impl Renderer {
             skinning_mode: Cell::new(SkinningMode::default()),
             skinning_applied: Cell::new(None),
             skin_scratch: RefCell::new(Vec::new()),
+            morph_scratch: RefCell::new(Vec::new()),
             shader_mode: Cell::new(QualityTier::default().default_shader_mode()),
             quality: Cell::new(QualityTier::default()),
             shader_override: Cell::new(None),
@@ -2995,7 +3001,13 @@ impl Renderer {
             if mesh.layer == RenderLayer::Ui {
                 has_ui_layer = true;
             }
-            let is_skinned = mesh.skin.is_some() && !mesh.bones.is_empty();
+            // A mesh with blend shapes is dynamic too, even when it has no
+            // bones (a facial-only SkinnedMeshRenderer): it takes the
+            // skinned path with a synthesized unit skin below, so runtime
+            // weight changes re-evaluate instead of baking into a static
+            // instanced buffer.
+            let is_skinned =
+                (mesh.skin.is_some() && !mesh.bones.is_empty()) || !mesh.blend_shapes.is_empty();
             let local_bounds = mesh.local_bounds();
 
             if !is_skinned {
@@ -3121,7 +3133,20 @@ impl Renderer {
                         contents: bytemuck::cast_slice(&mesh.indices),
                         usage: wgpu::BufferUsages::INDEX,
                     });
-                let skin_data = mesh.skin.as_ref().unwrap();
+                // The source skin, or a unit skin (every vertex fully on
+                // bone 0) for a blend-shape-only mesh.
+                let fallback_skin;
+                let skin_data = match &mesh.skin {
+                    Some(skin) if !mesh.bones.is_empty() => skin,
+                    _ => {
+                        let vertices = mesh.vertex_count as usize;
+                        fallback_skin = SkinWeights {
+                            indices: vec![0; vertices * 4],
+                            weights: (0..vertices).flat_map(|_| [1.0, 0.0, 0.0, 0.0]).collect(),
+                        };
+                        &fallback_skin
+                    }
+                };
                 let bone_indices =
                     self.device
                         .create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -3210,7 +3235,10 @@ impl Renderer {
                                     &wgpu::util::BufferInitDescriptor {
                                         label: Some("real-shader bind-pose vertices"),
                                         contents: bytemuck::cast_slice(&mesh.vertex_data),
-                                        usage: wgpu::BufferUsages::VERTEX,
+                                        // COPY_DST: a blend-shape weight change
+                                        // re-uploads the morphed bind stream.
+                                        usage: wgpu::BufferUsages::VERTEX
+                                            | wgpu::BufferUsages::COPY_DST,
                                     },
                                 ));
                                 real_skin_weights = Some(self.device.create_buffer_init(
@@ -3259,8 +3287,23 @@ impl Renderer {
                     layer: mesh.layer,
                     submeshes,
                     bones: GpuBones { buffer, group },
-                    bones_data: mesh.bones.clone(),
-                    bind_poses: mesh.bind_poses.clone(),
+                    blend_shapes: mesh.blend_shapes.clone(),
+                    blend_shape_weights: mesh.blend_shape_weights.clone(),
+                    blend_dirty: Cell::new(mesh.blend_shapes_active()),
+                    bones_data: if mesh.bones.is_empty() {
+                        vec![Bone {
+                            parent: u32::MAX,
+                            name: "(blend shape root)".to_owned(),
+                            bind_local: IDENTITY,
+                        }]
+                    } else {
+                        mesh.bones.clone()
+                    },
+                    bind_poses: if mesh.bind_poses.is_empty() {
+                        vec![IDENTITY]
+                    } else {
+                        mesh.bind_poses.clone()
+                    },
                     animations: mesh.animations.clone(),
                     model: mesh.transform.0,
                     world_bounds,
@@ -8816,21 +8859,35 @@ impl Renderer {
     /// that program has no palette of its own, exactly as in Unity, where
     /// the engine skins before the draw) and the palette copy a
     /// shader-skinning program's block is filled from.
+    ///
+    /// Blend shapes morph the bind-pose stream on the CPU first
+    /// (`unity_scene::skin::apply_blend_shapes_into`), and every path skins
+    /// the morphed stream: the reproduction GPU vertex shader reads it as
+    /// its vertex buffer, the CPU path and the pre-skinned real stream skin
+    /// it here, and a shader-skinning real program reads it as its bind
+    /// pose. A runtime weight change marks the mesh dirty and forces this
+    /// re-evaluation at an unchanged time.
     fn update_bones(&self, scene: &GpuScene, time: f32) {
         let mode = self.skinning_mode.get();
         let mode_changed = self.skinning_applied.get() != Some(mode);
         let real_active = self.real_shaders_active();
         let mut palette = self.palette.borrow_mut();
         let mut flat = self.palette_flat.borrow_mut();
+        let mut morph = self.morph_scratch.borrow_mut();
         for mesh in &scene.skinned_meshes {
+            let morph_dirty = mesh.blend_dirty.get();
             let prev = mesh.time.get();
-            let time_changed = mode_changed || prev < 0.0 || (prev - time).abs() > f32::EPSILON;
+            let time_changed =
+                mode_changed || morph_dirty || prev < 0.0 || (prev - time).abs() > f32::EPSILON;
             // The real path may have been switched on at a time the
             // reproduction streams already reflect; its own stream/palette
-            // then still needs this frame's pose.
-            let real_stale = real_active
+            // then still needs this frame's pose. A blend-shape change
+            // refreshes the real streams even while the path is off, so
+            // switching it on later cannot show a stale morph.
+            let real_stale = (real_active || morph_dirty)
                 && ((mesh.real_skinned_vertex.is_some()
-                    && (mesh.real_vertex_time.get() < 0.0
+                    && (morph_dirty
+                        || mesh.real_vertex_time.get() < 0.0
                         || (mesh.real_vertex_time.get() - time).abs() > f32::EPSILON))
                     || (mesh.real_bind_vertex.is_some()
                         && mesh.palette.borrow().len() != mesh.bones_data.len()));
@@ -8850,11 +8907,41 @@ impl Renderer {
             if mesh.real_bind_vertex.is_some() {
                 mesh.palette.borrow_mut().clone_from(&palette);
             }
-            if real_active {
+            // The morphed bind-pose stream every path skins, computed only
+            // when a consumer needs it this frame: a dirty morph (the GPU
+            // vertex buffer and the real bind buffer re-upload it), the CPU
+            // skinning path, or the pre-skinned real stream.
+            let morph_active = !mesh.blend_shapes.is_empty()
+                && mesh
+                    .blend_shape_weights
+                    .iter()
+                    .any(|w| *w != 0.0 && w.is_finite());
+            let need_base = morph_dirty
+                || mode_changed
+                || mode == SkinningMode::Cpu
+                || (real_active && mesh.real_skinned_vertex.is_some());
+            let base: &[f32] = if (morph_active || morph_dirty) && need_base {
+                skin::apply_blend_shapes_into(
+                    &mesh.vertex_data,
+                    &mesh.blend_shapes,
+                    &mesh.blend_shape_weights,
+                    &mut morph,
+                );
+                &morph
+            } else {
+                &mesh.vertex_data
+            };
+            if morph_dirty {
+                if let Some(buffer) = &mesh.real_bind_vertex {
+                    self.queue
+                        .write_buffer(buffer, 0, bytemuck::cast_slice(base));
+                }
+            }
+            if real_active || morph_dirty {
                 if let Some(buffer) = &mesh.real_skinned_vertex {
                     let mut scratch = self.skin_scratch.borrow_mut();
                     skin::skin_cpu_stream_into(
-                        &mesh.vertex_data,
+                        base,
                         &mesh.skin_indices,
                         &mesh.skin_weights,
                         &palette,
@@ -8867,17 +8954,19 @@ impl Renderer {
                 }
             }
             if !time_changed {
+                mesh.blend_dirty.set(false);
                 continue;
             }
             match mode {
                 SkinningMode::Gpu => {
+                    if mode_changed || morph_dirty {
+                        // Restore the source stream and weights the CPU path
+                        // overwrote, morphed by the current blend shapes:
+                        // the vertex shader skins this stream.
+                        self.queue
+                            .write_buffer(&mesh.vertex, 0, bytemuck::cast_slice(base));
+                    }
                     if mode_changed {
-                        // Restore the source stream and weights the CPU path overwrote.
-                        self.queue.write_buffer(
-                            &mesh.vertex,
-                            0,
-                            bytemuck::cast_slice(&mesh.vertex_data),
-                        );
                         self.queue.write_buffer(
                             &mesh.bone_attrs.1,
                             0,
@@ -8904,7 +8993,7 @@ impl Renderer {
                     // palette and one unit weight per vertex, drawing it unchanged.
                     let mut scratch = self.skin_scratch.borrow_mut();
                     skin::skin_cpu_stream_into(
-                        &mesh.vertex_data,
+                        base,
                         &mesh.skin_indices,
                         &mesh.skin_weights,
                         &palette,
@@ -8930,6 +9019,7 @@ impl Renderer {
                 }
             }
             mesh.time.set(time);
+            mesh.blend_dirty.set(false);
         }
         self.skinning_applied.set(Some(mode));
     }
@@ -11124,6 +11214,73 @@ impl GpuScene {
             mesh.world_bounds = mesh.local_bounds.transformed(&model).expanded(2.0);
         }
     }
+
+    /// The blend-shape channel names of one skinned mesh (by its ordinal
+    /// among uploaded skinned meshes, as in [`Self::set_skinned_model`]),
+    /// in channel order; empty for a mesh without blend shapes or an
+    /// out-of-range ordinal.
+    pub fn blend_shape_names(&self, ordinal: usize) -> Vec<&str> {
+        self.skinned_meshes
+            .get(ordinal)
+            .map(|mesh| {
+                mesh.blend_shapes
+                    .iter()
+                    .map(|shape| shape.name.as_str())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// The current weight of one blend-shape channel (Unity's 0..=100
+    /// scale); `None` for an out-of-range mesh or channel.
+    pub fn blend_shape_weight(&self, ordinal: usize, index: usize) -> Option<f32> {
+        let mesh = self.skinned_meshes.get(ordinal)?;
+        if index >= mesh.blend_shapes.len() {
+            return None;
+        }
+        Some(mesh.blend_shape_weights.get(index).copied().unwrap_or(0.0))
+    }
+
+    /// Set one blend-shape channel's weight at runtime (Unity's 0..=100
+    /// scale; values outside extrapolate). The next frame re-evaluates the
+    /// mesh in every path — reproduction CPU/GPU skinning and both
+    /// real-shader skinning shapes — even at an unchanged animation time.
+    /// Returns `false` for an out-of-range mesh or channel.
+    pub fn set_blend_shape_weight(&mut self, ordinal: usize, index: usize, weight: f32) -> bool {
+        let Some(mesh) = self.skinned_meshes.get_mut(ordinal) else {
+            return false;
+        };
+        if index >= mesh.blend_shapes.len() {
+            return false;
+        }
+        if mesh.blend_shape_weights.len() < mesh.blend_shapes.len() {
+            mesh.blend_shape_weights
+                .resize(mesh.blend_shapes.len(), 0.0);
+        }
+        if mesh.blend_shape_weights[index] != weight {
+            mesh.blend_shape_weights[index] = weight;
+            mesh.blend_dirty.set(true);
+        }
+        true
+    }
+
+    /// [`Self::set_blend_shape_weight`] by channel name; `false` when the
+    /// mesh has no channel of that name.
+    pub fn set_blend_shape_weight_by_name(
+        &mut self,
+        ordinal: usize,
+        name: &str,
+        weight: f32,
+    ) -> bool {
+        let Some(index) = self.skinned_meshes.get(ordinal).and_then(|mesh| {
+            mesh.blend_shapes
+                .iter()
+                .position(|shape| shape.name == name)
+        }) else {
+            return false;
+        };
+        self.set_blend_shape_weight(ordinal, index, weight)
+    }
 }
 
 pub(crate) struct GpuGeometry {
@@ -11222,6 +11379,14 @@ pub(crate) struct GpuSkinnedMesh {
     /// Source bone indices/weights, kept for the CPU path and for restoring GPU weights.
     skin_indices: Vec<u32>,
     skin_weights: Vec<f32>,
+    /// The mesh's blend-shape channels, kept so a weight change can
+    /// re-evaluate the morphed stream.
+    blend_shapes: Vec<BlendShape>,
+    /// Current channel weights, parallel to `blend_shapes`.
+    blend_shape_weights: Vec<f32>,
+    /// A weight changed since the uploaded streams were last evaluated
+    /// (set at upload when the authored weights already move vertices).
+    blend_dirty: Cell<bool>,
     pub(crate) index: wgpu::Buffer,
     pub(crate) bone_attrs: (wgpu::Buffer, wgpu::Buffer),
     layer: RenderLayer,

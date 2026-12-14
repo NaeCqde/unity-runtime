@@ -28,7 +28,11 @@ pub fn frame_scene_at(
 ) -> Camera {
     let mut positions: Vec<[f32; 3]> = Vec::new();
     for mesh in &scene.meshes {
-        let skinned = (mesh.skin.is_some() && !mesh.bones.is_empty()).then(|| {
+        // A blend-shape mesh frames at its morphed positions too, even
+        // without bones (`skin_cpu` morphs, then skins when it can).
+        let skinned = ((mesh.skin.is_some() && !mesh.bones.is_empty())
+            || mesh.blend_shapes_active())
+        .then(|| {
             let poses = mesh.animations.first().map_or_else(
                 || {
                     mesh.bones
