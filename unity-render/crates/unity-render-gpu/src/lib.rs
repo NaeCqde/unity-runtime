@@ -32,6 +32,8 @@ pub mod renderer;
 pub mod shaders;
 #[cfg(feature = "tensor")]
 pub mod tensor;
+#[cfg(feature = "vr")]
+pub mod vr_display;
 
 pub use gpu_devices::{
     dual_adapter_indices, dual_preset_weight, list_gpu_adapters, resolve_adapter_index,
@@ -58,6 +60,11 @@ pub use renderer::{FrameStats, Renderer, SkinningMode};
 pub use shaders::{QualityTier, ShaderMode, REPRODUCTION_ENABLED};
 #[cfg(feature = "tensor")]
 pub use tensor::TensorMatmulProvider;
+#[cfg(feature = "vr")]
+pub use vr_display::{
+    select_vr_display_mode, side_by_side_viewports, DistortionCorrection, ExternalDisplayVrConfig,
+    EyeViewport, VrDisplayMode, VrRuntimeProbe,
+};
 /// The wgpu version this renderer was built against, re-exported so an application can name the
 /// surface types ([`wgpu::Surface`], [`wgpu::SurfaceConfiguration`]) and the frame format without
 /// depending on a possibly different wgpu of its own.

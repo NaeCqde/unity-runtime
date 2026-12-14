@@ -70,6 +70,24 @@ which cross-builds from an x64 host and keeps fat LTO. Existing x64
 profiles are unchanged. Fallbacks (adapter, backend or provider) always
 warn on stderr; stdout is left to the host.
 
+### VR headset as an external display (Android)
+
+A DP-input VR headset plugged into an Android phone (USB-C DisplayPort Alt
+Mode) enumerates, without root, as an ordinary external display: the host
+app owns a surface on it and can draw into that surface. Rootless Android
+does not provide a VR direct mode — lens distortion, reprojection and
+tracking need an OpenXR runtime for that headset, when one exists.
+
+`unity-render-gpu` (the `vr` feature) models both paths:
+`select_vr_display_mode` takes a host `VrRuntimeProbe`; with a runtime the
+host submits per-eye swapchain textures through OpenXR (drawn with
+`Renderer::draw_into`), and without one it falls back — always warning on
+stderr — to `Renderer::draw_stereo_side_by_side`, which draws both eyes
+side by side straight into the external display's surface texture.
+Distortion correction on that path is the host's later stage
+(`DistortionCorrection::HostProvided`) or absent. Desktop VR behaviour
+(explicit `--vr <DEVICE>`, never auto-entered) is unchanged.
+
 ## Using it
 
 ```sh
