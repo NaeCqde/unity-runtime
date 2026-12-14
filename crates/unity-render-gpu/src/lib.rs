@@ -25,8 +25,8 @@ pub mod renderer;
 pub mod shaders;
 
 pub use real_shaders::{
-    convert_spirv_to_wgsl, decide_route, merge_stage_conversions, ConvertedShader, RealShaderError,
-    RouteDecision, ShaderRoute,
+    classify_skinning, convert_spirv_to_wgsl, decide_route, merge_stage_conversions, BonePalette,
+    ConvertedShader, RealShaderError, RouteDecision, ShaderRoute, SkinningCompat,
 };
 #[cfg(feature = "vr")]
 pub use renderer::FoveationConfig;

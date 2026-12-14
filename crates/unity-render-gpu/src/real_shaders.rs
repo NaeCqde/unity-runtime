@@ -45,9 +45,30 @@
 //! property name with Unity's defaults for missing slots, maps vertex inputs from
 //! the pass's bind channels (falling back to input names), and reflects the pass
 //! render state (blend/depth/cull/offset/alpha-to-coverage) into the pipeline.
-//! Anything unsupported — storage resources, depth/comparison sampling, vertex
-//! channels the render stream does not carry, a pipeline wgpu rejects — falls
-//! back to reproduction for that material, with the reason in its route label.
+//! Anything unsupported — storage resources other than a bone palette,
+//! depth/comparison sampling, vertex channels the render stream does not
+//! carry, a pipeline wgpu rejects — falls back to reproduction for that
+//! material, with the reason in its route label.
+//!
+//! # Skinning
+//!
+//! Unity skins a `SkinnedMeshRenderer` mesh *before* the material draw (CPU
+//! skinning, or a compute / transform-feedback pass under GPU skinning): the
+//! material's vertex shader receives already-skinned `POSITION` / `NORMAL` /
+//! `TANGENT` and normally declares no blend-weight/index inputs and no bone
+//! palette at all. [`classify_skinning`] reads that off the reflection. The
+//! common case ([`SkinningCompat::PreSkinned`]) is fed the renderer's
+//! CPU-skinned vertex stream, exactly the vertices Unity would have handed
+//! the program, so nothing skins twice. A custom program that declares
+//! `BLENDWEIGHT` / `BLENDINDICES` inputs *and* a recognised bone-palette
+//! binding (a `mat4` array named like `unity_SkinBoneMatrices` in a uniform
+//! or storage block) skins in the shader instead
+//! ([`SkinningCompat::ShaderSkins`]): it is fed bind-pose vertices, the skin
+//! attributes and the palette, and the CPU stream is *not* applied. Anything
+//! in between — blend inputs with no palette to read, a palette with no
+//! blend inputs, a palette layout the filler cannot write — is
+//! [`SkinningCompat::Unsupported`] and falls back to reproduction, because
+//! guessing either way draws the bind pose or skins twice.
 
 use unity_render_core::model::ShaderFamily;
 
@@ -98,7 +119,7 @@ pub struct MemberInfo {
     pub components: u8,
     /// Matrix columns (1 for non-matrices).
     pub columns: u8,
-    /// Array length (1 for non-arrays).
+    /// Array length (1 for non-arrays, 0 for a runtime-sized array).
     pub array_len: u32,
     /// Byte stride between array elements (0 for non-arrays).
     pub array_stride: u32,
@@ -415,7 +436,9 @@ fn flatten_members(
         naga::TypeInner::Array { base, size, stride } => {
             let len = match size {
                 naga::ArraySize::Constant(n) => n.get(),
-                _ => 1,
+                // Runtime-sized (storage) array: 0, so a fixed length-1
+                // array stays distinguishable from it.
+                _ => 0,
             };
             flatten_members(
                 module,
@@ -675,6 +698,231 @@ pub fn select_variant_candidate<'a>(
     best.map(|(candidate, _)| candidate)
 }
 
+/// Mesh channel of the blend weights (Unity `VertexAttribute.BlendWeight`).
+pub const CHANNEL_BLEND_WEIGHT: i64 = 12;
+/// Mesh channel of the blend indices (Unity `VertexAttribute.BlendIndices`).
+pub const CHANNEL_BLEND_INDICES: i64 = 13;
+
+/// The mesh channel a vertex input reads when it is a skinning input: the
+/// pass's bind channels first (`(source, target)` pairs, target = shader
+/// location), then the input name (`in_BLENDWEIGHT0`, `BLENDINDICES`, ...).
+/// `None` for every non-skinning input.
+pub fn blend_channel(input: &VertexInputInfo, channels: &[(i64, i64)]) -> Option<i64> {
+    if let Some((source, _)) = channels
+        .iter()
+        .find(|(_, target)| *target == i64::from(input.location))
+    {
+        return matches!(*source, CHANNEL_BLEND_WEIGHT | CHANNEL_BLEND_INDICES).then_some(*source);
+    }
+    let upper = input.name.as_deref()?.to_ascii_uppercase();
+    if upper.contains("BLENDWEIGHT")
+        || upper.contains("BLEND_WEIGHT")
+        || upper.contains("BONEWEIGHT")
+        || upper.contains("SKINWEIGHT")
+    {
+        Some(CHANNEL_BLEND_WEIGHT)
+    } else if upper.contains("BLENDINDICES")
+        || upper.contains("BLEND_INDICES")
+        || upper.contains("BLENDINDEX")
+        || upper.contains("BONEINDICES")
+        || upper.contains("BONEINDEX")
+        || upper.contains("SKININDICES")
+    {
+        Some(CHANNEL_BLEND_INDICES)
+    } else {
+        None
+    }
+}
+
+/// A bone palette a converted program reads: a `mat4` (or `mat4x3`) array
+/// member of a uniform/storage block, located by reflection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BonePalette {
+    /// Bind group of the block holding the palette.
+    pub group: u32,
+    /// Binding index of that block.
+    pub binding: u32,
+    /// Whether the block is a storage buffer (a `StructuredBuffer` in HLSL)
+    /// rather than a uniform block.
+    pub storage: bool,
+    /// The palette member's name (`unity_SkinBoneMatrices`, ...), or the
+    /// binding's when the member is unnamed.
+    pub name: String,
+    /// Byte offset of the first matrix inside the block.
+    pub member_offset: u32,
+    /// Matrix columns the shader reads: 4 for `mat4`, 3 for `mat4x3`.
+    pub columns: u8,
+    /// Palette capacity in bones; `None` for a runtime-sized storage array.
+    pub array_len: Option<u32>,
+    /// Byte stride between consecutive matrices.
+    pub array_stride: u32,
+}
+
+impl BonePalette {
+    /// One-line description for route labels, e.g.
+    /// `unity_SkinBoneMatrices (uniform, 64 mat4)`.
+    pub fn label(&self) -> String {
+        let kind = if self.storage { "storage" } else { "uniform" };
+        let shape = if self.columns == 3 { "mat4x3" } else { "mat4" };
+        match self.array_len {
+            Some(len) => format!("{} ({kind}, {len} {shape})", self.name),
+            None => format!("{} ({kind}, runtime {shape} array)", self.name),
+        }
+    }
+
+    /// Whether a mesh with `bones` bones fits this palette. A runtime-sized
+    /// storage array fits any count the filler has room for (the draw side
+    /// caps that); a fixed uniform array is a hard capacity.
+    pub fn fits(&self, bones: usize) -> bool {
+        self.array_len.is_none_or(|len| bones <= len as usize)
+    }
+}
+
+/// How a converted program expects skinning to happen (see the module docs).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SkinningCompat {
+    /// No blend inputs and no palette: the engine skins before the draw, so
+    /// the program is fed already-skinned vertices (Unity's normal shape).
+    PreSkinned,
+    /// Blend weight/index inputs plus this palette: the program skins in
+    /// its vertex shader and is fed bind-pose vertices and the palette.
+    ShaderSkins(BonePalette),
+    /// A shape the compatibility layer cannot feed without guessing; the
+    /// material falls back to reproduction for this reason.
+    Unsupported(String),
+}
+
+impl SkinningCompat {
+    /// The skinning half of a route label.
+    pub fn label(&self) -> String {
+        match self {
+            SkinningCompat::PreSkinned => "skinning: pre-skinned vertices                 (no blend inputs or bone palette; engine-side skinning, not applied twice)"
+                .to_owned(),
+            SkinningCompat::ShaderSkins(palette) => format!(
+                "skinning: shader skins bind pose via palette {} + blend weight/index inputs",
+                palette.label()
+            ),
+            SkinningCompat::Unsupported(reason) => format!("skinning unsupported: {reason}"),
+        }
+    }
+}
+
+/// Whether a name looks like a bone palette (`unity_SkinBoneMatrices`,
+/// `_BoneMatrices`, `_SkinMatrices`, ...). Deliberately name-based: a
+/// `mat4` array with any other name is some other per-draw data (instance
+/// matrices, light matrices) and must not be filled with bones.
+fn is_palette_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains("bone") || lower.contains("skin")
+}
+
+/// Decide how a converted vertex program skins, from its vertex inputs, the
+/// pass's bind channels and the merged bindings. See [`SkinningCompat`].
+pub fn classify_skinning(
+    inputs: &[VertexInputInfo],
+    channels: &[(i64, i64)],
+    bindings: &[BindingInfo],
+) -> SkinningCompat {
+    let mut has_weights = false;
+    let mut has_indices = false;
+    for input in inputs {
+        match blend_channel(input, channels) {
+            Some(CHANNEL_BLEND_WEIGHT) => has_weights = true,
+            Some(CHANNEL_BLEND_INDICES) => has_indices = true,
+            _ => {}
+        }
+    }
+    // Palette candidates: palette-named members (or members of a
+    // palette-named block) in uniform/storage blocks. A candidate whose
+    // layout is not a writable matrix array is remembered, so the fallback
+    // reason names the layout instead of claiming there is no palette.
+    let mut palettes: Vec<BonePalette> = Vec::new();
+    let mut malformed: Option<String> = None;
+    for binding in bindings {
+        let storage = match binding.kind {
+            BindingKind::UniformBuffer => false,
+            BindingKind::StorageBuffer => true,
+            _ => continue,
+        };
+        let binding_name = binding.name.as_deref().unwrap_or("");
+        for member in &binding.members {
+            let member_name = member.name.as_deref().unwrap_or("");
+            if !is_palette_name(member_name) && !is_palette_name(binding_name) {
+                continue;
+            }
+            let name = if member_name.is_empty() {
+                binding_name.to_owned()
+            } else {
+                member_name.to_owned()
+            };
+            let is_matrix_array = member.scalar == ScalarKind::Float
+                && member.components == 4
+                && matches!(member.columns, 3 | 4)
+                && member.array_stride >= u32::from(member.columns) * 16;
+            if !is_matrix_array {
+                malformed.get_or_insert_with(|| {
+                    format!(
+                        "bone palette {name} has an unsupported layout                          ({} column(s) x {} component(s), array stride {});                          expected a mat4/mat4x3 array",
+                        member.columns, member.components, member.array_stride
+                    )
+                });
+                continue;
+            }
+            // Reflection reports a runtime-sized array as length 0.
+            let array_len = if member.array_len == 0 {
+                None
+            } else {
+                Some(member.array_len)
+            };
+            palettes.push(BonePalette {
+                group: binding.group,
+                binding: binding.binding,
+                storage,
+                name,
+                member_offset: member.offset,
+                columns: member.columns,
+                array_len,
+                array_stride: member.array_stride,
+            });
+        }
+    }
+    match (has_weights, has_indices) {
+        (false, false) => {
+            if let Some(palette) = palettes.first() {
+                SkinningCompat::Unsupported(format!(
+                    "bone palette {} but no blend weight/index inputs;                      cannot tell how the program fetches bone indices",
+                    palette.label()
+                ))
+            } else if let Some(reason) = malformed {
+                SkinningCompat::Unsupported(reason)
+            } else {
+                SkinningCompat::PreSkinned
+            }
+        }
+        (true, true) => match palettes.len() {
+            1 => SkinningCompat::ShaderSkins(palettes.remove(0)),
+            0 => SkinningCompat::Unsupported(malformed.unwrap_or_else(|| {
+                "blend weight/index inputs but no recognised bone palette binding                  (expected a mat4 array named like unity_SkinBoneMatrices or                  _BoneMatrices in a uniform/storage block); feeding pre-skinned                  vertices would skin twice, bind pose would not move"
+                    .to_owned()
+            })),
+            _ => SkinningCompat::Unsupported(format!(
+                "multiple bone palette candidates ({})",
+                palettes
+                    .iter()
+                    .map(BonePalette::label)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )),
+        },
+        (true, false) => SkinningCompat::Unsupported(
+            "blend weight inputs but no blend index inputs".to_owned(),
+        ),
+        (false, true) => SkinningCompat::Unsupported(
+            "blend index inputs but no blend weight inputs".to_owned(),
+        ),
+    }
+}
+
 /// The role a converted binding plays in the Unity compatibility layer: where the
 /// renderer fills it from.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -691,6 +939,10 @@ pub enum UnityBindingRole {
     MaterialSampler(String),
     /// A renderer-supplied texture (depth, opaque/grab pass, shadow map, ...).
     BuiltinTexture(String),
+    /// A standalone bone-palette block, by palette name; filled per skinned
+    /// draw (see [`classify_skinning`]). A palette inside a larger block
+    /// keeps that block's role.
+    BonePalette(String),
     /// Not recognised: the caller must decide, or fall back.
     Unknown,
 }
@@ -760,6 +1012,8 @@ pub fn is_unity_builtin_uniform(name: &str) -> bool {
             | "unity_LODFade"
             | "unity_WorldTransformParams"
             | "unity_RenderingLayer"
+            | "unity_SkinBoneMatrices"
+            | "unity_BoneMatrices"
     ) || name.starts_with("unity_")
         || name.starts_with("_Light")
 }
@@ -794,6 +1048,16 @@ fn is_builtin_texture(name: &str) -> bool {
 pub fn classify_binding(binding: &BindingInfo) -> UnityBindingRole {
     let name = binding.name.as_deref().unwrap_or("");
     match binding.kind {
+        BindingKind::UniformBuffer | BindingKind::StorageBuffer
+            if is_palette_name(name)
+                && !binding.members.is_empty()
+                && binding
+                    .members
+                    .iter()
+                    .all(|m| m.name.as_deref().is_some_and(is_palette_name) && m.columns >= 3) =>
+        {
+            UnityBindingRole::BonePalette(name.to_owned())
+        }
         BindingKind::UniformBuffer | BindingKind::StorageBuffer => match name {
             "UnityPerDraw" | "UnityPerDrawSprite" => UnityBindingRole::PerDrawUniforms,
             "UnityPerMaterial" => UnityBindingRole::PerMaterialUniforms,
@@ -925,6 +1189,147 @@ mod tests {
         assert_eq!(pick(&["SHADOWS"]), Some(1));
         assert_eq!(pick(&["FOG", "SHADOWS"]), Some(2));
         assert_eq!(pick(&["FOG"]), Some(0));
+    }
+
+    #[test]
+    fn skinning_classification_reads_inputs_and_palette() {
+        let input = |location: u32, name: &str, scalar: ScalarKind| VertexInputInfo {
+            location,
+            name: Some(name.to_owned()),
+            scalar,
+            components: 4,
+        };
+        let pos = input(0, "in_POSITION0", ScalarKind::Float);
+        let weights = input(2, "in_BLENDWEIGHT0", ScalarKind::Float);
+        let indices = input(3, "in_BLENDINDICES0", ScalarKind::Uint);
+        let palette_binding = |kind: BindingKind, columns: u8, array_len: u32| BindingInfo {
+            group: 0,
+            binding: 5,
+            name: Some("UnityPerDraw".into()),
+            kind,
+            members: vec![MemberInfo {
+                name: Some("unity_SkinBoneMatrices".into()),
+                offset: 64,
+                size: 64,
+                scalar: ScalarKind::Float,
+                components: 4,
+                columns,
+                array_len,
+                array_stride: u32::from(columns) * 16,
+            }],
+            size: 64 + array_len * u32::from(columns) * 16,
+            texture: None,
+            sampler_comparison: false,
+            visibility: 1,
+        };
+
+        // Unity's normal shape: no blend inputs, no palette. The engine
+        // skins before the draw, so the program gets pre-skinned vertices.
+        assert_eq!(
+            classify_skinning(std::slice::from_ref(&pos), &[], &[]),
+            SkinningCompat::PreSkinned
+        );
+        // Blend inputs plus a fixed uniform palette: the shader skins.
+        let compat = classify_skinning(
+            &[pos.clone(), weights.clone(), indices.clone()],
+            &[],
+            &[palette_binding(BindingKind::UniformBuffer, 4, 64)],
+        );
+        match &compat {
+            SkinningCompat::ShaderSkins(palette) => {
+                assert_eq!(palette.name, "unity_SkinBoneMatrices");
+                assert_eq!(palette.array_len, Some(64));
+                assert!(!palette.storage);
+                assert!(palette.fits(64));
+                assert!(!palette.fits(65));
+            }
+            other => panic!("expected ShaderSkins, got {other:?}"),
+        }
+        assert!(compat.label().contains("unity_SkinBoneMatrices"));
+        // Bind channels identify the blend inputs even without names, and a
+        // runtime-sized storage array (reflected as length 1) fits any mesh.
+        let unnamed = |location: u32, scalar: ScalarKind| VertexInputInfo {
+            location,
+            name: None,
+            scalar,
+            components: 4,
+        };
+        let compat = classify_skinning(
+            &[
+                unnamed(0, ScalarKind::Float),
+                unnamed(2, ScalarKind::Float),
+                unnamed(3, ScalarKind::Uint),
+            ],
+            &[(0, 0), (12, 2), (13, 3)],
+            &[palette_binding(BindingKind::StorageBuffer, 4, 0)],
+        );
+        match &compat {
+            SkinningCompat::ShaderSkins(palette) => {
+                assert!(palette.storage);
+                assert_eq!(palette.array_len, None);
+                assert!(palette.fits(10_000));
+            }
+            other => panic!("expected ShaderSkins, got {other:?}"),
+        }
+        // A fixed length-1 storage palette is not a runtime array.
+        match classify_skinning(
+            &[weights.clone(), indices.clone()],
+            &[],
+            &[palette_binding(BindingKind::StorageBuffer, 4, 1)],
+        ) {
+            SkinningCompat::ShaderSkins(palette) => {
+                assert_eq!(palette.array_len, Some(1));
+                assert!(!palette.fits(2));
+            }
+            other => panic!("expected ShaderSkins, got {other:?}"),
+        }
+        // mat4x3 palettes are writable too.
+        assert!(matches!(
+            classify_skinning(
+                &[weights.clone(), indices.clone()],
+                &[],
+                &[palette_binding(BindingKind::UniformBuffer, 3, 32)],
+            ),
+            SkinningCompat::ShaderSkins(_)
+        ));
+        // Blend inputs without a palette: guessing either way is wrong.
+        match classify_skinning(&[pos.clone(), weights.clone(), indices.clone()], &[], &[]) {
+            SkinningCompat::Unsupported(reason) => {
+                assert!(reason.contains("no recognised bone palette"), "{reason}")
+            }
+            other => panic!("expected Unsupported, got {other:?}"),
+        }
+        // A palette without blend inputs is just as unguessable.
+        match classify_skinning(
+            std::slice::from_ref(&pos),
+            &[],
+            &[palette_binding(BindingKind::UniformBuffer, 4, 64)],
+        ) {
+            SkinningCompat::Unsupported(reason) => {
+                assert!(reason.contains("no blend weight/index"), "{reason}")
+            }
+            other => panic!("expected Unsupported, got {other:?}"),
+        }
+        // Half a skinning input set, and a vec4-array "palette" layout.
+        assert!(matches!(
+            classify_skinning(std::slice::from_ref(&weights), &[], &[]),
+            SkinningCompat::Unsupported(_)
+        ));
+        let mut vec4_palette = palette_binding(BindingKind::UniformBuffer, 1, 192);
+        vec4_palette.members[0].array_stride = 16;
+        match classify_skinning(&[weights, indices], &[], &[vec4_palette]) {
+            SkinningCompat::Unsupported(reason) => {
+                assert!(reason.contains("unsupported layout"), "{reason}")
+            }
+            other => panic!("expected Unsupported, got {other:?}"),
+        }
+        // A standalone palette block classifies by role.
+        let mut standalone = palette_binding(BindingKind::StorageBuffer, 4, 0);
+        standalone.name = Some("unity_SkinBoneMatrices".into());
+        assert_eq!(
+            classify_binding(&standalone),
+            UnityBindingRole::BonePalette("unity_SkinBoneMatrices".into())
+        );
     }
 
     #[test]

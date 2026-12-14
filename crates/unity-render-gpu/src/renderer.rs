@@ -3026,6 +3026,22 @@ impl Renderer {
                 if mat_list.is_empty() {
                     continue;
                 }
+                // A shader-skinning real program declares blend inputs even
+                // for a static mesh: give the geometry unit weights (the
+                // draw feeds it an identity palette, so it stays put).
+                if geometries[geo_idx].skin_dummy.is_none()
+                    && mat_list.iter().any(|&mat| {
+                        materials[mat].real.as_ref().is_some_and(|real| {
+                            matches!(
+                                real.skin_compat(),
+                                crate::real_shaders::SkinningCompat::ShaderSkins(_)
+                            )
+                        })
+                    })
+                {
+                    geometries[geo_idx].skin_dummy =
+                        Some(self.skin_dummy_buffers(mesh.vertex_count));
+                }
 
                 // `lightmap_assignment` is `None` for a mesh without UV2 however it was
                 // assigned, which is the ordinary-lighting fallback.
@@ -3163,9 +3179,72 @@ impl Renderer {
                 } else {
                     (None, NO_SH)
                 };
+                // Real-path streams, by the skinning shape of the
+                // materials this mesh uses: a pre-skinned program reads a
+                // CPU-skinned stream (filled per frame), a shader-skinning
+                // program the bind pose plus source weights/indices.
+                let mut real_skinned_vertex = None;
+                let mut real_bind_vertex = None;
+                let mut real_skin_weights = None;
+                let mut real_indices_f32 = None;
+                for sub in &submeshes {
+                    let Some(real) = &materials[sub.material].real else {
+                        continue;
+                    };
+                    match real.skin_compat() {
+                        crate::real_shaders::SkinningCompat::PreSkinned => {
+                            if real_skinned_vertex.is_none() {
+                                real_skinned_vertex =
+                                    Some(self.device.create_buffer(&wgpu::BufferDescriptor {
+                                        label: Some("real-shader skinned vertices"),
+                                        size: (mesh.vertex_data.len() * 4) as u64,
+                                        usage: wgpu::BufferUsages::VERTEX
+                                            | wgpu::BufferUsages::COPY_DST,
+                                        mapped_at_creation: false,
+                                    }));
+                            }
+                        }
+                        crate::real_shaders::SkinningCompat::ShaderSkins(_) => {
+                            if real_bind_vertex.is_none() {
+                                real_bind_vertex = Some(self.device.create_buffer_init(
+                                    &wgpu::util::BufferInitDescriptor {
+                                        label: Some("real-shader bind-pose vertices"),
+                                        contents: bytemuck::cast_slice(&mesh.vertex_data),
+                                        usage: wgpu::BufferUsages::VERTEX,
+                                    },
+                                ));
+                                real_skin_weights = Some(self.device.create_buffer_init(
+                                    &wgpu::util::BufferInitDescriptor {
+                                        label: Some("real-shader blend weights"),
+                                        contents: bytemuck::cast_slice(&skin_data.weights),
+                                        usage: wgpu::BufferUsages::VERTEX,
+                                    },
+                                ));
+                            }
+                            if real.indices_float() && real_indices_f32.is_none() {
+                                let indices: Vec<f32> =
+                                    skin_data.indices.iter().map(|&i| i as f32).collect();
+                                real_indices_f32 = Some(self.device.create_buffer_init(
+                                    &wgpu::util::BufferInitDescriptor {
+                                        label: Some("real-shader blend indices (float)"),
+                                        contents: bytemuck::cast_slice(&indices),
+                                        usage: wgpu::BufferUsages::VERTEX,
+                                    },
+                                ));
+                            }
+                        }
+                        crate::real_shaders::SkinningCompat::Unsupported(_) => {}
+                    }
+                }
                 skinned_meshes.push(GpuSkinnedMesh {
                     vertex,
                     uv2,
+                    real_skinned_vertex,
+                    real_bind_vertex,
+                    real_skin_weights,
+                    real_indices_f32,
+                    palette: RefCell::new(Vec::new()),
+                    real_vertex_time: Cell::new(-1.0),
                     lightmap: assignment.map(|a| a.index),
                     lightmap_st: assignment
                         .map(|a| a.scale_offset)
@@ -3198,6 +3277,31 @@ impl Renderer {
             && !has_components
         {
             bail!("the scene has no drawable geometry");
+        }
+
+        // A skinned mesh with more bones than a shader-skinning program's
+        // palette holds falls back to reproduction for that mesh; say so in
+        // the material's route label, with the numbers.
+        for (mat_idx, material) in materials.iter_mut().enumerate() {
+            let Some(crate::real_shaders::SkinningCompat::ShaderSkins(palette)) =
+                material.real.as_ref().map(|real| real.skin_compat())
+            else {
+                continue;
+            };
+            let capacity = palette
+                .array_len
+                .map_or(crate::real_draw::RUNTIME_PALETTE_BONES, |len| len as usize);
+            let max_bones = skinned_meshes
+                .iter()
+                .filter(|mesh| mesh.submeshes.iter().any(|sub| sub.material == mat_idx))
+                .map(|mesh| mesh.bones_data.len())
+                .max()
+                .unwrap_or(0);
+            if max_bones > capacity {
+                material.route.reason.push_str(&format!(
+                    "; skinned meshes over the palette capacity fall back to                      reproduction (max {max_bones} bones > {capacity})"
+                ));
+            }
         }
 
         // The key directional light and its shadow cascades. The cascade textures are
@@ -4217,6 +4321,7 @@ impl Renderer {
         GpuGeometry {
             vertex,
             uv2,
+            skin_dummy: None,
             index,
             submesh_lods,
             max_lods,
@@ -4248,6 +4353,33 @@ impl Renderer {
     /// Upload a mesh's second UV set, or zeros when it has none: the vertex layout always
     /// carries the attribute, and an unlightmapped mesh's zeros are never sampled because its
     /// draw binds the disabled lightmap group.
+    /// Unit blend indices/weights for `vertex_count` static vertices: index
+    /// 0 at weight 1, which with an identity palette leaves a
+    /// shader-skinning program's static draw unmoved.
+    fn skin_dummy_buffers(&self, vertex_count: u32) -> (wgpu::Buffer, wgpu::Buffer) {
+        let count = vertex_count.max(1) as usize;
+        let indices = vec![0u32; count * 4];
+        let weights: Vec<f32> = (0..count).flat_map(|_| [1.0, 0.0, 0.0, 0.0]).collect();
+        let make = |label: &'static str, contents: &[u8]| {
+            self.device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some(label),
+                    contents,
+                    usage: wgpu::BufferUsages::VERTEX,
+                })
+        };
+        (
+            make(
+                "real-shader dummy blend indices",
+                bytemuck::cast_slice(&indices),
+            ),
+            make(
+                "real-shader dummy blend weights",
+                bytemuck::cast_slice(&weights),
+            ),
+        )
+    }
+
     fn upload_uv2(&self, mesh: &unity_render_core::RenderMesh) -> wgpu::Buffer {
         let zeros;
         let data: &[[f32; 2]] = if mesh.has_uv2() {
@@ -5250,6 +5382,7 @@ impl Renderer {
             width,
             height,
             &batch_plans,
+            &skinned_plans,
         );
         let shader_mode = self.pass_shader_mode(scene, &batch_plans, &skinned_plans, tier);
         // World-component geometry for this frame (lines, trails, sprites),
@@ -5532,6 +5665,9 @@ impl Renderer {
                         if sub.transparent != blend {
                             continue;
                         }
+                        if real_frame.covers_skinned(mesh_idx, sub.material) {
+                            continue;
+                        }
                         pass.set_bind_group(1, &scene.materials[sub.material].group, &[]);
                         pass.draw_indexed(
                             sub.index_start..sub.index_start + sub.index_count,
@@ -5544,7 +5680,8 @@ impl Renderer {
                 }
 
                 // 2b) Real-shader draws: converted Unity programs for the
-                // static instances whose material resolved one.
+                // static instances and skinned submeshes whose material
+                // resolved one.
                 self.draw_real(
                     &mut pass,
                     scene,
@@ -8674,14 +8811,30 @@ impl Renderer {
     }
 
     /// Recompute the bone palette of every skinned mesh, if the time changed.
+    /// Also keeps the real-shader path's streams current: the CPU-skinned
+    /// vertex buffer a pre-skinned program reads (in either skinning mode —
+    /// that program has no palette of its own, exactly as in Unity, where
+    /// the engine skins before the draw) and the palette copy a
+    /// shader-skinning program's block is filled from.
     fn update_bones(&self, scene: &GpuScene, time: f32) {
         let mode = self.skinning_mode.get();
         let mode_changed = self.skinning_applied.get() != Some(mode);
+        let real_active = self.real_shaders_active();
         let mut palette = self.palette.borrow_mut();
         let mut flat = self.palette_flat.borrow_mut();
         for mesh in &scene.skinned_meshes {
             let prev = mesh.time.get();
-            if !mode_changed && prev >= 0.0 && (prev - time).abs() <= f32::EPSILON {
+            let time_changed = mode_changed || prev < 0.0 || (prev - time).abs() > f32::EPSILON;
+            // The real path may have been switched on at a time the
+            // reproduction streams already reflect; its own stream/palette
+            // then still needs this frame's pose.
+            let real_stale = real_active
+                && ((mesh.real_skinned_vertex.is_some()
+                    && (mesh.real_vertex_time.get() < 0.0
+                        || (mesh.real_vertex_time.get() - time).abs() > f32::EPSILON))
+                    || (mesh.real_bind_vertex.is_some()
+                        && mesh.palette.borrow().len() != mesh.bones_data.len()));
+            if !time_changed && !real_stale {
                 continue;
             }
             let poses: Vec<anim::BonePose> = mesh.animations.first().map_or_else(
@@ -8694,6 +8847,28 @@ impl Renderer {
                 |clip| anim::sample_bones(clip, time, &mesh.bones_data),
             );
             skin::palette_into(&mesh.bones_data, &mesh.bind_poses, &poses, &mut palette);
+            if mesh.real_bind_vertex.is_some() {
+                mesh.palette.borrow_mut().clone_from(&palette);
+            }
+            if real_active {
+                if let Some(buffer) = &mesh.real_skinned_vertex {
+                    let mut scratch = self.skin_scratch.borrow_mut();
+                    skin::skin_cpu_stream_into(
+                        &mesh.vertex_data,
+                        &mesh.skin_indices,
+                        &mesh.skin_weights,
+                        &palette,
+                        &mut scratch,
+                    );
+                    self.queue
+                        .write_buffer(buffer, 0, bytemuck::cast_slice(&scratch));
+                    drop(scratch);
+                    mesh.real_vertex_time.set(time);
+                }
+            }
+            if !time_changed {
+                continue;
+            }
             match mode {
                 SkinningMode::Gpu => {
                     if mode_changed {
@@ -10454,7 +10629,7 @@ pub(crate) fn world_globals_for(scene: &GpuScene, max_lights: usize) -> WorldGlo
 pub struct GpuScene {
     pub(crate) geometries: Vec<GpuGeometry>,
     pub(crate) static_batches: Vec<GpuStaticBatch>,
-    skinned_meshes: Vec<GpuSkinnedMesh>,
+    pub(crate) skinned_meshes: Vec<GpuSkinnedMesh>,
     pub(crate) materials: Vec<GpuMaterial>,
     /// The [`ShaderFamily`] of every material above, in the same order plus one trailing entry for
     /// the default fallback group. The draw path reads this to decide per pass whether the heavy
@@ -10955,6 +11130,10 @@ pub(crate) struct GpuGeometry {
     pub(crate) vertex: wgpu::Buffer,
     /// The second UV set (lightmap UVs), or zeros for a mesh without one.
     pub(crate) uv2: wgpu::Buffer,
+    /// Unit blend indices/weights for a static mesh drawn by a
+    /// shader-skinning real program (which then reads an identity
+    /// palette); `None` when no such material uses this geometry.
+    pub(crate) skin_dummy: Option<(wgpu::Buffer, wgpu::Buffer)>,
     pub(crate) index: wgpu::Buffer,
     /// Per submesh: LOD index ranges `[LOD0, optional LOD1, optional LOD2]`.
     pub(crate) submesh_lods: Vec<Vec<Range<u32>>>,
@@ -11004,10 +11183,32 @@ pub(crate) struct GpuMaterial {
     pub(crate) route: crate::real_shaders::RouteDecision,
 }
 
-struct GpuSkinnedMesh {
-    vertex: wgpu::Buffer,
+pub(crate) struct GpuSkinnedMesh {
+    pub(crate) vertex: wgpu::Buffer,
     /// The second UV set (lightmap UVs), or zeros for a mesh without one.
-    uv2: wgpu::Buffer,
+    pub(crate) uv2: wgpu::Buffer,
+    /// CPU-skinned vertex stream for a pre-skinned real program (the
+    /// vertices Unity's engine-side skinning would hand it), kept current
+    /// by `update_bones` in either skinning mode. `None` when no such
+    /// material uses this mesh.
+    pub(crate) real_skinned_vertex: Option<wgpu::Buffer>,
+    /// Bind-pose vertex stream for a shader-skinning real program, which
+    /// must not see the CPU/GPU-skinned stream in `vertex`. `None` when no
+    /// such material uses this mesh.
+    pub(crate) real_bind_vertex: Option<wgpu::Buffer>,
+    /// Source blend weights for a shader-skinning real program (the
+    /// reproduction stream's weights are overwritten with unit weights in
+    /// CPU skinning mode).
+    pub(crate) real_skin_weights: Option<wgpu::Buffer>,
+    /// Blend indices as floats, for a shader-skinning program declaring
+    /// `BLENDINDICES` as `float4`.
+    pub(crate) real_indices_f32: Option<wgpu::Buffer>,
+    /// This frame's bone palette, for a shader-skinning real program's
+    /// palette block. Filled by `update_bones` when such a material uses
+    /// this mesh; empty otherwise.
+    pub(crate) palette: RefCell<Vec<[f32; 16]>>,
+    /// Frame time `real_skinned_vertex` was last filled for.
+    real_vertex_time: Cell<f32>,
     /// The lightmap atlas page this mesh samples, when lightmapped.
     lightmap: Option<usize>,
     /// Lightmap scale/offset for this mesh (`xy` scale, `zw` offset).
@@ -11021,12 +11222,12 @@ struct GpuSkinnedMesh {
     /// Source bone indices/weights, kept for the CPU path and for restoring GPU weights.
     skin_indices: Vec<u32>,
     skin_weights: Vec<f32>,
-    index: wgpu::Buffer,
-    bone_attrs: (wgpu::Buffer, wgpu::Buffer),
+    pub(crate) index: wgpu::Buffer,
+    pub(crate) bone_attrs: (wgpu::Buffer, wgpu::Buffer),
     layer: RenderLayer,
-    submeshes: Vec<GpuSkinnedSubmesh>,
+    pub(crate) submeshes: Vec<GpuSkinnedSubmesh>,
     bones: GpuBones,
-    bones_data: Vec<unity_render_core::Bone>,
+    pub(crate) bones_data: Vec<unity_render_core::Bone>,
     bind_poses: Vec<[f32; 16]>,
     animations: Vec<unity_render_core::Animation>,
     model: [f32; 16],
@@ -11038,11 +11239,11 @@ struct GpuSkinnedMesh {
     lod: Option<unity_render_core::LodAssignment>,
 }
 
-struct GpuSkinnedSubmesh {
-    index_start: u32,
-    index_count: u32,
-    material: usize,
-    transparent: bool,
+pub(crate) struct GpuSkinnedSubmesh {
+    pub(crate) index_start: u32,
+    pub(crate) index_count: u32,
+    pub(crate) material: usize,
+    pub(crate) transparent: bool,
 }
 
 struct GpuBones {

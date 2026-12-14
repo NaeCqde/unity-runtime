@@ -11,9 +11,18 @@
 //! case — no SPIR-V in the bundle (DXBC-only), a conversion error, an
 //! unsupported binding or vertex channel, a pipeline wgpu rejects — keeps the
 //! material on the reproduction path, with the reason in its route label
-//! ([`Renderer::material_route_labels`]). Skinned meshes always take the
-//! reproduction path for now: the converted program has no bone palette to
-//! read, and drawing it in bind pose would be wrong.
+//! ([`Renderer::material_route_labels`]).
+//!
+//! Skinned meshes follow [`crate::real_shaders::classify_skinning`]: a
+//! program with no blend inputs or palette (Unity's normal shape — the
+//! engine skins before the draw) is fed the CPU-skinned vertex stream the
+//! renderer keeps for it, in either [`SkinningMode`]; a program that
+//! declares blend weight/index inputs and a recognised bone palette is fed
+//! bind-pose vertices, the skin attributes and the mesh's palette, and
+//! skins in its own vertex shader. Neither path skins twice, and a shape
+//! in between falls back with the reason in the route label. Static meshes
+//! drawn by a shader-skinning program get unit weights and an identity
+//! palette, so the same program draws them unmoved.
 //!
 //! Uniform blocks are filled by member name, whatever block they sit in:
 //! Unity built-ins from frame/draw state (matrices, camera, key and extra
@@ -35,9 +44,10 @@ use unity_render_core::model::{
 };
 
 use crate::real_shaders::{
-    classify_binding, convert_spirv_to_wgsl, decide_route, merge_stage_conversions, BindingInfo,
-    BindingKind, ConvertedShader, RouteDecision, SampleKind, ScalarKind, ShaderRoute,
-    TextureDimension, UnityBindingRole, VertexInputInfo,
+    classify_binding, classify_skinning, convert_spirv_to_wgsl, decide_route,
+    merge_stage_conversions, BindingInfo, BindingKind, BonePalette, ConvertedShader, RouteDecision,
+    SampleKind, ScalarKind, ShaderRoute, SkinningCompat, TextureDimension, UnityBindingRole,
+    VertexInputInfo, CHANNEL_BLEND_INDICES, CHANNEL_BLEND_WEIGHT,
 };
 use crate::renderer::{
     flat_cube_view, world_globals_for, FrameStats, GpuScene, InstanceRecord, Renderer,
@@ -56,9 +66,21 @@ pub(crate) struct RealMaterial {
     layouts: Vec<wgpu::BindGroupLayout>,
     /// Bindings per group, in group order.
     groups: Vec<Vec<RealBinding>>,
-    /// Vertex attributes for buffer 0 (interleaved stream) and buffer 1 (uv2).
-    vertex_attrs: [Vec<wgpu::VertexAttribute>; 2],
+    /// Vertex attributes for buffer 0 (interleaved stream), buffer 1 (uv2),
+    /// buffer 2 (blend indices) and buffer 3 (blend weights). The skin
+    /// buffers are only declared (and bound) for a shader-skinning program.
+    vertex_attrs: [Vec<wgpu::VertexAttribute>; 4],
     uses_uv2: bool,
+    /// How this program skins (see [`classify_skinning`]); never
+    /// `Unsupported` here — that material fell back at assembly.
+    skin: SkinningCompat,
+    /// Whether the blend-index input reads floats (some programs declare
+    /// `BLENDINDICES` as `float4`), so skinned draws need the float copy of
+    /// the index stream instead of the `u32` one.
+    indices_float: bool,
+    /// Identity palette a static draw feeds a shader-skinning program,
+    /// sized to the palette capacity (empty for a pre-skinned program).
+    identity_palette: Vec<[f32; 16]>,
     state: PassRenderState,
     /// Property sheet and fallbacks uniform filling reads.
     source: UniformSource,
@@ -83,11 +105,43 @@ struct UniformSource {
     emission_color: [f32; 4],
 }
 
+impl RealMaterial {
+    /// How this program skins, for the upload side deciding which vertex
+    /// streams a mesh using this material needs.
+    pub(crate) fn skin_compat(&self) -> &SkinningCompat {
+        &self.skin
+    }
+
+    /// Whether blend indices must be supplied as floats.
+    pub(crate) fn indices_float(&self) -> bool {
+        self.indices_float
+    }
+
+    fn palette(&self) -> Option<&BonePalette> {
+        match &self.skin {
+            SkinningCompat::ShaderSkins(palette) => Some(palette),
+            _ => None,
+        }
+    }
+}
+
+/// Bones a runtime-sized storage palette is given room for per draw slot.
+/// Unity avatars and worlds stay well under this; a mesh over it falls back
+/// to reproduction for that draw rather than reading a truncated palette.
+pub(crate) const RUNTIME_PALETTE_BONES: usize = 256;
+
 enum RealBinding {
+    /// A uniform block, or the storage block holding a bone palette. One
+    /// dynamic-offset slot per draw either way.
     Uniform {
         binding: u32,
         info: BindingInfo,
+        /// Dynamic-offset stride between draw slots.
         stride: u64,
+        /// Bytes bound per slot (the block size, grown for a runtime-sized
+        /// palette).
+        slot_size: u64,
+        storage: bool,
     },
     Texture {
         binding: u32,
@@ -117,26 +171,46 @@ struct RealDynamic {
     bind_groups: Vec<wgpu::BindGroup>,
 }
 
+/// Where a real-path draw's vertices come from.
+#[derive(Clone, Copy)]
+enum RealSource {
+    /// A static geometry (index into `GpuScene::geometries`).
+    Static(usize),
+    /// A skinned mesh (index into `GpuScene::skinned_meshes`).
+    Skinned(usize),
+}
+
 /// One real-path draw prepared for a frame.
 pub(crate) struct RealDraw {
     material: usize,
-    geo_idx: usize,
+    source: RealSource,
     range: Range<u32>,
     slot: u32,
     transparent: bool,
 }
 
-/// The real-path draws of one layer pass, plus which materials they cover
-/// (those materials' static submeshes skip the reproduction draw).
+/// The real-path draws of one layer pass, plus what they cover (covered
+/// submeshes skip the reproduction draw): static coverage is per material,
+/// skinned coverage per (mesh, material), because one mesh can exceed a
+/// palette capacity another fits.
 #[derive(Default)]
 pub(crate) struct RealFrame {
     draws: Vec<RealDraw>,
     materials: Vec<bool>,
+    skinned: Vec<Vec<bool>>,
 }
 
 impl RealFrame {
     pub(crate) fn covers(&self, material: usize) -> bool {
         self.materials.get(material).copied().unwrap_or(false)
+    }
+
+    pub(crate) fn covers_skinned(&self, mesh: usize, material: usize) -> bool {
+        self.skinned
+            .get(mesh)
+            .and_then(|materials| materials.get(material))
+            .copied()
+            .unwrap_or(false)
     }
 }
 
@@ -260,13 +334,14 @@ impl Renderer {
         ) {
             Ok(real) => {
                 decision.reason = format!(
-                    "converted SPIR-V ({} / {})",
+                    "converted SPIR-V ({} / {}); {}",
                     program.shader_name,
                     if program.pass_name.is_empty() {
                         "unnamed pass"
                     } else {
                         &program.pass_name
-                    }
+                    },
+                    real.skin.label()
                 );
                 (Some(Box::new(real)), decision)
             }
@@ -295,6 +370,14 @@ impl Renderer {
         flat_normal: &wgpu::TextureView,
     ) -> Result<RealMaterial, String> {
         let program = material.program.as_ref().expect("checked by caller");
+        let skin = classify_skinning(&merged.vertex_inputs, &program.channels, &merged.bindings);
+        if let SkinningCompat::Unsupported(reason) = &skin {
+            return Err(reason.clone());
+        }
+        let palette = match &skin {
+            SkinningCompat::ShaderSkins(palette) => Some(palette.clone()),
+            _ => None,
+        };
         let max_groups = self.device.limits().max_bind_groups;
         let group_count = merged
             .bindings
@@ -307,12 +390,9 @@ impl Renderer {
                 "program uses {group_count} bind groups, device allows {max_groups}"
             ));
         }
-        let align = u64::from(
-            self.device
-                .limits()
-                .min_uniform_buffer_offset_alignment
-                .max(16),
-        );
+        let limits = self.device.limits();
+        let align = u64::from(limits.min_uniform_buffer_offset_alignment.max(16));
+        let storage_align = u64::from(limits.min_storage_buffer_offset_alignment.max(16));
         let mut layouts = Vec::new();
         let mut groups: Vec<Vec<RealBinding>> = Vec::new();
         for group in 0..group_count {
@@ -322,10 +402,42 @@ impl Renderer {
                 let visibility = visibility_of(info.visibility);
                 let role = classify_binding(info);
                 match info.kind {
-                    BindingKind::UniformBuffer => {
-                        if info.size == 0 {
+                    BindingKind::UniformBuffer | BindingKind::StorageBuffer => {
+                        let storage = info.kind == BindingKind::StorageBuffer;
+                        let is_palette = palette
+                            .as_ref()
+                            .is_some_and(|p| p.group == info.group && p.binding == info.binding);
+                        if storage && !is_palette {
+                            return Err(format!(
+                                "unsupported storage binding {}.{} ({:?});                                  only a bone palette may be a storage block",
+                                info.group, info.binding, info.name
+                            ));
+                        }
+                        // Slot size: the reflected block, grown so a
+                        // runtime-sized palette array has room for
+                        // RUNTIME_PALETTE_BONES matrices.
+                        let mut slot_size = u64::from(info.size);
+                        if is_palette {
+                            let p = palette.as_ref().expect("checked above");
+                            let bones = p.array_len.map_or(RUNTIME_PALETTE_BONES as u64, u64::from);
+                            slot_size = slot_size.max(
+                                u64::from(p.member_offset) + bones * u64::from(p.array_stride),
+                            );
+                        }
+                        if slot_size == 0 {
                             return Err(format!(
                                 "uniform block {}.{} has no reflected size",
+                                info.group, info.binding
+                            ));
+                        }
+                        let max_binding = if storage {
+                            limits.max_storage_buffer_binding_size
+                        } else {
+                            limits.max_uniform_buffer_binding_size
+                        };
+                        if slot_size > max_binding {
+                            return Err(format!(
+                                "block {}.{} needs {slot_size} bytes per draw,                                  device binding limit is {max_binding}",
                                 info.group, info.binding
                             ));
                         }
@@ -333,15 +445,24 @@ impl Renderer {
                             binding: info.binding,
                             visibility,
                             ty: wgpu::BindingType::Buffer {
-                                ty: wgpu::BufferBindingType::Uniform,
+                                ty: if storage {
+                                    wgpu::BufferBindingType::Storage { read_only: true }
+                                } else {
+                                    wgpu::BufferBindingType::Uniform
+                                },
                                 has_dynamic_offset: true,
-                                min_binding_size: std::num::NonZeroU64::new(u64::from(info.size)),
+                                min_binding_size: std::num::NonZeroU64::new(slot_size),
                             },
                             count: None,
                         });
                         bindings.push(RealBinding::Uniform {
                             binding: info.binding,
-                            stride: align_up(u64::from(info.size), align),
+                            stride: align_up(
+                                slot_size,
+                                if storage { storage_align } else { align },
+                            ),
+                            slot_size,
+                            storage,
                             info: info.clone(),
                         });
                     }
@@ -428,7 +549,8 @@ impl Renderer {
             );
             groups.push(bindings);
         }
-        let (vertex_attrs, uses_uv2) = vertex_attributes(&merged.vertex_inputs, &program.channels)?;
+        let (vertex_attrs, uses_uv2, indices_float) =
+            vertex_attributes(&merged.vertex_inputs, &program.channels)?;
         let vertex_module = self
             .device
             .create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -476,6 +598,19 @@ impl Renderer {
             groups,
             vertex_attrs,
             uses_uv2,
+            identity_palette: match &palette {
+                Some(p) => vec![
+                    [
+                        1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0,
+                        1.0,
+                    ];
+                    p.array_len
+                        .map_or(RUNTIME_PALETTE_BONES, |len| len as usize)
+                ],
+                None => Vec::new(),
+            },
+            skin,
+            indices_float,
             state: program.state,
             source: UniformSource {
                 properties: material.properties.clone(),
@@ -572,7 +707,7 @@ impl Renderer {
             return cached.clone();
         }
         let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let buffers: Vec<Option<wgpu::VertexBufferLayout>> = vec![
+        let mut buffers: Vec<Option<wgpu::VertexBufferLayout>> = vec![
             Some(wgpu::VertexBufferLayout {
                 array_stride: 44,
                 step_mode: wgpu::VertexStepMode::Vertex,
@@ -584,6 +719,16 @@ impl Renderer {
                 attributes: &real.vertex_attrs[1],
             }),
         ];
+        if matches!(real.skin, SkinningCompat::ShaderSkins(_)) {
+            // Blend indices and weights, one vec4 each per vertex.
+            for attrs in [&real.vertex_attrs[2], &real.vertex_attrs[3]] {
+                buffers.push(Some(wgpu::VertexBufferLayout {
+                    array_stride: 16,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: attrs,
+                }));
+            }
+        }
         let state = &real.state;
         let blend = state.blend.map(|blend| wgpu::BlendState {
             color: blend_component(blend),
@@ -683,6 +828,7 @@ impl Renderer {
                 if let RealBinding::Uniform {
                     binding: index,
                     stride,
+                    storage,
                     ..
                 } = binding
                 {
@@ -691,7 +837,11 @@ impl Renderer {
                         self.device.create_buffer(&wgpu::BufferDescriptor {
                             label: Some("real-shader uniforms"),
                             size: stride * capacity as u64,
-                            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                            usage: (if *storage {
+                                wgpu::BufferUsages::STORAGE
+                            } else {
+                                wgpu::BufferUsages::UNIFORM
+                            }) | wgpu::BufferUsages::COPY_DST,
                             mapped_at_creation: false,
                         }),
                     );
@@ -706,14 +856,14 @@ impl Renderer {
                     let resource = match binding {
                         RealBinding::Uniform {
                             binding: index,
-                            info,
+                            slot_size,
                             ..
                         } => {
                             let buffer = &buffers[&(group as u32, *index)];
                             wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                                 buffer,
                                 offset: 0,
-                                size: std::num::NonZeroU64::new(u64::from(info.size)),
+                                size: std::num::NonZeroU64::new(*slot_size),
                             })
                         }
                         RealBinding::Texture { view, .. } => {
@@ -741,10 +891,13 @@ impl Renderer {
     }
 
     /// Prepare this layer pass's real-path draws: collect the visible static
-    /// instances whose material has a converted program, write their uniform
-    /// slots, and report which materials the real path covers (their static
-    /// submeshes then skip the reproduction draw). A material whose pipeline
-    /// for this format was rejected is not covered and falls back.
+    /// instances and skinned submeshes whose material has a converted
+    /// program, write their uniform slots (bone palettes included), and
+    /// report what the real path covers (covered submeshes then skip the
+    /// reproduction draw). A material whose pipeline for this format was
+    /// rejected is not covered and falls back, as is a skinned mesh the
+    /// program cannot feed (no CPU-skinned stream kept for it, or more
+    /// bones than its palette holds).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn prepare_real_draws(
         &self,
@@ -756,18 +909,20 @@ impl Renderer {
         width: u32,
         height: u32,
         batch_plans: &[[(u32, u32); 3]],
+        skinned_plans: &[(usize, u32)],
     ) -> RealFrame {
         let mut frame = RealFrame {
             draws: Vec::new(),
             materials: vec![false; scene.materials.len()],
+            skinned: vec![vec![false; scene.materials.len()]; scene.skinned_meshes.len()],
         };
         if !self.real_shaders_active() {
             return frame;
         }
-        // Collect per material: (geometry, index range, instance record,
+        // Collect per material: (source, index range, instance record,
         // transparent). The instance records are the planning scratch, in
         // the same order the instanced reproduction draw reads them.
-        type Candidate = (usize, Range<u32>, InstanceRecord, bool);
+        type Candidate = (RealSource, Range<u32>, InstanceRecord, bool);
         let mut per_material: HashMap<usize, Vec<Candidate>> = HashMap::new();
         {
             let scratch = self.instance_scratch.borrow();
@@ -781,7 +936,12 @@ impl Renderer {
                 }
                 let geo = &scene.geometries[batch.geo_idx];
                 for sub in &batch.submeshes {
-                    if scene.materials[sub.material].real.is_none() {
+                    let Some(real) = &scene.materials[sub.material].real else {
+                        continue;
+                    };
+                    if matches!(real.skin, SkinningCompat::ShaderSkins(_))
+                        && geo.skin_dummy.is_none()
+                    {
                         continue;
                     }
                     let lod_ranges = &geo.submesh_lods[sub.submesh_index];
@@ -793,13 +953,46 @@ impl Renderer {
                         for i in 0..count {
                             let record = scratch[(first + i) as usize];
                             per_material.entry(sub.material).or_default().push((
-                                batch.geo_idx,
+                                RealSource::Static(batch.geo_idx),
                                 range.clone(),
                                 record,
                                 sub.transparent,
                             ));
                         }
                     }
+                }
+            }
+            for &(mesh_idx, first) in skinned_plans {
+                let mesh = &scene.skinned_meshes[mesh_idx];
+                let record = scratch[first as usize];
+                for sub in &mesh.submeshes {
+                    let Some(real) = &scene.materials[sub.material].real else {
+                        continue;
+                    };
+                    // The mesh must carry the stream this program reads,
+                    // and fit its palette; otherwise this submesh stays on
+                    // the reproduction path (the route label carries the
+                    // palette capacity it exceeded).
+                    let feedable = match &real.skin {
+                        SkinningCompat::PreSkinned => mesh.real_skinned_vertex.is_some(),
+                        SkinningCompat::ShaderSkins(palette) => {
+                            mesh.real_bind_vertex.is_some()
+                                && mesh.real_skin_weights.is_some()
+                                && (!real.indices_float || mesh.real_indices_f32.is_some())
+                                && palette.fits(mesh.bones_data.len())
+                                && mesh.bones_data.len() <= RUNTIME_PALETTE_BONES
+                        }
+                        SkinningCompat::Unsupported(_) => false,
+                    };
+                    if !feedable {
+                        continue;
+                    }
+                    per_material.entry(sub.material).or_default().push((
+                        RealSource::Skinned(mesh_idx),
+                        sub.index_start..sub.index_start + sub.index_count,
+                        record,
+                        sub.transparent,
+                    ));
                 }
             }
         }
@@ -839,21 +1032,38 @@ impl Renderer {
                         binding: index,
                         info,
                         stride,
+                        slot_size,
                         ..
                     } = binding
                     else {
                         continue;
                     };
                     let mut bytes = vec![0u8; (*stride as usize) * draws.len()];
-                    for (slot, (_, _, record, _)) in draws.iter().enumerate() {
+                    for (slot, (source, _, record, _)) in draws.iter().enumerate() {
                         let draw = DrawUniforms::from_record(record);
                         let start = slot * *stride as usize;
+                        // The palette this draw feeds the program: the
+                        // mesh's own for a skinned draw, identity for a
+                        // static draw of a shader-skinning program.
+                        let mesh_palette;
+                        let palette: Option<(&BonePalette, &[[f32; 16]])> =
+                            match (real.palette(), source) {
+                                (Some(palette), RealSource::Skinned(mesh_idx)) => {
+                                    mesh_palette = scene.skinned_meshes[*mesh_idx].palette.borrow();
+                                    Some((palette, &mesh_palette))
+                                }
+                                (Some(palette), RealSource::Static(_)) => {
+                                    Some((palette, &real.identity_palette))
+                                }
+                                (None, _) => None,
+                            };
                         fill_block(
                             info,
                             &real.source,
                             &frame_uniforms,
                             &draw,
-                            &mut bytes[start..start + info.size as usize],
+                            palette,
+                            &mut bytes[start..start + *slot_size as usize],
                         );
                     }
                     let dynamic = real.dynamic.borrow();
@@ -862,11 +1072,16 @@ impl Renderer {
                     }
                 }
             }
-            frame.materials[material_idx] = true;
-            for (slot, (geo_idx, range, _, transparent)) in draws.into_iter().enumerate() {
+            for (slot, (source, range, _, transparent)) in draws.into_iter().enumerate() {
+                match source {
+                    RealSource::Static(_) => frame.materials[material_idx] = true,
+                    RealSource::Skinned(mesh_idx) => {
+                        frame.skinned[mesh_idx][material_idx] = true;
+                    }
+                }
                 frame.draws.push(RealDraw {
                     material: material_idx,
-                    geo_idx,
+                    source,
                     range,
                     slot: slot as u32,
                     transparent,
@@ -913,12 +1128,59 @@ impl Renderer {
                     .collect();
                 pass.set_bind_group(group as u32, bind_group, &offsets);
             }
-            let geo = &scene.geometries[draw.geo_idx];
-            pass.set_vertex_buffer(0, geo.vertex.slice(..));
+            // Vertex streams by source and skinning shape: a pre-skinned
+            // program reads the CPU-skinned stream, a shader-skinning
+            // program the bind pose plus blend indices/weights (unit
+            // weights on a static mesh, whose palette slot is identity).
+            let (vertex, uv2, index, skin_buffers) = match draw.source {
+                RealSource::Static(geo_idx) => {
+                    let geo = &scene.geometries[geo_idx];
+                    let skin = geo
+                        .skin_dummy
+                        .as_ref()
+                        .map(|(indices, weights)| (indices, weights));
+                    (&geo.vertex, &geo.uv2, &geo.index, skin)
+                }
+                RealSource::Skinned(mesh_idx) => {
+                    let mesh = &scene.skinned_meshes[mesh_idx];
+                    match &real.skin {
+                        SkinningCompat::ShaderSkins(_) => {
+                            let indices = if real.indices_float {
+                                mesh.real_indices_f32.as_ref()
+                            } else {
+                                Some(&mesh.bone_attrs.0)
+                            };
+                            let skin = match (indices, mesh.real_skin_weights.as_ref()) {
+                                (Some(indices), Some(weights)) => Some((indices, weights)),
+                                _ => None,
+                            };
+                            (
+                                mesh.real_bind_vertex.as_ref().unwrap_or(&mesh.vertex),
+                                &mesh.uv2,
+                                &mesh.index,
+                                skin,
+                            )
+                        }
+                        _ => (
+                            mesh.real_skinned_vertex.as_ref().unwrap_or(&mesh.vertex),
+                            &mesh.uv2,
+                            &mesh.index,
+                            None,
+                        ),
+                    }
+                }
+            };
+            pass.set_vertex_buffer(0, vertex.slice(..));
             if real.uses_uv2 {
-                pass.set_vertex_buffer(1, geo.uv2.slice(..));
+                pass.set_vertex_buffer(1, uv2.slice(..));
             }
-            pass.set_index_buffer(geo.index.slice(..), wgpu::IndexFormat::Uint32);
+            if matches!(real.skin, SkinningCompat::ShaderSkins(_)) {
+                if let Some((indices, weights)) = skin_buffers {
+                    pass.set_vertex_buffer(2, indices.slice(..));
+                    pass.set_vertex_buffer(3, weights.slice(..));
+                }
+            }
+            pass.set_index_buffer(index.slice(..), wgpu::IndexFormat::Uint32);
             pass.draw_indexed(draw.range.clone(), 0, 0..1);
             stats.draw_calls += 1;
             stats.real_draw_calls += 1;
@@ -993,31 +1255,36 @@ fn compare_function(compare: DepthCompare) -> wgpu::CompareFunction {
     }
 }
 
-/// Map the vertex shader's inputs onto the render stream: buffer 0 is the
+/// Map the vertex shader's inputs onto the render streams: buffer 0 is the
 /// interleaved `position, normal, tangent, uv` stream (44-byte stride),
-/// buffer 1 the second UV set. The pass's bind channels say which mesh
+/// buffer 1 the second UV set, buffer 2 the blend indices and buffer 3 the
+/// blend weights (one vec4 each). The pass's bind channels say which mesh
 /// channel feeds which input location; without channels (player form) the
 /// input name decides, and without a name the location order
 /// (position, normal, tangent, uv, uv2) is the last resort. A channel the
-/// stream does not carry (colour, TexCoord2+, blend weights/indices) is an
-/// error the material falls back from.
+/// streams do not carry (colour, TexCoord2+) is an error the material
+/// falls back from. Also reports whether blend indices are read as floats.
 fn vertex_attributes(
     inputs: &[VertexInputInfo],
     channels: &[(i64, i64)],
-) -> Result<([Vec<wgpu::VertexAttribute>; 2], bool), String> {
+) -> Result<([Vec<wgpu::VertexAttribute>; 4], bool, bool), String> {
     // (buffer, offset, available components) per mesh channel.
     let channel_stream = |source: i64| -> Option<(usize, u64, u8)> {
         match source {
-            0 => Some((0, 0, 3)),  // position
-            1 => Some((0, 12, 3)), // normal
-            2 => Some((0, 24, 3)), // tangent (xyz; w fills as 1)
-            4 => Some((0, 36, 2)), // TexCoord0
-            5 => Some((1, 0, 2)),  // TexCoord1
+            0 => Some((0, 0, 3)),                     // position
+            1 => Some((0, 12, 3)),                    // normal
+            2 => Some((0, 24, 3)),                    // tangent (xyz; w fills as 1)
+            4 => Some((0, 36, 2)),                    // TexCoord0
+            5 => Some((1, 0, 2)),                     // TexCoord1
+            CHANNEL_BLEND_INDICES => Some((2, 0, 4)), // blend indices
+            CHANNEL_BLEND_WEIGHT => Some((3, 0, 4)),  // blend weights
             _ => None,
         }
     };
-    let mut attrs: [Vec<wgpu::VertexAttribute>; 2] = [Vec::new(), Vec::new()];
+    let mut attrs: [Vec<wgpu::VertexAttribute>; 4] =
+        [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
     let mut seen = Vec::new();
+    let mut indices_float = false;
     for input in inputs {
         if seen.contains(&input.location) {
             return Err(format!(
@@ -1026,12 +1293,6 @@ fn vertex_attributes(
             ));
         }
         seen.push(input.location);
-        if input.scalar != ScalarKind::Float {
-            return Err(format!(
-                "vertex input {} is not float ({:?})",
-                input.location, input.scalar
-            ));
-        }
         let from_channels = channels
             .iter()
             .find(|(_, target)| *target == i64::from(input.location))
@@ -1060,11 +1321,32 @@ fn vertex_attributes(
                 input.location
             )
         })?;
+        // Blend indices may be declared uint/int/float; every other channel
+        // the streams carry is float.
+        if source == CHANNEL_BLEND_INDICES {
+            indices_float = input.scalar == ScalarKind::Float;
+            if input.scalar == ScalarKind::Bool {
+                return Err(format!("blend index input {} is bool", input.location));
+            }
+        } else if input.scalar != ScalarKind::Float {
+            return Err(format!(
+                "vertex input {} is not float ({:?})",
+                input.location, input.scalar
+            ));
+        }
         let components = available.min(input.components.max(1));
-        let format = match components {
-            1 => wgpu::VertexFormat::Float32,
-            2 => wgpu::VertexFormat::Float32x2,
-            3 => wgpu::VertexFormat::Float32x3,
+        let format = match (source, input.scalar, components) {
+            (CHANNEL_BLEND_INDICES, ScalarKind::Uint, 1) => wgpu::VertexFormat::Uint32,
+            (CHANNEL_BLEND_INDICES, ScalarKind::Uint, 2) => wgpu::VertexFormat::Uint32x2,
+            (CHANNEL_BLEND_INDICES, ScalarKind::Uint, 3) => wgpu::VertexFormat::Uint32x3,
+            (CHANNEL_BLEND_INDICES, ScalarKind::Uint, _) => wgpu::VertexFormat::Uint32x4,
+            (CHANNEL_BLEND_INDICES, ScalarKind::Int, 1) => wgpu::VertexFormat::Sint32,
+            (CHANNEL_BLEND_INDICES, ScalarKind::Int, 2) => wgpu::VertexFormat::Sint32x2,
+            (CHANNEL_BLEND_INDICES, ScalarKind::Int, 3) => wgpu::VertexFormat::Sint32x3,
+            (CHANNEL_BLEND_INDICES, ScalarKind::Int, _) => wgpu::VertexFormat::Sint32x4,
+            (_, _, 1) => wgpu::VertexFormat::Float32,
+            (_, _, 2) => wgpu::VertexFormat::Float32x2,
+            (_, _, 3) => wgpu::VertexFormat::Float32x3,
             _ => wgpu::VertexFormat::Float32x4,
         };
         attrs[buffer].push(wgpu::VertexAttribute {
@@ -1074,7 +1356,7 @@ fn vertex_attributes(
         });
     }
     let uses_uv2 = !attrs[1].is_empty();
-    Ok((attrs, uses_uv2))
+    Ok((attrs, uses_uv2, indices_float))
 }
 
 /// Guess a mesh channel from a SPIR-V input name (`in_POSITION0`,
@@ -1082,7 +1364,21 @@ fn vertex_attributes(
 /// then rejects as not carried.
 fn channel_from_name(name: &str) -> Option<i64> {
     let upper = name.to_ascii_uppercase();
-    if upper.contains("POSITION") {
+    if upper.contains("BLENDWEIGHT")
+        || upper.contains("BLEND_WEIGHT")
+        || upper.contains("BONEWEIGHT")
+        || upper.contains("SKINWEIGHT")
+    {
+        Some(CHANNEL_BLEND_WEIGHT)
+    } else if upper.contains("BLENDINDICES")
+        || upper.contains("BLEND_INDICES")
+        || upper.contains("BLENDINDEX")
+        || upper.contains("BONEINDICES")
+        || upper.contains("BONEINDEX")
+        || upper.contains("SKININDICES")
+    {
+        Some(CHANNEL_BLEND_INDICES)
+    } else if upper.contains("POSITION") {
         Some(0)
     } else if upper.contains("NORMAL") {
         Some(1)
@@ -1099,15 +1395,25 @@ fn channel_from_name(name: &str) -> Option<i64> {
     }
 }
 
-/// Fill one uniform block's bytes by member name.
+/// Fill one uniform/storage block's bytes by member name. When the block
+/// holds the bone palette, `palette` carries its layout and this draw's
+/// matrices (the mesh's, or identity for a static draw); the palette member
+/// is written from those, never from a material property of the same name.
 fn fill_block(
     info: &BindingInfo,
     real: &UniformSource,
     frame: &FrameUniforms,
     draw: &DrawUniforms,
+    palette: Option<(&BonePalette, &[[f32; 16]])>,
     out: &mut [u8],
 ) {
+    let palette = palette.filter(|(p, _)| p.group == info.group && p.binding == info.binding);
     for member in &info.members {
+        if let Some((p, _)) = palette {
+            if member.offset == p.member_offset && member.name.as_deref() == Some(p.name.as_str()) {
+                continue;
+            }
+        }
         let Some(name) = member.name.as_deref() else {
             continue;
         };
@@ -1136,6 +1442,26 @@ fn fill_block(
                         }
                     };
                     out[at..at + 4].copy_from_slice(&bits.to_le_bytes());
+                }
+            }
+        }
+    }
+    if let Some((p, matrices)) = palette {
+        for (bone, matrix) in matrices.iter().enumerate() {
+            // A fixed palette was capacity-checked before the draw was
+            // collected; a runtime one is capped by the slot size. Either
+            // way, never write past the slot.
+            if p.array_len.is_some_and(|len| bone >= len as usize) {
+                break;
+            }
+            for column in 0..usize::from(p.columns) {
+                let at = p.member_offset as usize + bone * p.array_stride as usize + column * 16;
+                if at + 16 > out.len() {
+                    break;
+                }
+                for row in 0..4 {
+                    let value = matrix[column * 4 + row];
+                    out[at + row * 4..at + row * 4 + 4].copy_from_slice(&value.to_le_bytes());
                 }
             }
         }
@@ -1434,10 +1760,11 @@ fn fog_params(frame: &FrameUniforms) -> [f32; 4] {
 #[cfg(all(test, feature = "real-shaders"))]
 mod tests {
     use super::*;
+    use crate::renderer::SkinningMode;
     use unity_render_core::camera::Camera;
     use unity_render_core::model::{
-        CullMode as CoreCullMode, MaterialProperty, RealShaderPass, RenderScene, ShaderFamily,
-        Texture,
+        Bone, CullMode as CoreCullMode, MaterialProperty, RealShaderPass, RenderScene,
+        ShaderFamily, SkinWeights, Texture,
     };
     use unity_render_core::primitives::{self, Primitive};
 
@@ -1727,6 +2054,205 @@ mod tests {
         scene
     }
 
+    const OP_TYPE_ARRAY: u32 = 28;
+    const OP_TYPE_RUNTIME_ARRAY: u32 = 29;
+
+    /// Vertex program that skins in the shader:
+    /// `gl_Position = MVP * (palette[BLENDINDICES.x] * POSITION * BLENDWEIGHT.x)`.
+    /// `mode`: 0 = palette as a `mat4[4]` member of `UnityPerDraw`,
+    /// 1 = palette as a runtime-sized storage array in its own block,
+    /// 2 = blend inputs but no palette at all.
+    fn skinning_vertex_spirv(mode: u8) -> Vec<u8> {
+        let (void, int, uint, float, vec2, vec4, uvec4, mat4) = (1, 2, 3, 4, 5, 6, 7, 8);
+        let (draw_struct, palette_struct, array_ty) = (9, 10, 11);
+        let (ptr_uniform_draw, ptr_uniform_mat4) = (12, 13);
+        let (ptr_in_vec4, ptr_in_vec2, ptr_in_uvec4) = (14, 15, 16);
+        let (ptr_out_vec4, ptr_out_vec2) = (17, 18);
+        let (ptr_palette_struct, ptr_palette_mat4, fn_type) = (19, 20, 21);
+        let (const_int0, const_int1, const_len4) = (22, 23, 24);
+        let (in_pos, in_uv, in_weights, in_indices) = (25, 26, 27, 28);
+        let (gl_position, out_uv, ubo, palette_ubo, main_fn) = (29, 30, 31, 32, 33);
+        let mut a = Asm::new();
+        a.inst(OP_CAPABILITY, &[1]);
+        a.inst(OP_MEMORY_MODEL, &[0, 1]);
+        a.inst_str(
+            OP_ENTRY_POINT,
+            &[0, main_fn],
+            "main",
+            &[in_pos, in_uv, in_weights, in_indices, gl_position, out_uv],
+        );
+        a.inst_str(OP_NAME, &[draw_struct], "UnityPerDraw", &[]);
+        a.inst_str(OP_MEMBER_NAME, &[draw_struct, 0], "unity_MatrixMVP", &[]);
+        if mode == 0 {
+            a.inst_str(
+                OP_MEMBER_NAME,
+                &[draw_struct, 1],
+                "unity_SkinBoneMatrices",
+                &[],
+            );
+        }
+        if mode == 1 {
+            a.inst_str(OP_NAME, &[palette_struct], "unity_SkinBoneMatrices", &[]);
+            a.inst_str(
+                OP_MEMBER_NAME,
+                &[palette_struct, 0],
+                "unity_SkinBoneMatrices",
+                &[],
+            );
+            a.inst_str(OP_NAME, &[palette_ubo], "unity_SkinBoneMatrices", &[]);
+        }
+        a.inst_str(OP_NAME, &[ubo], "UnityPerDraw", &[]);
+        a.inst_str(OP_NAME, &[in_pos], "in_POSITION0", &[]);
+        a.inst_str(OP_NAME, &[in_uv], "in_TEXCOORD0", &[]);
+        a.inst_str(OP_NAME, &[in_weights], "in_BLENDWEIGHT0", &[]);
+        a.inst_str(OP_NAME, &[in_indices], "in_BLENDINDICES0", &[]);
+        a.inst(OP_DECORATE, &[in_pos, 30, 0]);
+        a.inst(OP_DECORATE, &[in_uv, 30, 1]);
+        a.inst(OP_DECORATE, &[in_weights, 30, 2]);
+        a.inst(OP_DECORATE, &[in_indices, 30, 3]);
+        a.inst(OP_DECORATE, &[out_uv, 30, 0]);
+        a.inst(OP_DECORATE, &[gl_position, 11, 0]);
+        a.inst(OP_DECORATE, &[draw_struct, 2]); // Block
+        a.inst(OP_MEMBER_DECORATE, &[draw_struct, 0, 35, 0]); // Offset
+        a.inst(OP_MEMBER_DECORATE, &[draw_struct, 0, 5]); // ColMajor
+        a.inst(OP_MEMBER_DECORATE, &[draw_struct, 0, 7, 16]); // MatrixStride
+        if mode == 0 {
+            a.inst(OP_MEMBER_DECORATE, &[draw_struct, 1, 35, 64]);
+            a.inst(OP_MEMBER_DECORATE, &[draw_struct, 1, 5]);
+            a.inst(OP_MEMBER_DECORATE, &[draw_struct, 1, 7, 16]);
+            a.inst(OP_DECORATE, &[array_ty, 6, 64]); // ArrayStride
+        }
+        if mode == 1 {
+            a.inst(OP_DECORATE, &[palette_struct, 3]); // BufferBlock
+            a.inst(OP_MEMBER_DECORATE, &[palette_struct, 0, 35, 0]);
+            a.inst(OP_MEMBER_DECORATE, &[palette_struct, 0, 5]);
+            a.inst(OP_MEMBER_DECORATE, &[palette_struct, 0, 7, 16]);
+            a.inst(OP_DECORATE, &[array_ty, 6, 64]); // ArrayStride
+            a.inst(OP_DECORATE, &[palette_ubo, 34, 0]);
+            a.inst(OP_DECORATE, &[palette_ubo, 33, 1]);
+        }
+        a.inst(OP_DECORATE, &[ubo, 34, 0]);
+        a.inst(OP_DECORATE, &[ubo, 33, 0]);
+        a.inst(OP_TYPE_VOID, &[void]);
+        a.inst(OP_TYPE_INT, &[int, 32, 1]);
+        a.inst(OP_TYPE_INT, &[uint, 32, 0]);
+        a.inst(OP_TYPE_FLOAT, &[float, 32]);
+        a.inst(OP_TYPE_VECTOR, &[vec2, float, 2]);
+        a.inst(OP_TYPE_VECTOR, &[vec4, float, 4]);
+        a.inst(OP_TYPE_VECTOR, &[uvec4, uint, 4]);
+        a.inst(OP_TYPE_MATRIX, &[mat4, vec4, 4]);
+        a.inst(OP_CONSTANT, &[int, const_len4, 4]);
+        match mode {
+            0 => a.inst(OP_TYPE_ARRAY, &[array_ty, mat4, const_len4]),
+            1 => a.inst(OP_TYPE_RUNTIME_ARRAY, &[array_ty, mat4]),
+            _ => {}
+        }
+        if mode == 0 {
+            a.inst(OP_TYPE_STRUCT, &[draw_struct, mat4, array_ty]);
+        } else {
+            a.inst(OP_TYPE_STRUCT, &[draw_struct, mat4]);
+        }
+        if mode == 1 {
+            a.inst(OP_TYPE_STRUCT, &[palette_struct, array_ty]);
+            a.inst(OP_TYPE_POINTER, &[ptr_palette_struct, 2, palette_struct]);
+            a.inst(OP_TYPE_POINTER, &[ptr_palette_mat4, 2, mat4]);
+        }
+        a.inst(OP_TYPE_POINTER, &[ptr_uniform_draw, 2, draw_struct]);
+        a.inst(OP_TYPE_POINTER, &[ptr_uniform_mat4, 2, mat4]);
+        a.inst(OP_TYPE_POINTER, &[ptr_in_vec4, 1, vec4]);
+        a.inst(OP_TYPE_POINTER, &[ptr_in_vec2, 1, vec2]);
+        a.inst(OP_TYPE_POINTER, &[ptr_in_uvec4, 1, uvec4]);
+        a.inst(OP_TYPE_POINTER, &[ptr_out_vec4, 3, vec4]);
+        a.inst(OP_TYPE_POINTER, &[ptr_out_vec2, 3, vec2]);
+        a.inst(OP_TYPE_FUNCTION, &[fn_type, void]);
+        a.inst(OP_CONSTANT, &[int, const_int0, 0]);
+        a.inst(OP_CONSTANT, &[int, const_int1, 1]);
+        a.inst(OP_VARIABLE, &[ptr_in_vec4, in_pos, 1]);
+        a.inst(OP_VARIABLE, &[ptr_in_vec2, in_uv, 1]);
+        a.inst(OP_VARIABLE, &[ptr_in_vec4, in_weights, 1]);
+        a.inst(OP_VARIABLE, &[ptr_in_uvec4, in_indices, 1]);
+        a.inst(OP_VARIABLE, &[ptr_out_vec4, gl_position, 3]);
+        a.inst(OP_VARIABLE, &[ptr_out_vec2, out_uv, 3]);
+        a.inst(OP_VARIABLE, &[ptr_uniform_draw, ubo, 2]);
+        if mode == 1 {
+            a.inst(OP_VARIABLE, &[ptr_palette_struct, palette_ubo, 2]);
+        }
+        a.inst(OP_FUNCTION, &[void, main_fn, 0, fn_type]);
+        a.inst(OP_LABEL, &[40]);
+        a.inst(OP_LOAD, &[vec4, 41, in_pos]);
+        a.inst(OP_LOAD, &[vec4, 42, in_weights]);
+        a.inst(OP_COMPOSITE_EXTRACT, &[float, 43, 42, 0]);
+        a.inst(OP_COMPOSITE_CONSTRUCT, &[vec4, 44, 43, 43, 43, 43]);
+        let skinned = if mode == 2 {
+            a.inst(OP_FMUL, &[vec4, 45, 41, 44]);
+            45
+        } else {
+            a.inst(OP_LOAD, &[uvec4, 46, in_indices]);
+            a.inst(OP_COMPOSITE_EXTRACT, &[uint, 47, 46, 0]);
+            if mode == 0 {
+                a.inst(
+                    OP_ACCESS_CHAIN,
+                    &[ptr_uniform_mat4, 48, ubo, const_int1, 47],
+                );
+            } else {
+                a.inst(
+                    OP_ACCESS_CHAIN,
+                    &[ptr_palette_mat4, 48, palette_ubo, const_int0, 47],
+                );
+            }
+            a.inst(OP_LOAD, &[mat4, 49, 48]);
+            a.inst(OP_MATRIX_TIMES_VECTOR, &[vec4, 50, 49, 41]);
+            a.inst(OP_FMUL, &[vec4, 51, 50, 44]);
+            51
+        };
+        a.inst(OP_ACCESS_CHAIN, &[ptr_uniform_mat4, 52, ubo, const_int0]);
+        a.inst(OP_LOAD, &[mat4, 53, 52]);
+        a.inst(OP_MATRIX_TIMES_VECTOR, &[vec4, 54, 53, skinned]);
+        a.inst(OP_STORE, &[gl_position, 54]);
+        a.inst(OP_LOAD, &[vec2, 55, in_uv]);
+        a.inst(OP_STORE, &[out_uv, 55]);
+        a.inst(OP_RETURN, &[]);
+        a.inst(OP_FUNCTION_END, &[]);
+        a.finish(64)
+    }
+
+    fn skinning_material(vertex: Vec<u8>) -> Material {
+        let mut material = real_material(vertex, fragment_spirv());
+        material.program.as_mut().unwrap().channels = vec![(0, 0), (4, 1), (12, 2), (13, 3)];
+        material
+    }
+
+    /// The quad scene with the quad skinned to `bone_count` bones; bone 0
+    /// translates +x by 1.5 in the pose, so a correctly skinned draw leaves
+    /// the centre empty and covers the right side, while a bind-pose draw
+    /// covers the centre.
+    fn skinned_quad_scene(material: Material, bone_count: usize) -> RenderScene {
+        let mut scene = quad_scene(material);
+        let mesh = &mut scene.meshes[0];
+        let identity = Mat4::identity().0;
+        let mut translated = identity;
+        translated[12] = 1.5;
+        mesh.bones = (0..bone_count)
+            .map(|i| Bone {
+                parent: u32::MAX,
+                name: format!("bone{i}"),
+                bind_local: if i == 0 { translated } else { identity },
+            })
+            .collect();
+        mesh.bind_poses = vec![identity; bone_count];
+        let vertices = mesh.vertex_count as usize;
+        mesh.skin = Some(SkinWeights {
+            indices: vec![0; vertices * 4],
+            weights: (0..vertices).flat_map(|_| [1.0, 0.0, 0.0, 0.0]).collect(),
+        });
+        scene
+    }
+
+    fn sample(pixels: &[u8], width: usize, x: usize, y: usize) -> [u8; 4] {
+        let at = (y * width + x) * 4;
+        [pixels[at], pixels[at + 1], pixels[at + 2], pixels[at + 3]]
+    }
+
     fn centre(pixels: &[u8], width: usize, height: usize) -> [u8; 4] {
         let at = ((height / 2) * width + width / 2) * 4;
         [pixels[at], pixels[at + 1], pixels[at + 2], pixels[at + 3]]
@@ -1810,6 +2336,149 @@ mod tests {
     }
 
     #[test]
+    fn pre_skinned_program_draws_skinned_mesh_in_pose() {
+        let Ok(renderer) = Renderer::new() else {
+            return;
+        };
+        renderer.set_quality(QualityTier::Medium);
+        // The existing fixture program: no blend inputs, no palette, which
+        // is Unity's normal shape. The skinned mesh must reach it already
+        // skinned, in either skinning mode, and not skin twice.
+        let scene = skinned_quad_scene(real_material(vertex_spirv(), fragment_spirv()), 1);
+        let gpu = renderer.upload(&scene).unwrap();
+        let labels = renderer.material_route_labels(&gpu);
+        assert!(labels[0].starts_with("[real] Body"), "{labels:?}");
+        assert!(labels[0].contains("pre-skinned vertices"), "{labels:?}");
+        for mode in [SkinningMode::Gpu, SkinningMode::Cpu, SkinningMode::Gpu] {
+            renderer.set_skinning_mode(mode);
+            let pixels = renderer.render(&gpu, &camera(), 0.0, 64, 64).unwrap();
+            assert_eq!(renderer.last_stats().real_draw_calls, 1, "{mode:?}");
+            let centre = centre(&pixels, 64, 64);
+            assert!(
+                centre[1] < 80,
+                "centre must be empty in pose ({mode:?}): {centre:?}"
+            );
+            let right = sample(&pixels, 64, 56, 32);
+            assert!(
+                right[1] > 150,
+                "right side green in pose ({mode:?}): {right:?}"
+            );
+            assert!(right[0] < 10 && right[2] < 10, "{right:?}");
+        }
+        // Switched off, the same mesh draws through reproduction (red).
+        renderer.set_real_shaders_enabled(false);
+        let pixels = renderer.render(&gpu, &camera(), 0.0, 64, 64).unwrap();
+        assert_eq!(renderer.last_stats().real_draw_calls, 0);
+        let right = sample(&pixels, 64, 56, 32);
+        assert!(right[0] > right[1], "repro red in pose: {right:?}");
+        // And back on at the same time: the pre-skinned stream is refreshed
+        // even though the reproduction pose never changed.
+        renderer.set_real_shaders_enabled(true);
+        let pixels = renderer.render(&gpu, &camera(), 0.0, 64, 64).unwrap();
+        assert_eq!(renderer.last_stats().real_draw_calls, 1);
+        assert!(sample(&pixels, 64, 56, 32)[1] > 150);
+    }
+
+    #[test]
+    fn shader_skinning_program_uses_palette_and_blend_inputs() {
+        let Ok(renderer) = Renderer::new() else {
+            return;
+        };
+        renderer.set_quality(QualityTier::Medium);
+        for (mode, label_part) in [(0u8, "uniform, 4 mat4"), (1, "storage, runtime mat4 array")] {
+            let scene = skinned_quad_scene(skinning_material(skinning_vertex_spirv(mode)), 1);
+            let gpu = renderer.upload(&scene).unwrap();
+            let labels = renderer.material_route_labels(&gpu);
+            assert!(
+                labels[0].starts_with("[real] Body"),
+                "mode {mode}: {labels:?}"
+            );
+            assert!(
+                labels[0].contains("shader skins bind pose via palette unity_SkinBoneMatrices"),
+                "mode {mode}: {labels:?}"
+            );
+            assert!(labels[0].contains(label_part), "mode {mode}: {labels:?}");
+            for skinning in [SkinningMode::Gpu, SkinningMode::Cpu] {
+                renderer.set_skinning_mode(skinning);
+                let pixels = renderer.render(&gpu, &camera(), 0.0, 64, 64).unwrap();
+                assert_eq!(
+                    renderer.last_stats().real_draw_calls,
+                    1,
+                    "mode {mode} {skinning:?}"
+                );
+                let centre = centre(&pixels, 64, 64);
+                assert!(
+                    centre[1] < 80,
+                    "centre empty in pose (mode {mode}): {centre:?}"
+                );
+                let right = sample(&pixels, 64, 56, 32);
+                assert!(
+                    right[1] > 150,
+                    "right green in pose (mode {mode}): {right:?}"
+                );
+            }
+            renderer.set_skinning_mode(SkinningMode::Gpu);
+            // The same program on a static mesh: unit weights and an
+            // identity palette leave the quad centred.
+            let scene = quad_scene(skinning_material(skinning_vertex_spirv(mode)));
+            let gpu = renderer.upload(&scene).unwrap();
+            let pixels = renderer.render(&gpu, &camera(), 0.0, 64, 64).unwrap();
+            assert_eq!(
+                renderer.last_stats().real_draw_calls,
+                1,
+                "static mode {mode}"
+            );
+            assert!(
+                centre(&pixels, 64, 64)[1] > 150,
+                "static centre green (mode {mode})"
+            );
+        }
+    }
+
+    #[test]
+    fn blend_inputs_without_palette_fall_back_with_a_reason() {
+        let Ok(renderer) = Renderer::new() else {
+            return;
+        };
+        renderer.set_quality(QualityTier::Medium);
+        let scene = skinned_quad_scene(skinning_material(skinning_vertex_spirv(2)), 1);
+        let gpu = renderer.upload(&scene).unwrap();
+        let labels = renderer.material_route_labels(&gpu);
+        assert!(labels[0].starts_with("[repro:Toon] Body"), "{labels:?}");
+        assert!(
+            labels[0].contains("no recognised bone palette"),
+            "{labels:?}"
+        );
+        let pixels = renderer.render(&gpu, &camera(), 0.0, 64, 64).unwrap();
+        assert_eq!(renderer.last_stats().real_draw_calls, 0);
+        // Reproduction still draws the mesh in pose (red, shifted right).
+        let right = sample(&pixels, 64, 56, 32);
+        assert!(right[0] > right[1], "repro red in pose: {right:?}");
+        assert!(centre(&pixels, 64, 64)[0] < 80, "centre empty in pose");
+    }
+
+    #[test]
+    fn mesh_over_palette_capacity_falls_back_with_a_reason() {
+        let Ok(renderer) = Renderer::new() else {
+            return;
+        };
+        renderer.set_quality(QualityTier::Medium);
+        // The uniform palette holds 4 bones; this mesh has 5.
+        let scene = skinned_quad_scene(skinning_material(skinning_vertex_spirv(0)), 5);
+        let gpu = renderer.upload(&scene).unwrap();
+        let labels = renderer.material_route_labels(&gpu);
+        assert!(labels[0].starts_with("[real] Body"), "{labels:?}");
+        assert!(
+            labels[0].contains("over the palette capacity") && labels[0].contains("5 bones > 4"),
+            "{labels:?}"
+        );
+        let pixels = renderer.render(&gpu, &camera(), 0.0, 64, 64).unwrap();
+        assert_eq!(renderer.last_stats().real_draw_calls, 0);
+        let right = sample(&pixels, 64, 56, 32);
+        assert!(right[0] > right[1], "repro red in pose: {right:?}");
+    }
+
+    #[test]
     fn vertex_inputs_map_from_channels_names_and_locations() {
         let input = |location: u32, name: Option<&str>, components: u8| VertexInputInfo {
             location,
@@ -1818,12 +2487,12 @@ mod tests {
             components,
         };
         // Channels win: location 5 reads TexCoord0.
-        let (attrs, uses_uv2) =
+        let (attrs, uses_uv2, _) =
             vertex_attributes(&[input(5, Some("in_NORMAL"), 2)], &[(4, 5)]).unwrap();
         assert!(!uses_uv2);
         assert_eq!(attrs[0][0].offset, 36);
         // Names next (player form has no channels).
-        let (attrs, uses_uv2) = vertex_attributes(
+        let (attrs, uses_uv2, _) = vertex_attributes(
             &[
                 input(0, Some("in_POSITION0"), 4),
                 input(1, Some("in_TEXCOORD1"), 2),
@@ -1836,6 +2505,40 @@ mod tests {
         assert_eq!(attrs[1][0].shader_location, 1);
         // Colour is not in the render stream.
         assert!(vertex_attributes(&[input(0, Some("in_COLOR0"), 4)], &[]).is_err());
+
+        // Blend weight/index inputs map to the skin streams, by channel or
+        // by name; indices keep the scalar kind the program declares.
+        let skin_input = |location: u32, name: &str, scalar: ScalarKind| VertexInputInfo {
+            location,
+            name: Some(name.to_owned()),
+            scalar,
+            components: 4,
+        };
+        let (attrs, _, indices_float) = vertex_attributes(
+            &[
+                skin_input(2, "in_BLENDWEIGHT0", ScalarKind::Float),
+                skin_input(3, "in_BLENDINDICES0", ScalarKind::Uint),
+            ],
+            &[],
+        )
+        .unwrap();
+        assert!(!indices_float);
+        assert_eq!(attrs[3][0].format, wgpu::VertexFormat::Float32x4);
+        assert_eq!(attrs[3][0].shader_location, 2);
+        assert_eq!(attrs[2][0].format, wgpu::VertexFormat::Uint32x4);
+        assert_eq!(attrs[2][0].shader_location, 3);
+        // Channels 12/13 without names, float indices.
+        let (attrs, _, indices_float) = vertex_attributes(
+            &[
+                skin_input(6, "a", ScalarKind::Float),
+                skin_input(7, "b", ScalarKind::Float),
+            ],
+            &[(12, 6), (13, 7)],
+        )
+        .unwrap();
+        assert!(indices_float);
+        assert_eq!(attrs[2][0].format, wgpu::VertexFormat::Float32x4);
+        assert_eq!(attrs[3][0].shader_location, 6);
     }
 
     #[test]
@@ -1906,7 +2609,7 @@ mod tests {
         record[..16].copy_from_slice(&Mat4::identity().0);
         let draw = DrawUniforms::from_record(&record);
         let mut bytes = vec![0u8; 112];
-        fill_block(&info, &source, &frame, &draw, &mut bytes);
+        fill_block(&info, &source, &frame, &draw, None, &mut bytes);
         let floats: Vec<f32> = bytes
             .chunks(4)
             .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
@@ -1916,5 +2619,87 @@ mod tests {
         assert_eq!(&floats[16..20], &[0.25, 0.5, 0.75, 1.0], "_Color");
         assert_eq!(&floats[20..24], &[2.0, 3.0, 0.1, 0.2], "_MainTex_ST");
         assert_eq!(&floats[24..28], &[0.0; 4], "unknown stays zero");
+    }
+
+    #[test]
+    fn palette_filling_writes_matrices_at_the_reflected_layout() {
+        use crate::real_shaders::MemberInfo;
+        let member = |name: &str, offset: u32, columns: u8, array_len: u32| MemberInfo {
+            name: Some(name.into()),
+            offset,
+            size: 16,
+            scalar: ScalarKind::Float,
+            components: 4,
+            columns,
+            array_len,
+            array_stride: if array_len > 1 { 64 } else { 0 },
+        };
+        let info = BindingInfo {
+            group: 0,
+            binding: 0,
+            name: Some("UnityPerDraw".into()),
+            kind: BindingKind::UniformBuffer,
+            members: vec![
+                member("unity_MatrixMVP", 0, 4, 1),
+                member("unity_SkinBoneMatrices", 64, 4, 2),
+            ],
+            size: 192,
+            texture: None,
+            sampler_comparison: false,
+            visibility: 1,
+        };
+        let palette = BonePalette {
+            group: 0,
+            binding: 0,
+            storage: false,
+            name: "unity_SkinBoneMatrices".into(),
+            member_offset: 64,
+            columns: 4,
+            array_len: Some(2),
+            array_stride: 64,
+        };
+        let source = UniformSource::default();
+        let frame = FrameUniforms {
+            view: View::from_view_projection([0.0, 0.0, 3.0], Mat4::identity().0),
+            width: 64,
+            height: 64,
+            time: 0.0,
+            delta: 1.0 / 60.0,
+            key_dir: [0.0, -1.0, 0.0],
+            key_color: [1.0, 1.0, 1.0],
+            key_enabled: true,
+            lights_pos: [[0.0; 4]; 8],
+            lights_color: [[0.0; 4]; 8],
+            lights_forward: [[0.0; 4]; 8],
+            light_count: 0,
+            fog_color: [0.0; 4],
+            fog_params: [0.0; 4],
+            ambient: [[0.0; 4]; 3],
+        };
+        let mut record = [0.0f32; 52];
+        record[..16].copy_from_slice(&Mat4::identity().0);
+        let draw = DrawUniforms::from_record(&record);
+        // Bone 0 translates +x by 1.5, bone 1 is identity; a third matrix
+        // over the fixed capacity must not be written.
+        let mut bone0 = Mat4::identity().0;
+        bone0[12] = 1.5;
+        let matrices = [bone0, Mat4::identity().0, bone0];
+        let mut bytes = vec![0u8; 192];
+        fill_block(
+            &info,
+            &source,
+            &frame,
+            &draw,
+            Some((&palette, &matrices)),
+            &mut bytes,
+        );
+        let floats: Vec<f32> = bytes
+            .chunks(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        assert_eq!(floats[16], 1.0, "palette bone 0 column 0");
+        assert_eq!(floats[16 + 12], 1.5, "palette bone 0 translation");
+        assert_eq!(floats[32], 1.0, "palette bone 1 column 0");
+        assert_eq!(floats[32 + 12], 0.0, "palette bone 1 translation");
     }
 }
