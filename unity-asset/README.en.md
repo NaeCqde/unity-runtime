@@ -64,11 +64,11 @@ re-serialized with only the edited values replaced.
 | `unity-asset-retarget` | Converting between 2019.4 and 2022.3, from 2022.3 to 6000.0, and checking the result |
 | `unity-asset-rig` | resolves humanoid bone names and `m_TOS` to scene graph nodes |
 | `unity-asset-restore` | exports a bundle as a `.unitypackage`: prefabs, materials, textures, clips, meshes, with GUID wiring |
-| `unity-toolkit-cli` (repository-root `crates/`) | the `unity-toolkit asset` subcommand (formerly the `unity-asset` binary) |
+| `unity-toolkit-cli` (repository-root `crates/`) | the `unity-toolkit asset` subcommand |
 
 The tables `unity-asset-restore` reads live in `unity-asset/data/`: `shader-map.json` (299 entries) and `script-map.json` (35 entries). VRChat-specific rows are not kept here; they are layered on top from the VRChat side.
 
-VRChat's expressions menus (`VRCExpressionsMenu`) are VRChat-only code, so the crate that reads them moved to `vrc-toolkit`'s `vrc-toolkit-vrc`.
+VRChat's expressions menus (`VRCExpressionsMenu`) are VRChat-only code, so the crate that reads them is `vrc-expressions` in `vrc-runtime`.
 
 `unity-asset-io` stays a pure parser. It depends neither on the texture decoder nor on code that knows a
 particular product. Knowing what a class means starts at `unity-asset-model`.
